@@ -170,6 +170,7 @@ class Ledger:
                 "dispatch.changed",
                 f"{name} changed while this command ran; read it again",
             )
+        data = dispatch.dumps_record(after)  # refused before anything is written
         temp = f".tmp-{os.getpid()}-{name}"
         fd = os.open(
             temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _FLAGS, 0o600, dir_fd=self._fd
@@ -177,7 +178,7 @@ class Ledger:
         try:
             with os.fdopen(fd, "wb") as handle:
                 os.fchmod(handle.fileno(), 0o600)
-                handle.write(dispatch.dumps_record(after))
+                handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temp, name, src_dir_fd=self._fd, dst_dir_fd=self._fd)

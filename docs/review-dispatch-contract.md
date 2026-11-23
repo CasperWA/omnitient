@@ -55,9 +55,11 @@ The preview prints, one fact per line and escaped like the other commands:
 - the checkout the coordinator observes, as it is now (not the baseline), what the baseline and the after check cover, and what two snapshots can establish (section 4.2). If the checkout cannot be observed the preview is informational (exit 3, `no usable dispatch token`) and no run is consumed;
 - three separate lists (section 6);
 - every recorded run for the key with its state and what the repeated action does next;
-- the one line the reviewer is given, and a `dispatch token` that `begin` checks.
+- the one generated line the coordinator supplies to the reviewer, the context the runtime may add on its own (section 6), a `dispatch token` that `begin` checks and, when a launch is next, a `launch token` that `mark --to launching` checks.
 
 `begin --expect-token` refuses (`dispatch.changed`, nothing written) when the bundle, the instruction, the request or the runs recorded for the key are no longer what was shown.
+
+What is recorded, what is shown and what is sent agree before a launch (section 4.3).
 
 ## 4. The record
 
@@ -153,6 +155,13 @@ A repeated action, a reconnect and an ambiguous launch look at the last recorded
 Only the owner's explicit choice, `begin --new-run`, starts a further run; it keeps the earlier record.
 `begin` without it refuses (exit 3) when a run is recorded, and two sessions that act at once cannot both create the same run number.
 
+### 4.3 Writes that read back, and a launch that agrees with what was shown
+
+- **Every write reads back.** A record is serialised only if the normal reader reads it back unchanged (`dispatch.record_unreadable` otherwise, with nothing written, so the earlier record stays). A run is recorded as `returned` only by `result`, after the report is checked and kept: `mark --to returned` and the library's `advance` refuse it (`dispatch.result_required`).
+- **The history has a boundary.** A record holds at most 33 events. A transition that leaves the run open (`dispatched` and `ambiguous` can alternate) is refused from the 32nd event on (`dispatch.history_full`), so the last places are kept for how the run ends: `failed`, or `returned` by `result`. A refusal changes nothing and the key stays usable.
+- **A launch agrees with what was shown.** `mark --to launching` needs `--model` and `--effort`, the values about to be sent to the runtime, and `--expect-token`, the preview's `launch token`. It refuses, before the checkout is read, when the run was recorded with another request (`dispatch.request_mismatch`), when the token is not the one for these facts, the instruction and the recorded runs (`dispatch.changed`), or when a later run exists. The run being launched (a trailing `prepared` run) is left out of the token, so the token printed before `begin` is the one checked after it, and a resumed run, which skips `begin`, checks the same. For a resumed run the preview itself gives no token when it asks for other settings than the run was recorded with, and says so. A refusal consumes no reviewer run and leaves the record as it was.
+- **What this shows.** The three agree as declared to the coordinator's own commands; what the runtime then does with its arguments is not observed here, and what it reports of the model and effort stays a separate fact.
+
 ## 5. The returned report
 
 `result` checks that the report names the prepared candidate and tree.
@@ -162,7 +171,7 @@ The base, the basis, the package revision and the request's digest are ids of th
 Anything else is `mismatched`, with each reason: neither named, only one named, or another id named on such a line.
 A mismatched report is recorded and shown as a mismatch, with its reasons, and is not presented as a verdict on the prepared candidate; the run is still a returned run, and a repeated action does not start another.
 
-The request that `prepare` writes does not ask the reviewer to repeat the ids, and this action does not add to it (the reviewer is given the generated request and nothing else), so a report that is correct but names neither id is shown as a mismatch.
+The request that `prepare` writes does not ask the reviewer to repeat the ids, and this action does not add to it (the coordinator supplies the generated request and nothing else), so a report that is correct but names neither id is shown as a mismatch.
 That is a deliberate cost of binding the result to the candidate without changing the bundle.
 The owner can decide to ask `prepare` to request the ids; that is outside this package.
 The check does not show that the review concerns the change, that the findings are right or that the reviewer stayed read-only.
@@ -173,7 +182,9 @@ Review completion accepts nothing: it does not record an approval, mark the cand
 
 The preview, the report and this contract keep three kinds of statement apart:
 
-- **Enforced by the runtime.** For the subagent route: a new agent that is not a fork starts an independent context from the prompt it is given, and the runtime accepts a model alias and an effort level. Nothing restricts the reviewer to read-only work: a shell cannot be narrowed to read-only by a tool list alone.
+- **Enforced by the runtime.** For the subagent route: a new agent that is not a fork does not inherit the coordinator's conversation, and the runtime accepts a model alias and an effort level. The coordinator supplies exactly the one generated instruction. Nothing restricts the reviewer to read-only work: a shell cannot be narrowed to read-only by a tool list alone.
+- **Supplied by the runtime on its own.** The runtime can add standing context that this action neither supplies nor controls. In the pilot the reviewer observed the project's instruction files, the user's memory index (including guidance about pushing) and a Git status block with the branch name and recent commit subjects. That is not coordinator history, so the scope holds; it is also not promised to be the same in every session, and the reviewer's context is not described as identical or isolated.
+- **The archive is the coordinator's.** A standing instruction can tell a session to save a summary under an archive path outside the checkout. The reviewer is instructed to work read-only, and that read-only instruction takes precedence; the coordinator, not the reviewer, writes any archive file from the report it received. A write outside the checkout is not observed by section 4.2.
 - **Instructed, and nothing enforces.** The request tells the reviewer to work read-only (no edits, commits or pushes, no approval), to verify the bundle and to form its own verdict. An instruction is never worded as a permission.
 - **Observed by the coordinator afterwards.** The handle and the record, whether the report names the candidate and tree, what the runtime reports of the model and the effort, and the checkout and its refs compared with the baseline taken before the launch (section 4.2). A difference is an observation of the checkout, not a finding about who made it, and a match does not show that the reviewer stayed read-only: the limits of two snapshots apply.
 
@@ -183,7 +194,7 @@ Inspected without launching a reviewer, from the Agent tool's own definition in 
 
 | Capability | In-session subagent tool (the route this action uses) | Separate headless `claude` session (not used) |
 | --- | --- | --- |
-| Independent context | Yes, for a new agent that is not a fork; the prompt is all it receives | Yes, a new session |
+| Independent context | A new agent that is not a fork does not inherit the coordinator's conversation, and the coordinator supplies exactly the one generated instruction. The runtime can add standing context of its own (section 6); the pilot observed project instructions, a memory index and Git status information, and none of it is promised to be the same in every session | A new session, with the same caveat for what the runtime adds |
 | Model selection | An alias only (`sonnet`, `opus`, `haiku`, `fable`); the runtime maps it to its current model | A model name or alias |
 | Effort selection | An effort level | An effort option |
 | Access constraint | The agent type's tool list; no way to narrow a shell to read-only | Options for a tool allowlist and a permission mode, not verified to confine a shell |
@@ -206,7 +217,7 @@ It does not establish that a reviewer was dispatched or returned, and no result 
 
 | Area | What the tests cover |
 | --- | --- |
-| Preparation | The preview shows the facts and writes nothing. A not-ready package launches nothing. A bundle that does not verify, or is not a ready regular bundle, is refused. The reviewer receives the one generated line and nothing else. An unsupported selection stops before a run is consumed. |
+| Preparation | The preview shows the facts and writes nothing. A not-ready package launches nothing. A bundle that does not verify, or is not a ready regular bundle, is refused. The coordinator supplies the one generated line and nothing else; what the runtime adds on its own is not tested. An unsupported selection stops before a run is consumed. |
 | Dispatch refusal | A stale or missing confirmation writes nothing. A launch that the runtime refuses is recorded as failed and not retried. Only allowed transitions are accepted. |
 | Duplicate prevention | A repeated action, an ambiguous launch, a session that ended after `launching`, a reconnect and a re-prepared bundle start nothing; two writers cannot create one run; only `--new-run` starts a further run and the earlier record stays byte for byte. |
 | Mismatched result | A report that names another candidate, neither id or only one is shown as a mismatch and never as a verdict; abbreviated ids match; ids of the comparison on a candidate line do not mismatch; an oversized report is refused, not truncated. |

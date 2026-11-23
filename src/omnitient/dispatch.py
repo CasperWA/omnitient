@@ -80,6 +80,13 @@ MAX_NOTE_CHARS = 200
 MAX_SNAPSHOT_BYTES = 262_144
 MAX_RECORD_BYTES = MAX_REPORT_BYTES * 2 + MAX_SNAPSHOT_BYTES * 2 + 16_384
 MAX_SHOWN_DIFFERENCES = 100
+# A record's history is bounded so that every record can be read back. The
+# last two events are kept for the end of the run: a transition that leaves the
+# run open (dispatched and ambiguous can alternate) stops two short of the limit,
+# so a run near it can still record how it ended.
+MAX_EVENTS = 33
+OPEN_EVENTS = MAX_EVENTS - 2
+LAUNCH_TAG = "omnitient-launch-1"
 VALUE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 KEY_ID = re.compile(r"^[0-9a-f]{64}$")
 _HEX_ID = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -101,6 +108,7 @@ class Route:
     handle: str
     enforced: tuple[str, ...]
     reported: tuple[str, ...]
+    standing_context: tuple[str, ...] = ()
 
 
 # The in-session subagent tool of Claude Code. It takes a model alias, not a
@@ -116,8 +124,8 @@ SUBAGENT = Route(
     handle="an agent ID, returned when the agent is started in the background",
     enforced=(
         (
-            "a new agent that is not a fork starts an independent context from the "
-            "prompt it is given and does not inherit this conversation"
+            "a new agent that is not a fork does not inherit this conversation, and "
+            "the coordinator supplies it exactly the one generated instruction"
         ),
         "the model alias and the effort level that the runtime accepts",
     ),
@@ -125,6 +133,23 @@ SUBAGENT = Route(
         "the agent ID",
         "the agent's final message",
         "not known to be reported: the model and the effort that ran",
+    ),
+    standing_context=(
+        (
+            "the runtime can supply standing context of its own, which this action "
+            "neither supplies nor controls and does not promise to be the same in "
+            "every session"
+        ),
+        (
+            "observed in the pilot: the project's instruction files, the user's "
+            "memory index and Git status information (the branch and recent commit "
+            "subjects)"
+        ),
+        (
+            "the archive is the coordinator's: the reviewer is told to work "
+            "read-only, which takes precedence over a standing instruction to save "
+            "a summary, and a write outside the checkout is not observed"
+        ),
     ),
 )
 ROUTES: Mapping[str, Route] = {SUBAGENT.name: SUBAGENT}
@@ -457,16 +482,17 @@ def check_of(record: Record) -> Check:
                 "nothing was launched, and the baseline is recorded immediately "
                 "before the launch",
             )
-        if record.version == LEGACY_SCHEMA_VERSION:
+        if not any(e.state == "launching" for e in record.history):
             return Check(
-                "incomplete",
-                "COULD NOT BE COMPLETED: this record predates the baseline, and "
-                "a later observation cannot show what the checkout looked like "
-                "before the launch; the checkout is not compared",
+                "not_applicable",
+                "no launch occurred (the run never went past prepared), so there "
+                "is no baseline and nothing to compare",
             )
         return Check(
-            "not_applicable",
-            "no launch was recorded, so there is no baseline and nothing to compare",
+            "incomplete",
+            "COULD NOT BE COMPLETED: this record predates the baseline, and "
+            "a later observation cannot show what the checkout looked like "
+            "before the launch; the checkout is not compared",
         )
     if record.state in ACTIVE:
         return Check(
@@ -704,6 +730,43 @@ def advance(
     baseline: Snapshot | None = None,
     observation: Observation | None = None,
 ) -> Record:
+    """The record after one allowed transition other than ``returned``.
+
+    ``returned`` is reached only through :func:`returned`, which checks and keeps
+    the report; a run is never recorded as returned without one.
+    """
+    if state == "returned":
+        raise refusal(
+            "dispatch.result_required",
+            "a run is recorded as returned only by 'review dispatch result', which "
+            "checks the report against the prepared candidate and keeps it; "
+            "nothing was changed",
+        )
+    return _advance(
+        record,
+        state,
+        at=at,
+        handle=handle,
+        reported_model=reported_model,
+        reported_effort=reported_effort,
+        note=note,
+        baseline=baseline,
+        observation=observation,
+    )
+
+
+def _advance(
+    record: Record,
+    state: State,
+    *,
+    at: str,
+    handle: str | None = None,
+    reported_model: str | None = None,
+    reported_effort: str | None = None,
+    note: str = "",
+    baseline: Snapshot | None = None,
+    observation: Observation | None = None,
+) -> Record:
     """The record after one allowed transition; the earlier values are kept.
 
     The baseline of the checkout is part of the transition to ``launching``: it
@@ -719,6 +782,14 @@ def advance(
             "dispatch.transition",
             f"a run in the state {record.state} cannot go to {state}; allowed: "
             f"{allowed}",
+        )
+    if len(record.history) + 1 > (MAX_EVENTS if state in ENDED else OPEN_EVENTS):
+        raise refusal(
+            "dispatch.history_full",
+            f"this run holds {len(record.history)} events, and the last "
+            f"{MAX_EVENTS - OPEN_EVENTS} are kept for how it ends; record its end "
+            "(failed, or returned by 'result') or let the owner start a new run; "
+            "nothing was changed",
         )
     if state == "launching" and not record.selectable.honours:
         raise refusal(
@@ -806,7 +877,7 @@ def returned(
             f"a report belongs to a run that was dispatched, not to one in the "
             f"state {record.state}; if it was launched, record that first",
         )
-    done = advance(
+    done = _advance(
         record,
         "returned",
         at=at,
@@ -952,10 +1023,33 @@ def _record_core(record: Record) -> dict[str, Any]:
     }
 
 
+def _serialised(record: Record) -> bytes:
+    return (json.dumps(record_dict(record), indent=2, sort_keys=True) + "\n").encode()
+
+
 def dumps_record(record: Record) -> bytes:
-    data = (json.dumps(record_dict(record), indent=2, sort_keys=True) + "\n").encode()
+    """The bytes of a record, only if the normal reader reads them back unchanged.
+
+    Every write goes through here, so a record that :func:`parse_record` would
+    refuse is refused before anything is written, and the earlier record stays.
+    """
+    data = _serialised(record)
     if len(data) > MAX_RECORD_BYTES:
         raise refusal("dispatch.record_too_large", "the record would be too large")
+    try:
+        again = parse_record(data)
+    except OmnitientError as exc:
+        why = "; ".join(d.message for d in exc.diagnostics)
+        raise refusal(
+            "dispatch.record_unreadable",
+            f"the record would not be readable by the normal reader ({why}); "
+            "nothing was written",
+        ) from exc
+    if _serialised(again) != data:
+        raise refusal(
+            "dispatch.record_unreadable",
+            "the record would not read back as written; nothing was written",
+        )
     return data
 
 
@@ -1050,8 +1144,8 @@ def parse_record(raw: bytes) -> Record:
     ):
         raise _bad("handle is malformed")
     history = data["history"]
-    if not isinstance(history, list) or not history or len(history) > 32:
-        raise _bad("history must hold 1 to 32 events")
+    if not isinstance(history, list) or not history or len(history) > MAX_EVENTS:
+        raise _bad(f"history must hold 1 to {MAX_EVENTS} events")
     events: list[Event] = []
     for item in history:
         if not isinstance(item, dict) or set(item) != {"state", "at", "note"}:
@@ -1202,6 +1296,35 @@ def token(
     runs: Sequence[Record],
 ) -> str:
     """Binds a confirmation to the facts shown, including the recorded runs."""
+    return f"{CONFIRMATION_TAG}.{_digest(prepared, requested, instruction, runs)}"
+
+
+def launch_token(
+    prepared: Prepared,
+    requested: Requested,
+    instruction: str,
+    runs: Sequence[Record],
+) -> str:
+    """Binds the launch to the facts the owner confirmed.
+
+    The run about to be launched (a trailing ``prepared`` run) is left out, so the
+    token the preview prints before ``begin`` is the one ``mark --to launching``
+    checks after it, and a resumed run, which skips ``begin``, checks the same. The
+    requested model and effort are part of it, so what is sent to the runtime must
+    be what was shown.
+    """
+    earlier = list(runs)
+    if earlier and earlier[-1].state == "prepared":
+        earlier.pop()
+    return f"{LAUNCH_TAG}.{_digest(prepared, requested, instruction, earlier)}"
+
+
+def _digest(
+    prepared: Prepared,
+    requested: Requested,
+    instruction: str,
+    runs: Sequence[Record],
+) -> str:
     facts = {
         "key": prepared.key.as_dict(),
         "requested": [requested.route, requested.model, requested.effort],
@@ -1209,7 +1332,19 @@ def token(
         "observed_checkout": prepared.repository,
         "runs": [[r.run, r.state, r.handle] for r in runs],
     }
-    return f"{CONFIRMATION_TAG}.{hashlib.sha256(_canonical(facts)).hexdigest()}"
+    return hashlib.sha256(_canonical(facts)).hexdigest()
+
+
+def request_disagreement(record: Record, requested: Requested) -> str | None:
+    """Why the request recorded for a run is not the one now asked for, if so."""
+    if record.requested == requested:
+        return None
+    was, now = record.requested, requested
+    return (
+        f"run {record.run:02d} was recorded with route {was.route}, model "
+        f"{was.model}, effort {was.effort}, but route {now.route}, model "
+        f"{now.model}, effort {now.effort} is now asked for"
+    )
 
 
 def run_lines(record: Record) -> list[str]:
@@ -1306,6 +1441,8 @@ def preview_lines(
     lines += [f"    {text}" for text in OBSERVABLE_AFTERWARDS]
     lines.append("what the runtime reports of the run:")
     lines += [f"    {text}" for text in (route.reported if route else ())]
+    lines.append("context the runtime may supply on its own:")
+    lines += [f"    {text}" for text in (route.standing_context if route else ())]
     lines.append(
         f"the checkout the coordinator observes (baseline just before the launch, "
         f"compared when the run ends): {prepared.repository}"

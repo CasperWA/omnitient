@@ -99,10 +99,12 @@ class FixtureDispatcher:
         self.report = report
         self.on_launch = on_launch
         self.launches: list[str] = []
+        self.sent: list[tuple[str, str]] = []  # the model and effort each launch got
         self.collected: list[str] = []
 
-    def launch(self, instruction: str) -> str:
+    def launch(self, instruction: str, model: str = "", effort: str = "") -> str:
         self.launches.append(instruction)
+        self.sent.append((model, effort))
         if self.on_launch:
             self.on_launch()
         if self.behaviour == "refuse":
@@ -176,6 +178,13 @@ class Session:
     def mark(self, run_no: int, state: str, *extra: object) -> tuple[int, str, str]:
         if state == "launching" and "--bundle" not in extra:
             extra = (*extra, "--bundle", self.bundle.directory)
+        if state == "launching" and "--expect-token" not in extra:
+            _, out, _ = self.preview()
+            found = re.search(r"^launch token: (\S+)$", out, re.MULTILINE)
+            extra = (
+                *extra, "--model", self.model, "--effort", self.effort,
+                "--expect-token", found.group(1) if found else "no-token",
+            )  # fmt: skip
         return self.run(
             "review", "dispatch", "mark", "--ledger", self.ledger,
             "--key", self.key, "--run", run_no, "--to", state, *extra,
@@ -207,7 +216,9 @@ class Session:
             run_no = int(re.search(r"^run: (\d+)$", begun, re.MULTILINE).group(1))  # type: ignore[union-attr]
         assert self.mark(run_no, "launching")[0] == 0
         try:
-            got = self.dispatcher.launch(self.bundle.instruction)
+            got = self.dispatcher.launch(
+                self.bundle.instruction, self.model, self.effort
+            )
         except Refused:
             assert self.mark(run_no, "failed", "--note", "refused")[0] == 0
             return "failed"
@@ -1469,8 +1480,13 @@ class TestCheckoutObservation:
         assert code == 1
         assert "dispatch.baseline_required" in err
         assert state_of(records(ledger_dir)[0]) == "prepared"
+        launch = re.search(r"^launch token: (\S+)$", s.preview()[1], re.MULTILINE)
+        assert launch is not None
         checkout_tree.path.rename(checkout_tree.path.with_name("moved-away"))
-        code, _, err = s.mark(1, "launching")
+        code, _, err = s.mark(
+            1, "launching", "--model", "opus", "--effort", "high",
+            "--expect-token", launch.group(1),
+        )  # fmt: skip
         assert code == 1
         assert "dispatch.observation_failed" in err
         assert state_of(records(ledger_dir)[0]) == "prepared"
@@ -1783,3 +1799,422 @@ class TestDuplicateProtectionKeepsItsGuarantees:
         assert code == 1
         assert "dispatch.transition" in err
         assert records(ledger_dir)[0].read_bytes() == before
+
+
+class TestEveryWriteReadsBack:
+    """F1: a successful write is a record the normal reader reads back."""
+
+    def ambiguous(self, session: Callable[..., Session], tree: Tree) -> Session:
+        s = TestCheckoutObservation().make(session, tree, behaviour="vanish")
+        assert s.action() == "ambiguous"
+        return s
+
+    def test_only_result_records_a_returned_run(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree
+    ) -> None:
+        s = self.ambiguous(session, checkout_tree)
+        before = records(ledger_dir)[0].read_bytes()
+        for state in ("ambiguous", "dispatched"):
+            code, _, err = s.mark(1, "returned", "--handle", "agent-1")
+            assert code == 1
+            assert "dispatch.result_required" in err
+            assert records(ledger_dir)[0].read_bytes() == before
+            assert not list(ledger_dir.glob(".tmp-*"))
+            if state == "ambiguous":
+                assert s.mark(1, "dispatched", "--handle", "agent-1")[0] == 0
+                before = records(ledger_dir)[0].read_bytes()
+        # The key is still usable: it is read, shown, and the result path works.
+        assert show_run(s)
+        assert s.preview()[0] == 0
+        assert s.collect(1, "agent-1", None) == "returned:matched"
+        record = dispatch.parse_record(records(ledger_dir)[0].read_bytes())
+        assert record.state == "returned"
+        assert record.result is not None
+        assert record.result.outcome == "matched"
+
+    def test_the_library_does_not_advance_to_returned_either(
+        self, bundle: Bundle
+    ) -> None:
+        record = TestBaselineRules().launched(bundle)
+        with pytest.raises(OmnitientError) as exc:
+            dispatch.advance(record, "returned", at="2026-01-02T03:04:07Z")
+        assert exc.value.diagnostics[0].code == "dispatch.result_required"
+
+    @pytest.mark.parametrize("ending", ["failed", "result"])
+    def test_the_history_boundary_refuses_before_a_record_becomes_unreadable(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree,
+        ending: str,
+    ) -> None:  # fmt: skip
+        s = self.ambiguous(session, checkout_tree)
+        refused = 0
+        for turn in range(80):
+            before = records(ledger_dir)[0].read_bytes()
+            state = "dispatched" if turn % 2 == 0 else "ambiguous"
+            code, _, err = s.mark(1, state, "--handle", "agent-1")
+            if code != 0:
+                assert "dispatch.history_full" in err
+                assert records(ledger_dir)[0].read_bytes() == before
+                refused += 1
+                break
+            # every write so far reads back
+            dispatch.parse_record(records(ledger_dir)[0].read_bytes())
+        assert refused == 1
+        data = run_json(ledger_dir)
+        assert len(data["history"]) == dispatch.OPEN_EVENTS  # type: ignore[arg-type]
+        assert show_run(s)  # the review key is still usable
+        assert s.preview()[0] == 0
+        if ending == "failed":
+            code, _, err = s.mark(1, "failed", "--note", "ended at the limit")
+            assert code == 0, err
+        else:
+            assert s.collect(1, "agent-1", None) == "returned:matched"
+        final = dispatch.parse_record(records(ledger_dir)[0].read_bytes())
+        assert len(final.history) == dispatch.OPEN_EVENTS + 1
+        assert final.state == ending.replace("result", "returned")
+        assert show_run(s)
+
+    def test_a_key_stays_usable_after_the_boundary_for_a_new_run(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree
+    ) -> None:
+        s = self.ambiguous(session, checkout_tree)
+        for turn in range(80):
+            state = "dispatched" if turn % 2 == 0 else "ambiguous"
+            if s.mark(1, state, "--handle", "agent-1")[0] != 0:
+                break
+        assert s.mark(1, "failed")[0] == 0
+        s.dispatcher.behaviour = "ok"
+        s.dispatcher.report = good_report(checkout_tree)
+        assert s.action(new_run=True).startswith("returned")
+        assert len(records(ledger_dir)) == 2
+
+    @staticmethod
+    def open_run(bundle: Bundle, events: int) -> dispatch.Record:
+        """A launched run that has gone back and forth, with ``events`` events."""
+        at = "2026-01-02T03:04:07Z"
+        states = ["prepared", "launching", "dispatched"]
+        while len(states) < events:
+            states.append("ambiguous" if states[-1] == "dispatched" else "dispatched")
+        return replace(
+            TestBaselineRules().launched(bundle),
+            state=states[-1],  # type: ignore[arg-type]
+            handle="agent-1",
+            history=tuple(dispatch.Event(st, at) for st in states),  # type: ignore[arg-type]
+        )
+
+    def test_the_ends_of_a_run_keep_their_places_in_the_history(
+        self, bundle: Bundle
+    ) -> None:
+        at = "2026-01-02T03:04:08Z"
+        full = self.open_run(bundle, dispatch.OPEN_EVENTS)
+        assert len(full.history) == dispatch.OPEN_EVENTS
+        with pytest.raises(OmnitientError) as exc:
+            dispatch.advance(full, "ambiguous", at=at)
+        assert exc.value.diagnostics[0].code == "dispatch.history_full"
+        seen = dispatch.observed(at, snapshot())
+        ended = dispatch.advance(full, "failed", at=at, observation=seen)
+        assert dispatch.parse_record(dispatch.dumps_record(ended)) == ended
+        result = dispatch.check_report("x", TestPrepared.facts(bundle))
+        done = dispatch.returned(full, result, at=at, observation=seen)
+        assert dispatch.parse_record(dispatch.dumps_record(done)) == done
+
+    def test_the_reader_accepts_what_the_boundary_allows_and_no_more(
+        self, bundle: Bundle
+    ) -> None:
+        at = "2026-01-02T03:04:08Z"
+        # A run an older writer left open at 32 events can still record its end.
+        older = self.open_run(bundle, dispatch.MAX_EVENTS - 1)
+        ended = dispatch.advance(
+            older, "failed", at=at, observation=dispatch.observed(at, snapshot())
+        )
+        assert len(ended.history) == dispatch.MAX_EVENTS
+        assert dispatch.parse_record(dispatch.dumps_record(ended)) == ended
+        too_long = self.open_run(bundle, dispatch.MAX_EVENTS + 1)
+        with pytest.raises(OmnitientError) as exc:
+            dispatch.dumps_record(too_long)
+        assert exc.value.diagnostics[0].code == "dispatch.record_unreadable"
+        assert "history must hold" in exc.value.diagnostics[0].message
+
+
+class TestPrepared:
+    @staticmethod
+    def facts(bundle: Bundle) -> dispatch.Prepared:
+        from omnitient.cli import _dispatch_prepared
+
+        return _dispatch_prepared(bundle.directory)[0]
+
+
+class TestResumingAPreparedRun:
+    """F3: what is recorded, what is shown and what is sent agree before a launch."""
+
+    def begun(self, session: Callable[..., Session]) -> Session:
+        s = session()
+        _, out, _ = s.preview()
+        token = re.search(r"^dispatch token: (\S+)$", out, re.MULTILINE).group(1)  # type: ignore[union-attr]
+        code, _, err = s.run(
+            "review", "dispatch", "begin", *s.common(), "--expect-token", token
+        )
+        assert code == 0, err
+        s.key = re.search(r"^dispatch key: (\w+)$", out, re.MULTILINE).group(1)  # type: ignore[union-attr]
+        return s
+
+    def launch_token(self, s: Session) -> str:
+        _, out, _ = s.preview()
+        found = re.search(r"^launch token: (\S+)$", out, re.MULTILINE)
+        assert found is not None, out
+        return found.group(1)
+
+    def launching(
+        self, s: Session, token: str, model: str = "opus", effort: str = "high"
+    ) -> tuple[int, str, str]:
+        return s.run(
+            "review", "dispatch", "mark", "--ledger", s.ledger, "--key", s.key,
+            "--run", 1, "--to", "launching", "--bundle", s.bundle.directory,
+            "--model", model, "--effort", effort, "--expect-token", token,
+        )  # fmt: skip
+
+    def test_unchanged_settings_resume_and_send_what_was_recorded(
+        self, session: Callable[..., Session], ledger_dir: Path
+    ) -> None:
+        self.begun(session)
+        resumed = session()  # the first session ended before it launched
+        assert resumed.action() == "returned:matched"
+        assert resumed.dispatcher.sent == [("opus", "high")]
+        data = run_json(ledger_dir)
+        assert data["requested"] == {
+            "route": "subagent",
+            "model": "opus",
+            "effort": "high",
+        }
+        assert len(records(ledger_dir)) == 1
+
+    def test_the_launch_token_is_the_same_before_and_after_begin(
+        self, session: Callable[..., Session]
+    ) -> None:
+        s = session()
+        _, before, _ = s.preview()
+        first = re.search(r"^launch token: (\S+)$", before, re.MULTILINE)
+        assert first is not None
+        s = self.begun(session)
+        assert self.launch_token(s) == first.group(1)
+
+    def test_a_preview_for_other_settings_than_the_recorded_run_gives_no_token(
+        self, session: Callable[..., Session], ledger_dir: Path
+    ) -> None:
+        self.begun(session)
+        before = records(ledger_dir)[0].read_bytes()
+        for other in (
+            {"model": "sonnet"},
+            {"effort": "low"},
+            {"model": "sonnet", "effort": "medium"},
+        ):
+            drifted = session(**other)
+            code, out, _ = drifted.preview()
+            assert code == 3
+            assert "no usable dispatch token" in out
+            assert "was recorded with route subagent, model opus, effort high" in out
+            assert "launch token" not in out
+            assert not re.search(r"^dispatch token: ", out, re.MULTILINE)
+            assert drifted.action() == "stopped"
+            assert drifted.dispatcher.launches == []
+        assert records(ledger_dir)[0].read_bytes() == before
+
+    def test_what_is_sent_must_be_what_was_recorded_and_shown(
+        self, session: Callable[..., Session], ledger_dir: Path
+    ) -> None:
+        s = self.begun(session)
+        token = self.launch_token(s)
+        before = records(ledger_dir)[0].read_bytes()
+        cases = [
+            (("sonnet", "high"), token, "dispatch.request_mismatch"),
+            (("opus", "low"), token, "dispatch.request_mismatch"),
+            (("opus", "high"), f"{dispatch.LAUNCH_TAG}.{'0' * 64}", "dispatch.changed"),
+            (("opus", "high"), "stale", "dispatch.changed"),
+        ]
+        for (model, effort), tok, code_name in cases:
+            code, _, err = self.launching(s, tok, model, effort)
+            assert code == 1
+            assert code_name in err
+            assert records(ledger_dir)[0].read_bytes() == before
+            assert not list(ledger_dir.glob(".tmp-*"))
+        # Nothing was consumed: the run still launches once, with the right settings.
+        assert self.launching(s, token)[0] == 0
+        assert state_of(records(ledger_dir)[0]) == "launching"
+
+    def test_the_facts_to_launch_are_required(
+        self, session: Callable[..., Session], ledger_dir: Path
+    ) -> None:
+        s = self.begun(session)
+        before = records(ledger_dir)[0].read_bytes()
+        code, _, err = s.run(
+            "review", "dispatch", "mark", "--ledger", ledger_dir, "--key", s.key,
+            "--run", 1, "--to", "launching", "--bundle", s.bundle.directory,
+        )  # fmt: skip
+        assert code == 1
+        assert "dispatch.launch_facts_required" in err
+        assert records(ledger_dir)[0].read_bytes() == before
+
+    def test_a_token_from_another_preparation_is_refused(
+        self, session: Callable[..., Session], preparer: Prepare, tmp_path: Path,
+        ledger_dir: Path,
+    ) -> None:  # fmt: skip
+        s = self.begun(session)
+        other = tmp_path / "bundle-elsewhere"
+        assert preparer("regular", out=other)[0] == 0
+        elsewhere = replace(s.bundle, directory=other)
+        stale = self.launch_token(
+            Session(s.run, elsewhere, ledger_dir, s.dispatcher, s.model, s.effort)
+        )
+        before = records(ledger_dir)[0].read_bytes()
+        code, _, err = self.launching(s, stale)
+        assert code == 1
+        assert "dispatch.changed" in err
+        assert records(ledger_dir)[0].read_bytes() == before
+
+    def test_only_the_latest_run_is_launched(
+        self, session: Callable[..., Session], ledger_dir: Path
+    ) -> None:
+        s = self.begun(session)
+        _, out, _ = s.preview()
+        token = re.search(r"^dispatch token: (\S+)$", out, re.MULTILINE).group(1)  # type: ignore[union-attr]
+        code, _, err = s.run(
+            "review", "dispatch", "begin", *s.common(), "--expect-token", token,
+            "--new-run",
+        )  # fmt: skip
+        assert code == 0, err
+        code, _, err = self.launching(s, self.launch_token(s))
+        assert code == 1
+        assert "dispatch.changed" in err
+        assert state_of(records(ledger_dir)[0]) == "prepared"
+
+    def test_duplicate_launch_protection_is_unchanged(
+        self, session: Callable[..., Session]
+    ) -> None:
+        s = self.begun(session)
+        token = self.launch_token(s)
+        assert self.launching(s, token)[0] == 0
+        code, _, err = self.launching(s, token)  # a second launch of the same run
+        assert code == 1
+        assert "dispatch.transition" in err
+        assert session().action() == "reconcile"
+
+
+class TestAnUnlaunchedLegacyRunThatFailed:
+    """F4: no launch occurred, and a launched legacy run's baseline is unavailable."""
+
+    AT = "2026-01-02T03:04:05Z"
+
+    def test_a_legacy_run_that_failed_before_any_launch_has_nothing_to_compare(
+        self, session: Callable[..., Session], bundle: Bundle, ledger_dir: Path
+    ) -> None:
+        TestRecordsFromBeforeTheBaseline().legacy(bundle, ledger_dir, "failed")
+        record = dispatch.parse_record(records(ledger_dir)[0].read_bytes())
+        assert record.version == 1
+        check = dispatch.check_of(record)
+        assert check.kind == "not_applicable"
+        s = session()
+        s.preview()
+        _, out, _ = s.preview()
+        s.key = re.search(r"^dispatch key: (\w+)$", out, re.MULTILINE).group(1)  # type: ignore[union-attr]
+        shown = show_run(s)
+        assert "no launch occurred" in shown
+        assert "nothing to compare" in shown
+        assert "predates the baseline" not in shown
+        assert "COULD NOT BE COMPLETED" not in shown
+
+    @pytest.mark.parametrize(
+        "states",
+        [
+            ("launching", "failed"),
+            ("launching", "dispatched", "failed"),
+            ("launching", "ambiguous", "failed"),
+        ],
+    )
+    def test_a_launched_legacy_run_keeps_its_unavailable_baseline(
+        self, session: Callable[..., Session], bundle: Bundle, ledger_dir: Path,
+        states: tuple[str, ...],
+    ) -> None:  # fmt: skip
+        TestRecordsFromBeforeTheBaseline().legacy(bundle, ledger_dir, *states)
+        record = dispatch.parse_record(records(ledger_dir)[0].read_bytes())
+        assert dispatch.check_of(record).kind == "incomplete"
+        s = session()
+        _, out, _ = s.preview()
+        s.key = re.search(r"^dispatch key: (\w+)$", out, re.MULTILINE).group(1)  # type: ignore[union-attr]
+        shown = show_run(s)
+        assert "predates the baseline" in shown
+        assert "COULD NOT BE COMPLETED" in shown
+        assert "no launch occurred" not in shown
+
+    def test_a_current_run_that_failed_before_any_launch_says_so_too(
+        self, session: Callable[..., Session], ledger_dir: Path
+    ) -> None:
+        s = TestResumingAPreparedRun().begun(session)
+        code, out, err = s.mark(1, "failed", "--note", "not started")
+        assert code == 0, err
+        assert "no launch occurred" in out
+        assert (
+            dispatch.check_of(
+                dispatch.parse_record(records(ledger_dir)[0].read_bytes())
+            ).kind
+            == "not_applicable"
+        )
+
+
+class TestWhatTheReviewerReceives:
+    """F2: the coordinator supplies one instruction; the runtime may add context."""
+
+    FILES = (
+        SRC.parent.parent / "docs" / "review-dispatch-contract.md",
+        SRC.parent.parent
+        / ".claude"
+        / "skills"
+        / "omnitient-review-dispatch"
+        / "SKILL.md",
+        SRC / "dispatch.py",
+        SRC / "cli.py",
+    )
+
+    def test_no_wording_promises_that_the_prompt_is_all_a_reviewer_receives(
+        self,
+    ) -> None:
+        for path in self.FILES:
+            text = path.read_text().lower()
+            for overstated in (
+                "the prompt is all it receives",
+                "reviewer receives the one generated line and nothing else",
+                "is given exactly this one line, and nothing else",
+                "starts an independent context from the prompt it is given",
+            ):
+                assert overstated not in text, (path.name, overstated)
+
+    def test_the_preview_states_what_the_coordinator_supplies_and_what_the_runtime_may_add(
+        self, session: Callable[..., Session], bundle: Bundle
+    ) -> None:
+        _, out, _ = session().preview()
+        assert "the coordinator supplies exactly this one generated instruction:" in out
+        assert bundle.instruction in out.splitlines()
+        section = out[out.index("context the runtime may supply on its own:") :]
+        assert "the project's instruction files" in section
+        assert "memory index" in section
+        assert "Git status information" in section
+        assert "does not promise to be the same in every session" in section
+        assert "the archive is the coordinator's" in section
+        assert (
+            "takes precedence over a standing instruction to save a summary" in section
+        )
+
+    def test_the_enforced_list_does_not_claim_isolation(self) -> None:
+        enforced = " ".join(dispatch.SUBAGENT.enforced)
+        assert "does not inherit this conversation" in enforced
+        assert "exactly the one generated instruction" in enforced
+        assert "independent" not in enforced
+        assert any("standing context" in t for t in dispatch.SUBAGENT.standing_context)
+
+    def test_the_contract_and_skill_say_the_same(self) -> None:
+        contract, skill = (p.read_text() for p in self.FILES[:2])
+        for text in (contract, skill):
+            assert "standing context" in text
+            assert "memory index" in text
+            assert "coordinator" in text
+        assert "not promised to be the same in every session" in contract
+        assert "read-only instruction takes precedence" in contract
+        assert "never as the prompt being all the reviewer receives" in skill

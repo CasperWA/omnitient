@@ -1321,7 +1321,7 @@ def cmd_dispatch_preview(args: argparse.Namespace) -> int:
             facts.prepared, facts.requested, facts.request_file, facts.runs
         )
     )
-    _out("the reviewer is given exactly this one line, and nothing else:")
+    _out("the coordinator supplies exactly this one generated instruction:")
     _out(facts.instruction)
     problems = []
     try:
@@ -1353,10 +1353,28 @@ def cmd_dispatch_preview(args: argparse.Namespace) -> int:
             "the runtime interface cannot select the requested model and effort; "
             "no run is consumed until the owner decides what to request"
         )
+    last = facts.runs[-1] if facts.runs else None
+    if last is not None and last.state == "prepared":
+        # A resumed run keeps what it was recorded with; what is shown, confirmed
+        # and then sent must be that.
+        disagreement = dispatch.request_disagreement(last, facts.requested)
+        if disagreement is not None:
+            problems.append(
+                f"{disagreement}; the run keeps its recorded request, so ask for "
+                "that (or for another run with --new-run, the owner's explicit "
+                "choice), and no reviewer run is consumed"
+            )
     if problems:
         _shown(f"no usable dispatch token: {reason}" for reason in problems)
         return EXIT_NOT_READY
     _out(f"dispatch token: {facts.token}")
+    if dispatch.next_step(last) == "launch":
+        _out(
+            "launch token: "
+            + dispatch.launch_token(
+                facts.prepared, facts.requested, facts.instruction, facts.runs
+            )
+        )
     _out("nothing was launched and nothing was written")
     return EXIT_OK
 
@@ -1428,19 +1446,58 @@ def cmd_dispatch_begin(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _baseline_for(args: argparse.Namespace) -> dispatch.Snapshot:
-    """The baseline to record with the transition to launching, observed now."""
+def _baseline_for(
+    args: argparse.Namespace, held: ledger.Ledger, before: dispatch.Record
+) -> dispatch.Snapshot:
+    """The baseline to record with the transition to launching, observed now.
+
+    Before the checkout is read, the request recorded for the run, the one shown
+    to the owner (the launch token) and the model and effort about to be sent to
+    the runtime must agree; if they do not, nothing is launched or changed.
+    """
     if args.bundle is None:
         raise refusal(
             "dispatch.baseline_required",
             "--bundle names the prepared bundle whose checkout is observed; no "
             "launch is recorded without a baseline, and nothing was changed",
         )
-    prepared, _ = _dispatch_prepared(args.bundle)
+    if args.model is None or args.effort is None or args.expect_token is None:
+        raise refusal(
+            "dispatch.launch_facts_required",
+            "--model and --effort (what is sent to the runtime) and "
+            "--expect-token (the preview's launch token) are required with "
+            "--to launching, so that what is launched is what was shown; nothing "
+            "was changed",
+        )
+    prepared, request_file = _dispatch_prepared(args.bundle)
     if prepared.key.key_id != args.key:
         raise refusal(
             "dispatch.key_mismatch",
             "the bundle is not the one this run was recorded for",
+        )
+    sent = dispatch.check_requested(args.model, args.effort)
+    disagreement = dispatch.request_disagreement(before, sent)
+    if disagreement is not None:
+        raise refusal(
+            "dispatch.request_mismatch",
+            f"{disagreement}; nothing was launched and the record is unchanged",
+        )
+    runs = held.runs(args.key)
+    if runs[-1].run != before.run:
+        raise refusal(
+            "dispatch.changed",
+            "a later run is recorded for this review, so this one is not launched; "
+            "nothing was changed",
+        )
+    instruction = review.regular_instruction_for(
+        request_file, prepared.key.candidate_commit
+    )
+    if args.expect_token != dispatch.launch_token(prepared, sent, instruction, runs):
+        raise refusal(
+            "dispatch.changed",
+            "what the owner confirmed (the request, the model and effort, the "
+            "instruction or the recorded runs) is not what would be launched; "
+            "nothing was launched and the record is unchanged. Show a new preview.",
         )
     return _observe_checkout(prepared)
 
@@ -1452,10 +1509,14 @@ def _observation_lines(record: dispatch.Record) -> None:
 def cmd_dispatch_mark(args: argparse.Namespace) -> int:
     with ledger.locked(_ledger_path(args)) as held:
         before = _run_of(held, args.key, args.run)
-        baseline = _baseline_for(args) if args.to == "launching" else None
+        baseline = (
+            _baseline_for(args, held, before)
+            if args.to == "launching" and before.state == "prepared"
+            else None
+        )
         # The comparison is made before the run is recorded as ended, so it
         # comes before anything is reported.
-        observation = _observation_after(before) if args.to in dispatch.ENDED else None
+        observation = _observation_after(before) if args.to == "failed" else None
         after = dispatch.advance(
             before,
             args.to,
@@ -2290,6 +2351,21 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="DIR",
         help="required with --to launching: the prepared bundle whose checkout is "
         "observed for the baseline, recorded together with the transition",
+    )
+    p.add_argument(
+        "--model",
+        metavar="ALIAS",
+        help="with --to launching: the model alias about to be sent to the runtime",
+    )
+    p.add_argument(
+        "--effort",
+        metavar="LEVEL",
+        help="with --to launching: the effort level about to be sent to the runtime",
+    )
+    p.add_argument(
+        "--expect-token",
+        metavar="TOKEN",
+        help="with --to launching: the launch token the preview printed",
     )
     p.add_argument("--handle", metavar="ID", help="the runtime's dispatch handle")
     p.add_argument("--reported-model", metavar="NAME")
