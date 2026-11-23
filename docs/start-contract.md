@@ -231,7 +231,7 @@ Package text and embedded context are never part of a command.
 
 Claude Code 2.1.327 discovers `.claude/skills/<name>/SKILL.md` and invokes it as `/<name>`; the frontmatter keys used are `name`, `description`, `argument-hint`, `disable-model-invocation` and `allowed-tools`.
 
-Tracking: the repository's `.gitignore` un-ignores `.claude/` and then ignores everything in it except `.claude/skills/omnitient-start/`, so settings, worktrees, agent memory and other skills stay out of the repository even where a global rule hides `.claude/`.
+Tracking: the repository's `.gitignore` un-ignores `.claude/` and then ignores everything in it except the shipped skills `.claude/skills/omnitient-start/` and `.claude/skills/omnitient-review-dispatch/` ([review-dispatch-contract.md](review-dispatch-contract.md)), so settings, worktrees, agent memory and other skills stay out of the repository even where a global rule hides `.claude/`.
 
 ## 3. Not covered, and not verified
 

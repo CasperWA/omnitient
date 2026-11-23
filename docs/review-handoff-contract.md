@@ -250,7 +250,7 @@ So the withholding is of the handoff's text, not of the files on the host.
 
 ## 6. Not covered
 
-- Launching a reviewer, running a review, controller state changes, automatic Codex dispatch, and changes to the installed skill or its policy.
+- Launching a reviewer, running a review, controller state changes, automatic Codex dispatch, and changes to the installed skill or its policy. Launching one regular reviewer from the project window, and recording that dispatch, is the owner-invoked action of [review-dispatch-contract.md](review-dispatch-contract.md); it reuses this command and its bundle unchanged, and the Codex track stays owner-invoked.
 - Remote retrieval, Git changes, CI trust assertions, approvals, closeout, provider changes, publication and merge.
 - A dashboard, a scheduler, a new evidence store and transcript import.
 - Bare repositories, a repository directory that is not the top of its work tree, and a repository that Git refuses to open (for example for its ownership).

@@ -374,13 +374,26 @@ def codex_instruction(pkg: WorkPackage, digest: str, comparison: Comparison) -> 
     return text
 
 
+def end_marker_for(candidate: str) -> str:
+    """The last line of a complete request file, from the candidate commit id."""
+    return f"End of review request {candidate[:12]}."
+
+
 def end_marker(comparison: Comparison) -> str:
     """The last line of a complete request file."""
-    return f"End of review request {comparison.candidate[:12]}."
+    return end_marker_for(comparison.candidate)
 
 
 def regular_instruction(request_file: Path, comparison: Comparison) -> str:
-    """The short instruction for a fresh read-only session, naming the file.
+    """The short instruction for a fresh read-only session, naming the file."""
+    return regular_instruction_for(request_file, comparison.candidate)
+
+
+def regular_instruction_for(request_file: Path, candidate: str) -> str:
+    """:func:`regular_instruction` from the candidate commit id alone.
+
+    The dispatch record (docs/review-dispatch-contract.md) rebuilds the
+    instruction from a verified bundle, which holds the id and not a comparison.
 
     The file is written before the manifest, and a file can stop anywhere if the
     preparation is interrupted, so the reader applies the reader rule of
@@ -393,7 +406,7 @@ def regular_instruction(request_file: Path, comparison: Comparison) -> str:
         "independent read-only review: do not edit, commit or push anything. First "
         "verify the bundle as the file's first paragraph says: "
         f"{MANIFEST_FILE} beside it must list the file with its SHA-256, and the "
-        f'last line must be "{end_marker(comparison)}". Stop and report if either '
+        f'last line must be "{end_marker_for(candidate)}". Stop and report if either '
         "check fails or cannot be made."
     )
 

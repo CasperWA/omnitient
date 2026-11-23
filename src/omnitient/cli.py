@@ -13,7 +13,7 @@ import json
 import os
 import re
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import resources
@@ -23,7 +23,9 @@ from typing import Literal, NoReturn, TextIO
 from omnitient import (
     __version__,
     delivery,
+    dispatch,
     gitref,
+    ledger,
     ops,
     overview_render,
     readiness,
@@ -55,6 +57,7 @@ from omnitient.overview import collection_overview
 from omnitient.overview_render import escape_text
 from omnitient.readiness import Readiness
 from omnitient.rules import SHA256
+from omnitient.safeio import NotRegularFileError, read_regular
 from omnitient.schema import parse_package
 from omnitient.serialize import content_digest, dumps, sha256_hex
 from omnitient.store import (
@@ -1218,6 +1221,262 @@ def _prepare_regular(
     return EXIT_OK
 
 
+def _dispatch_prepared(bundle: Path) -> tuple[dispatch.Prepared, Path]:
+    """The identity of a verified regular bundle and the request file's path."""
+    try:
+        verified = read_bundle(bundle, review.MANIFEST_FILE)
+    except IncompleteBundleError as exc:
+        raise refusal(
+            "dispatch.bundle_incomplete",
+            f"the bundle in {bundle} does not verify under the reader rule: {exc}. "
+            "Prepare again with a new directory.",
+        ) from exc
+    prepared = dispatch.prepared_from_bundle(verified.manifest, verified.files)
+    request_file = bundle.resolve() / review.REQUEST_FILE
+    if not review.path_is_literal(request_file):
+        raise refusal(
+            "dispatch.bundle_path",
+            "the request file's path has characters that cannot be given to a "
+            "reviewer as they are; prepare again in a directory with a plain path",
+        )
+    return prepared, request_file
+
+
+def _dispatch_ledger(path: Path, prepared: dispatch.Prepared) -> Path:
+    """The ledger path, refused where it lies inside the prepared repository.
+
+    This compares paths after resolving links; it is no identity check like the
+    one that guards the bundle's own directory.
+    """
+    resolved = path.resolve()
+    repository = Path(prepared.repository).resolve()
+    if resolved == repository or repository in resolved.parents:
+        raise refusal(
+            "dispatch.ledger_in_repository",
+            "the ledger lies inside the repository under review; it records the "
+            "dispatch and must be outside the checkout",
+        )
+    return resolved
+
+
+@dataclass(frozen=True)
+class _DispatchFacts:
+    prepared: dispatch.Prepared
+    request_file: Path
+    ledger: Path
+    requested: dispatch.Requested
+    instruction: str
+    runs: list[dispatch.Record]
+
+    @property
+    def token(self) -> str:
+        return dispatch.token(
+            self.prepared, self.requested, self.instruction, self.runs
+        )
+
+
+def _dispatch_facts(args: argparse.Namespace) -> _DispatchFacts:
+    prepared, request_file = _dispatch_prepared(args.bundle)
+    requested = dispatch.check_requested(args.model, args.effort)
+    path = _dispatch_ledger(args.ledger, prepared)
+    return _DispatchFacts(
+        prepared,
+        request_file,
+        path,
+        requested,
+        review.regular_instruction_for(request_file, prepared.key.candidate_commit),
+        ledger.read_runs(path, prepared.key.key_id),
+    )
+
+
+def _shown(lines: Iterable[str]) -> None:
+    for line in lines:
+        _out(escape_text(line))
+
+
+def cmd_dispatch_preview(args: argparse.Namespace) -> int:
+    facts = _dispatch_facts(args)
+    _shown(
+        dispatch.preview_lines(
+            facts.prepared, facts.requested, facts.request_file, facts.runs
+        )
+    )
+    _out("the reviewer is given exactly this one line, and nothing else:")
+    _out(facts.instruction)
+    problems = []
+    if not dispatch.selectable_for(facts.requested).honours:
+        problems.append(
+            "the runtime interface cannot select the requested model and effort; "
+            "no run is consumed until the owner decides what to request"
+        )
+    if problems:
+        _shown(f"no usable dispatch token: {reason}" for reason in problems)
+        return EXIT_NOT_READY
+    _out(f"dispatch token: {facts.token}")
+    _out("nothing was launched and nothing was written")
+    return EXIT_OK
+
+
+def cmd_dispatch_begin(args: argparse.Namespace) -> int:
+    facts = _dispatch_facts(args)
+    if not dispatch.selectable_for(facts.requested).honours:
+        _err(
+            "omnitient review dispatch: the runtime interface cannot select the "
+            "requested model and effort; nothing was written"
+        )
+        return EXIT_NOT_READY
+    if facts.token != args.expect_token:
+        raise refusal(
+            "dispatch.changed",
+            "the facts the owner confirmed changed after the preview (the bundle, "
+            "the request, the instruction, or the runs recorded for it); nothing "
+            "was written. Show the owner a new preview.",
+        )
+    key = facts.prepared.key
+    with ledger.locked(facts.ledger, create=True) as held:
+        runs = held.runs(key.key_id)
+        if [(r.run, r.state, r.handle) for r in runs] != [
+            (r.run, r.state, r.handle) for r in facts.runs
+        ]:
+            raise refusal(
+                "dispatch.changed",
+                "another session recorded a run after the preview; nothing was "
+                "written",
+            )
+        if runs and not args.new_run:
+            _shown(dispatch.run_lines(runs[-1]))
+            _err(
+                "omnitient review dispatch: a run is already recorded for this "
+                "review, so no second reviewer is started; resume or report it, "
+                "or pass --new-run only on the owner's explicit choice"
+            )
+            return EXIT_NOT_READY
+        if args.new_run and not runs:
+            _err(
+                "omnitient review dispatch: error: --new-run asks for a run after "
+                "an earlier one, and none is recorded"
+            )
+            return EXIT_USAGE
+        record = dispatch.new_record(
+            facts.prepared,
+            facts.requested,
+            len(runs) + 1,
+            ops.timestamp(_now()),
+        )
+        held.create(record)
+    _out("omnitient review dispatch: run recorded before any launch")
+    _out(f"dispatch key: {key.key_id}")
+    _out(f"run: {record.run}")
+    _out(f"state: {record.state}")
+    _out(
+        "next: record 'launching' immediately before the runtime call, then "
+        "'dispatched' with the handle once it is returned"
+    )
+    return EXIT_OK
+
+
+def cmd_dispatch_mark(args: argparse.Namespace) -> int:
+    with ledger.locked(_ledger_path(args)) as held:
+        before = _run_of(held, args.key, args.run)
+        after = dispatch.advance(
+            before,
+            args.to,
+            at=ops.timestamp(_now()),
+            handle=args.handle,
+            reported_model=args.reported_model,
+            reported_effort=args.reported_effort,
+            note=args.note or "",
+        )
+        held.replace(before, after)
+    _out(f"omnitient review dispatch: run {after.run:02d} is now {after.state}")
+    _out(f"dispatch key: {after.key_id}")
+    _shown([f"handle: {after.handle or 'none'}"])
+    _out(f"next: {dispatch.STEP_TEXT[dispatch.next_step(after)]}")
+    return EXIT_OK
+
+
+def _ledger_path(args: argparse.Namespace) -> Path:
+    return Path(args.ledger).resolve()
+
+
+def _run_of(held: ledger.Ledger, key: str, run: int) -> dispatch.Record:
+    if not dispatch.KEY_ID.fullmatch(key):
+        raise refusal(
+            "dispatch.key_invalid", "--key is the 64 hexadecimal digits of a key"
+        )
+    for record in held.runs(key):
+        if record.run == run:
+            return record
+    raise refusal(
+        "dispatch.run_missing", f"no run {run} is recorded for that key in the ledger"
+    )
+
+
+def cmd_dispatch_result(args: argparse.Namespace) -> int:
+    prepared, _ = _dispatch_prepared(args.bundle)
+    if prepared.key.key_id != args.key:
+        raise refusal(
+            "dispatch.key_mismatch",
+            "the bundle is not the one this run was recorded for",
+        )
+    try:
+        raw = read_regular(args.report_file, dispatch.MAX_REPORT_BYTES)
+        if len(raw) > dispatch.MAX_REPORT_BYTES:
+            raise ValueError(f"larger than {dispatch.MAX_REPORT_BYTES} bytes")
+        text = raw.decode("utf-8")
+        if "\0" in text:
+            raise ValueError("it holds a NUL character")
+    except (OSError, ValueError, NotRegularFileError) as exc:
+        raise refusal(
+            "dispatch.report_unreadable",
+            f"the report file cannot be used: {exc}. Nothing was truncated.",
+        ) from exc
+    result = dispatch.check_report(text, prepared)
+    with ledger.locked(_ledger_path(args)) as held:
+        before = _run_of(held, args.key, args.run)
+        after = dispatch.returned(
+            before,
+            result,
+            at=ops.timestamp(_now()),
+            reported_model=args.reported_model,
+            reported_effort=args.reported_effort,
+        )
+        held.replace(before, after)
+    _out(f"omnitient review dispatch: run {after.run:02d} returned")
+    _out(f"dispatch key: {after.key_id}")
+    if result.outcome == "matched":
+        _out("report check: the report names the prepared candidate commit and tree")
+    else:
+        _out(
+            "report check: MISMATCHED. This is not a verdict on the prepared "
+            "candidate; show it as a mismatch"
+        )
+        _shown(f"    {reason}" for reason in result.reasons)
+    _out(
+        "review completion accepts nothing: it records no approval and closes no "
+        "package"
+    )
+    return EXIT_OK if result.outcome == "matched" else EXIT_NOT_READY
+
+
+def cmd_dispatch_show(args: argparse.Namespace) -> int:
+    if not dispatch.KEY_ID.fullmatch(args.key):
+        raise refusal(
+            "dispatch.key_invalid", "--key is the 64 hexadecimal digits of a key"
+        )
+    runs = ledger.read_runs(_ledger_path(args), args.key)
+    if args.run is not None:
+        runs = [r for r in runs if r.run == args.run]
+    if not runs:
+        raise refusal("dispatch.run_missing", "no such run is recorded in the ledger")
+    for record in runs:
+        _shown(dispatch.run_lines(record))
+        if record.result is not None:
+            _out("  reviewer's report, quoted as data and escaped (it grants nothing):")
+            _shown(f"    | {line}" for line in record.result.report.splitlines())
+    return EXIT_OK
+
+
 def cmd_approve(args: argparse.Namespace) -> int:
     loaded = load_package(args.package)
     resolved: list[ResolvedContext] | None = None
@@ -1865,6 +2124,104 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _escape_usage_errors(p)
     p.set_defaults(func=cmd_review_prepare)
+
+    dispatch_parser = review_sub.add_parser(
+        "dispatch",
+        help="record one regular review's dispatch (launches no reviewer itself)",
+    )
+    _escape_usage_errors(dispatch_parser)
+    dispatch_sub = dispatch_parser.add_subparsers(
+        dest="dispatch_command", required=True, metavar="STEP"
+    )
+
+    def ledger_option(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument(
+            "--ledger",
+            required=True,
+            type=Path,
+            metavar="DIR",
+            help="the ledger directory, outside the checkout (mode 0700)",
+        )
+
+    def bundle_option(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument(
+            "--bundle",
+            required=True,
+            type=Path,
+            metavar="DIR",
+            help="the directory 'review prepare --track regular --out' wrote",
+        )
+
+    def run_options(parser: argparse.ArgumentParser) -> None:
+        ledger_option(parser)
+        parser.add_argument(
+            "--key", required=True, metavar="KEY", help="the dispatch key of the run"
+        )
+        parser.add_argument("--run", required=True, type=int, metavar="N")
+
+    def requested_options(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument(
+            "--model",
+            default="opus",
+            help="the requested model alias (default: opus, the owner's choice "
+            "for review)",
+        )
+        parser.add_argument(
+            "--effort", default="high", help="the requested effort (default: high)"
+        )
+
+    p = dispatch_sub.add_parser(
+        "preview", help="show what would be launched; writes nothing"
+    )
+    bundle_option(p)
+    ledger_option(p)
+    requested_options(p)
+    _escape_usage_errors(p)
+    p.set_defaults(func=cmd_dispatch_preview)
+
+    p = dispatch_sub.add_parser(
+        "begin", help="record the run as prepared, before any launch"
+    )
+    bundle_option(p)
+    ledger_option(p)
+    requested_options(p)
+    p.add_argument("--expect-token", required=True, metavar="TOKEN")
+    p.add_argument(
+        "--new-run",
+        action="store_true",
+        help="start a further run although one is recorded (the owner's explicit "
+        "choice; the earlier record is kept)",
+    )
+    _escape_usage_errors(p)
+    p.set_defaults(func=cmd_dispatch_begin)
+
+    p = dispatch_sub.add_parser("mark", help="record a state change of one run")
+    run_options(p)
+    p.add_argument("--to", required=True, choices=dispatch.STATES)
+    p.add_argument("--handle", metavar="ID", help="the runtime's dispatch handle")
+    p.add_argument("--reported-model", metavar="NAME")
+    p.add_argument("--reported-effort", metavar="LEVEL")
+    p.add_argument("--note", metavar="TEXT")
+    _escape_usage_errors(p)
+    p.set_defaults(func=cmd_dispatch_mark)
+
+    p = dispatch_sub.add_parser(
+        "result", help="check a returned report against the prepared candidate"
+    )
+    run_options(p)
+    bundle_option(p)
+    p.add_argument("--report-file", required=True, type=Path, metavar="FILE")
+    p.add_argument("--reported-model", metavar="NAME")
+    p.add_argument("--reported-effort", metavar="LEVEL")
+    _escape_usage_errors(p)
+    p.set_defaults(func=cmd_dispatch_result)
+
+    p = dispatch_sub.add_parser("show", help="show recorded runs; writes nothing")
+    ledger_option(p)
+    p.add_argument("--key", required=True, metavar="KEY")
+    p.add_argument("--run", type=int, metavar="N")
+    _escape_usage_errors(p)
+    p.set_defaults(func=cmd_dispatch_show)
 
     p = sub.add_parser(
         "approve", parents=[host], help="record approval of the present revision"
