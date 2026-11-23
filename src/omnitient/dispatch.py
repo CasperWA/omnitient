@@ -18,6 +18,11 @@ Three kinds of statement are kept apart everywhere they appear: access that the
 runtime enforces, instructions given to the reviewer, and facts that the
 coordinator can observe afterwards. An instruction is never worded as an
 enforced permission.
+
+For the first live pilot (decision D2) read-only work is only instructed, so the
+coordinator records a :class:`Snapshot` of the checkout immediately before the
+launch and compares a second one with it when the run ends. This module holds the
+data, the comparison and the wording; :mod:`omnitient.gitref` takes the snapshots.
 """
 
 from __future__ import annotations
@@ -37,7 +42,10 @@ from omnitient.rules import ENGINE_ID, PACKAGE_ID, SHA256, TIMESTAMP
 from omnitient.safeio import loads_strict
 
 RECORD_SCHEMA = "omnitient/review-dispatch-record"
-RECORD_SCHEMA_VERSION = 1
+RECORD_SCHEMA_VERSION = 2
+# Records written before the baseline existed. They are read and shown, and a
+# later observation never fills in what the checkout looked like before launch.
+LEGACY_SCHEMA_VERSION = 1
 CONFIRMATION_TAG = "omnitient-dispatch-1"
 
 State = Literal[
@@ -69,7 +77,9 @@ Step = Literal["launch", "wait", "report", "reconcile"]
 MAX_RUNS = 99
 MAX_REPORT_BYTES = 262_144
 MAX_NOTE_CHARS = 200
-MAX_RECORD_BYTES = MAX_REPORT_BYTES * 2 + 16_384
+MAX_SNAPSHOT_BYTES = 262_144
+MAX_RECORD_BYTES = MAX_REPORT_BYTES * 2 + MAX_SNAPSHOT_BYTES * 2 + 16_384
+MAX_SHOWN_DIFFERENCES = 100
 VALUE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 KEY_ID = re.compile(r"^[0-9a-f]{64}$")
 _HEX_ID = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -133,9 +143,35 @@ OBSERVABLE_AFTERWARDS = (
     ),
     "what the runtime reports of the model and the effort, or that it reported none",
     (
-        "not observed by this action: whether the reviewer edited, committed or "
-        "pushed anything"
+        "the checkout, compared with a baseline recorded immediately before the "
+        "launch (decision D2): its identity, the branch and full HEAD, the staged "
+        "and unstaged status, the non-ignored untracked paths, and the Git ref "
+        "names with their object ids"
     ),
+)
+
+# What two snapshots can and cannot establish, stated wherever one is shown.
+OBSERVATION_LIMITS = (
+    "two snapshots show only what differs between two moments",
+    (
+        "they do not show who or what made a difference, and nothing here assigns "
+        "one to the reviewer or to anyone else"
+    ),
+    "a change that was made and undone between the two moments is not seen",
+    (
+        "the status is by path and status letter, not by content, so a further "
+        "edit of a file that was already listed as changed is not seen"
+    ),
+    (
+        "ignored files, files outside the checkout and other repositories are "
+        "not observed"
+    ),
+    (
+        "the baseline is taken when the launch is recorded, just before the "
+        "runtime call, and the after check when the run is recorded as ended, so "
+        "changes outside those two moments are not covered"
+    ),
+    "nothing is reverted, reset or cleaned: a difference is shown and left alone",
 )
 
 
@@ -206,6 +242,36 @@ class Result:
 
 
 @dataclass(frozen=True)
+class Snapshot:
+    """What the coordinator observed of one checkout at one moment.
+
+    Entries are sorted, so equal observations are equal values. A status entry is
+    the one-letter status and the path; a ref is its full name and the object id
+    it points at. ``branch`` is the full ref HEAD names, or ``None`` if detached,
+    and ``head`` is ``None`` before the first commit.
+    """
+
+    path: str
+    device: int
+    inode: int
+    branch: str | None
+    head: str | None
+    staged: tuple[str, ...]
+    unstaged: tuple[str, ...]
+    untracked: tuple[str, ...]
+    refs: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class Observation:
+    """The check made when a run was recorded as ended: a snapshot, or why none."""
+
+    at: str
+    after: Snapshot | None
+    incomplete: str | None
+
+
+@dataclass(frozen=True)
 class Record:
     key: RunKey
     run: int
@@ -219,6 +285,9 @@ class Record:
     reported: Reported
     history: tuple[Event, ...]
     result: Result | None = None
+    version: int = RECORD_SCHEMA_VERSION
+    baseline: Snapshot | None = None
+    observation: Observation | None = None
 
     @property
     def key_id(self) -> str:
@@ -250,6 +319,215 @@ def check_requested(model: str, effort: str) -> Requested:
                 "underscores or hyphens and start with a letter or digit",
             )
     return Requested(model, effort)
+
+
+# --- the coordinator's observation of the checkout ------------------------------
+
+ACTIVE: tuple[State, ...] = ("launching", "dispatched", "ambiguous")
+ENDED: tuple[State, ...] = ("returned", "failed")
+
+
+def snapshot_dict(snap: Snapshot) -> dict[str, Any]:
+    return {
+        "path": snap.path,
+        "device": snap.device,
+        "inode": snap.inode,
+        "branch": snap.branch,
+        "head": snap.head,
+        "staged": list(snap.staged),
+        "unstaged": list(snap.unstaged),
+        "untracked": list(snap.untracked),
+        "refs": [list(ref) for ref in snap.refs],
+    }
+
+
+def make_snapshot(
+    *,
+    path: str,
+    device: int,
+    inode: int,
+    branch: str | None,
+    head: str | None,
+    staged: Sequence[str],
+    unstaged: Sequence[str],
+    untracked: Sequence[str],
+    refs: Sequence[tuple[str, str]],
+) -> Snapshot:
+    """A snapshot with sorted entries, refused if it is too large to record."""
+    snap = Snapshot(
+        path,
+        device,
+        inode,
+        branch,
+        head,
+        tuple(sorted(set(staged))),
+        tuple(sorted(set(unstaged))),
+        tuple(sorted(set(untracked))),
+        tuple(sorted(set(refs))),
+    )
+    if len(_canonical(snapshot_dict(snap))) > MAX_SNAPSHOT_BYTES:
+        raise refusal(
+            "dispatch.observation_too_large",
+            f"the checkout's status and refs take more than {MAX_SNAPSHOT_BYTES} "
+            "bytes to record, so a baseline cannot be kept for it",
+        )
+    return snap
+
+
+def observed(at: str, after: Snapshot) -> Observation:
+    return Observation(at, after, None)
+
+
+def unobserved(at: str, reason: str) -> Observation:
+    """An observation that could not be made, with a printable one-line reason."""
+    line = "".join(c if c.isprintable() else "?" for c in reason).strip()
+    return Observation(at, None, (line or "no reason was given")[:400])
+
+
+def snapshot_name(ref: str | None) -> str:
+    return "detached HEAD" if ref is None else ref
+
+
+def _entries(label: str, before: Sequence[str], after: Sequence[str]) -> list[str]:
+    gone, new = set(before) - set(after), set(after) - set(before)
+    return [f"{label}: no longer listed: {e}" for e in sorted(gone)] + [
+        f"{label}: now listed: {e}" for e in sorted(new)
+    ]
+
+
+def differences(before: Snapshot, after: Snapshot) -> list[str]:
+    """What differs between two snapshots, as plain statements and no more."""
+    found: list[str] = []
+    if before.path != after.path:
+        found.append(f"checkout path: {before.path} became {after.path}")
+    if (before.device, before.inode) != (after.device, after.inode):
+        found.append(
+            f"checkout directory identity: device {before.device} inode "
+            f"{before.inode} became device {after.device} inode {after.inode}"
+        )
+    if before.branch != after.branch:
+        found.append(
+            f"branch: {snapshot_name(before.branch)} became {snapshot_name(after.branch)}"
+        )
+    if before.head != after.head:
+        found.append(
+            f"HEAD: {before.head or 'no commit'} became {after.head or 'no commit'}"
+        )
+    found += _entries("staged", before.staged, after.staged)
+    found += _entries("unstaged", before.unstaged, after.unstaged)
+    found += _entries("untracked", before.untracked, after.untracked)
+    was, now = dict(before.refs), dict(after.refs)
+    for name in sorted(set(was) | set(now)):
+        if name not in now:
+            found.append(f"ref {name}: no longer exists (was {was[name]})")
+        elif name not in was:
+            found.append(f"ref {name}: now exists at {now[name]}")
+        elif was[name] != now[name]:
+            found.append(f"ref {name}: pointed at {was[name]}, now {now[name]}")
+    return found
+
+
+Kind = Literal[
+    "not_started", "not_applicable", "pending", "match", "differences", "incomplete"
+]
+
+
+@dataclass(frozen=True)
+class Check:
+    """Where the coordinator's check of the checkout stands for one run."""
+
+    kind: Kind
+    text: str
+    lines: tuple[str, ...] = ()
+
+
+def check_of(record: Record) -> Check:
+    """The coordinator's observation, as one of six apart outcomes.
+
+    ``match``, ``differences`` and ``incomplete`` are the three outcomes of a
+    finished check; ``pending`` is a run that may still be active, whose baseline
+    is kept and which is never reported as a match; ``not_started`` and
+    ``not_applicable`` are runs with nothing to compare.
+    """
+    base = record.baseline
+    if base is None:
+        if record.state == "prepared":
+            return Check(
+                "not_started",
+                "nothing was launched, and the baseline is recorded immediately "
+                "before the launch",
+            )
+        if record.version == LEGACY_SCHEMA_VERSION:
+            return Check(
+                "incomplete",
+                "COULD NOT BE COMPLETED: this record predates the baseline, and "
+                "a later observation cannot show what the checkout looked like "
+                "before the launch; the checkout is not compared",
+            )
+        return Check(
+            "not_applicable",
+            "no launch was recorded, so there is no baseline and nothing to compare",
+        )
+    if record.state in ACTIVE:
+        return Check(
+            "pending",
+            "PENDING: the run may still be active, so the checkout is not "
+            "compared yet; the baseline is kept unchanged and this is not a match",
+        )
+    seen = record.observation
+    if seen is None:
+        return Check(
+            "incomplete",
+            "COULD NOT BE COMPLETED: no observation after the run was recorded",
+        )
+    if seen.after is None:
+        return Check(
+            "incomplete",
+            f"COULD NOT BE COMPLETED: {seen.incomplete or 'no reason was recorded'}",
+        )
+    found = differences(base, seen.after)
+    if not found:
+        return Check(
+            "match",
+            "MATCH: the observed items are the same as in the baseline",
+        )
+    shown = found[:MAX_SHOWN_DIFFERENCES]
+    if len(found) > len(shown):
+        shown.append(
+            f"... and {len(found) - len(shown)} more; both snapshots are in the record"
+        )
+    return Check(
+        "differences",
+        f"OBSERVED DIFFERENCES ({len(found)}): the checkout differs from the "
+        "baseline as listed; nothing was reverted and no cause is assigned",
+        tuple(shown),
+    )
+
+
+def observation_lines(record: Record) -> list[str]:
+    """The coordinator's observation of the checkout, apart from the reviewer's."""
+    check = check_of(record)
+    lines = [
+        "  coordinator's observation of the checkout (not the reviewer's statement):"
+    ]
+    base = record.baseline
+    if base is not None:
+        launched = next(
+            (e.at for e in record.history if e.state == "launching"), "unknown time"
+        )
+        lines.append(
+            f"    baseline recorded at {launched}, before the launch: "
+            f"{base.path} (device {base.device}, inode {base.inode}); "
+            f"{snapshot_name(base.branch)}, HEAD {base.head or 'no commit'}; "
+            f"{len(base.staged)} staged, {len(base.unstaged)} unstaged, "
+            f"{len(base.untracked)} untracked, {len(base.refs)} refs"
+        )
+    lines.append(f"    after check: {check.text}")
+    lines += [f"      {line}" for line in check.lines]
+    if check.kind not in ("not_started", "not_applicable"):
+        lines.append("    what two snapshots can establish:")
+        lines += [f"      {limit}" for limit in OBSERVATION_LIMITS]
+    return lines
 
 
 # --- the prepared bundle ----------------------------------------------------
@@ -423,8 +701,18 @@ def advance(
     reported_model: str | None = None,
     reported_effort: str | None = None,
     note: str = "",
+    baseline: Snapshot | None = None,
+    observation: Observation | None = None,
 ) -> Record:
-    """The record after one allowed transition; the earlier values are kept."""
+    """The record after one allowed transition; the earlier values are kept.
+
+    The baseline of the checkout is part of the transition to ``launching``: it
+    is recorded with it, once, and never replaced, so no launch is recorded
+    without one. A run recorded as ended after a launch carries the observation
+    made then. A record written before the baseline existed keeps its version and
+    never gains one, because a later observation cannot show the checkout as it
+    was before the launch.
+    """
     if state not in TRANSITIONS[record.state]:
         allowed = ", ".join(TRANSITIONS[record.state]) or "none"
         raise refusal(
@@ -438,6 +726,7 @@ def advance(
             "the runtime interface cannot select the requested model and effort, "
             "so no run is consumed; the owner decides what to request instead",
         )
+    version, kept_baseline = _baseline_step(record, state, baseline, observation)
     kept = _fixed("dispatch handle", record.handle, handle)
     model = _fixed("reported model", record.reported.model, reported_model)
     effort = _fixed("reported effort", record.reported.effort, reported_effort)
@@ -447,7 +736,54 @@ def advance(
         handle=kept,
         reported=Reported(model, effort),
         history=(*record.history, Event(state, at, _check_note(note))),
+        version=version,
+        baseline=kept_baseline,
+        observation=observation if state in ENDED else record.observation,
     )
+
+
+def _baseline_step(
+    record: Record,
+    state: State,
+    baseline: Snapshot | None,
+    observation: Observation | None,
+) -> tuple[int, Snapshot | None]:
+    """The version and baseline a transition leaves, or a refusal."""
+    if state == "launching":
+        if baseline is None:
+            raise refusal(
+                "dispatch.baseline_required",
+                "no launch is recorded without a baseline of the checkout taken "
+                "immediately before it; nothing was changed",
+            )
+        if record.baseline is not None:
+            raise refusal(
+                "dispatch.value_conflict",
+                "a baseline is already recorded for this run and is never "
+                "replaced, so a wait, a retry or a reconnect keeps the original",
+            )
+        if observation is not None:
+            raise refusal("dispatch.transition", "no observation belongs to a launch")
+        return RECORD_SCHEMA_VERSION, baseline
+    if baseline is not None:
+        raise refusal(
+            "dispatch.baseline_misplaced",
+            "a baseline is recorded only together with the transition to launching",
+        )
+    if state in ENDED and record.baseline is not None and observation is None:
+        raise refusal(
+            "dispatch.observation_required",
+            "a run that was launched is not recorded as ended without the "
+            "coordinator's check of the checkout, or the reason it could not be "
+            "made, so that the comparison precedes the report",
+        )
+    if observation is not None and (state not in ENDED or record.baseline is None):
+        raise refusal(
+            "dispatch.observation_misplaced",
+            "an observation after the run belongs only to a launched run that "
+            "is recorded as ended",
+        )
+    return record.version, record.baseline
 
 
 def returned(
@@ -457,6 +793,7 @@ def returned(
     at: str,
     reported_model: str | None = None,
     reported_effort: str | None = None,
+    observation: Observation | None = None,
 ) -> Record:
     """The record after a report came back, with the result of the check.
 
@@ -476,6 +813,7 @@ def returned(
         note=result.outcome,
         reported_model=reported_model,
         reported_effort=reported_effort,
+        observation=observation,
     )
     return replace(done, result=result)
 
@@ -552,10 +890,30 @@ def check_report(report: str, prepared: Prepared) -> Result:
 # --- serialisation --------------------------------------------------------------
 
 
+def observation_dict(seen: Observation) -> dict[str, Any]:
+    return {
+        "at": seen.at,
+        "after": None if seen.after is None else snapshot_dict(seen.after),
+        "incomplete": seen.incomplete,
+    }
+
+
 def record_dict(record: Record) -> dict[str, Any]:
+    data = _record_core(record)
+    if record.version != LEGACY_SCHEMA_VERSION:
+        data["baseline"] = (
+            None if record.baseline is None else snapshot_dict(record.baseline)
+        )
+        data["observation"] = (
+            None if record.observation is None else observation_dict(record.observation)
+        )
+    return data
+
+
+def _record_core(record: Record) -> dict[str, Any]:
     return {
         "schema": RECORD_SCHEMA,
-        "schema_version": RECORD_SCHEMA_VERSION,
+        "schema_version": record.version,
         "key_id": record.key_id,
         "key": record.key.as_dict(),
         "run": record.run,
@@ -632,12 +990,16 @@ def parse_record(raw: bytes) -> Record:
     }  # fmt: skip
     if (
         not isinstance(data, dict)
-        or set(data) != expected
-        or data["schema"] != RECORD_SCHEMA
-        or type(data["schema_version"]) is not int
-        or data["schema_version"] != RECORD_SCHEMA_VERSION
+        or data.get("schema") != RECORD_SCHEMA
+        or type(data.get("schema_version")) is not int
+        or data["schema_version"] not in (LEGACY_SCHEMA_VERSION, RECORD_SCHEMA_VERSION)
     ):
         raise _bad("not a record of the supported schema and version")
+    version = data["schema_version"]
+    if version != LEGACY_SCHEMA_VERSION:
+        expected |= {"baseline", "observation"}
+    if set(data) != expected:
+        raise _bad("the record has the wrong fields for its version")
     raw_key = data["key"]
     if not isinstance(raw_key, dict) or set(raw_key) != set(
         RunKey("", "", "", "", "", "").as_dict()
@@ -733,6 +1095,13 @@ def parse_record(raw: bytes) -> Record:
         )
     elif state == "returned":
         raise _bad("a returned run has no result")
+    baseline, observation = _parse_observed(data, version)
+    launched = any(e.state == "launching" for e in events)
+    if version != LEGACY_SCHEMA_VERSION:
+        if launched != (baseline is not None):
+            raise _bad("a launched run has a baseline, and no other run has one")
+        if (state in ENDED and baseline is not None) != (observation is not None):
+            raise _bad("a launched run that ended has an observation, no other has")
     return Record(
         key,
         run,
@@ -755,7 +1124,72 @@ def parse_record(raw: bytes) -> Record:
         reported,
         tuple(events),
         result,
+        version,
+        baseline,
+        observation,
     )
+
+
+def _snapshot(raw: object, what: str) -> Snapshot:
+    names = (
+        "path", "device", "inode", "branch", "head", "staged", "unstaged",
+        "untracked", "refs",
+    )  # fmt: skip
+    if not isinstance(raw, dict) or set(raw) != set(names):
+        raise _bad(f"{what} has the wrong fields")
+    path, branch, head = raw["path"], raw["branch"], raw["head"]
+    if (
+        not isinstance(path, str)
+        or type(raw["device"]) is not int
+        or type(raw["inode"]) is not int
+        or not (branch is None or isinstance(branch, str))
+        or not (head is None or (isinstance(head, str) and _HEX_ID.fullmatch(head)))
+    ):
+        raise _bad(f"{what} is malformed")
+    refs = raw["refs"]
+    if not isinstance(refs, list) or not all(
+        isinstance(r, list)
+        and len(r) == 2
+        and isinstance(r[0], str)
+        and isinstance(r[1], str)
+        and _HEX_ID.fullmatch(r[1])
+        for r in refs
+    ):
+        raise _bad(f"{what} holds malformed refs")
+    snap = make_snapshot(
+        path=path,
+        device=raw["device"],
+        inode=raw["inode"],
+        branch=branch,
+        head=head,
+        staged=_strings(raw["staged"], "staged"),
+        unstaged=_strings(raw["unstaged"], "unstaged"),
+        untracked=_strings(raw["untracked"], "untracked"),
+        refs=[(r[0], r[1]) for r in refs],
+    )
+    if snapshot_dict(snap) != raw:
+        raise _bad(f"{what} is not in its canonical form")
+    return snap
+
+
+def _parse_observed(
+    data: Mapping[str, Any], version: int
+) -> tuple[Snapshot | None, Observation | None]:
+    if version == LEGACY_SCHEMA_VERSION:
+        return None, None
+    base = None if data["baseline"] is None else _snapshot(data["baseline"], "baseline")
+    raw = data["observation"]
+    if raw is None:
+        return base, None
+    if not isinstance(raw, dict) or set(raw) != {"at", "after", "incomplete"}:
+        raise _bad("the observation has the wrong fields")
+    after = None if raw["after"] is None else _snapshot(raw["after"], "observation")
+    why = raw["incomplete"]
+    if (after is None) == (why is None) or not (why is None or isinstance(why, str)):
+        raise _bad("an observation holds a snapshot or the reason for none")
+    if why is not None and (len(why) > 400 or not why.isprintable()):
+        raise _bad("the reason an observation is incomplete is malformed")
+    return base, Observation(_text(raw, "at", TIMESTAMP), after, why)
 
 
 # --- what the owner is shown ----------------------------------------------------
@@ -772,6 +1206,7 @@ def token(
         "key": prepared.key.as_dict(),
         "requested": [requested.route, requested.model, requested.effort],
         "instruction": hashlib.sha256(instruction.encode("utf-8")).hexdigest(),
+        "observed_checkout": prepared.repository,
         "runs": [[r.run, r.state, r.handle] for r in runs],
     }
     return f"{CONFIRMATION_TAG}.{hashlib.sha256(_canonical(facts)).hexdigest()}"
@@ -800,6 +1235,7 @@ def run_lines(record: Record) -> list[str]:
     lines += [
         f"  {e.at} {e.state}{': ' + e.note if e.note else ''}" for e in record.history
     ]
+    lines += observation_lines(record)
     if record.result is not None:
         r = record.result
         lines.append(
@@ -870,6 +1306,12 @@ def preview_lines(
     lines += [f"    {text}" for text in OBSERVABLE_AFTERWARDS]
     lines.append("what the runtime reports of the run:")
     lines += [f"    {text}" for text in (route.reported if route else ())]
+    lines.append(
+        f"the checkout the coordinator observes (baseline just before the launch, "
+        f"compared when the run ends): {prepared.repository}"
+    )
+    lines.append("what two snapshots can establish:")
+    lines += [f"    {limit}" for limit in OBSERVATION_LIMITS]
     lines.append(
         f"recorded runs for this key: {len(runs)}"
         + (" (a repeated action never starts another)" if runs else "")

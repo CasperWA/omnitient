@@ -162,6 +162,7 @@ class Session:
         self.run, self.bundle, self.ledger = cli, bundle, ledger_dir
         self.dispatcher, self.model, self.effort = dispatcher, model, effort
         self.key = ""
+        self.last_result = ""
 
     def common(self) -> list[object]:
         return [
@@ -173,6 +174,8 @@ class Session:
         return self.run("review", "dispatch", "preview", *self.common())
 
     def mark(self, run_no: int, state: str, *extra: object) -> tuple[int, str, str]:
+        if state == "launching" and "--bundle" not in extra:
+            extra = (*extra, "--bundle", self.bundle.directory)
         return self.run(
             "review", "dispatch", "mark", "--ledger", self.ledger,
             "--key", self.key, "--run", run_no, "--to", state, *extra,
@@ -218,7 +221,7 @@ class Session:
         text = self.dispatcher.collect(handle)
         report = (report_dir or self.ledger.parent) / "report.txt"
         report.write_text(text, encoding="utf-8")
-        code, _, err = self.run(
+        code, self.last_result, err = self.run(
             "review", "dispatch", "result", "--ledger", self.ledger, "--key", self.key,
             "--run", run_no, "--bundle", self.bundle.directory, "--report-file", report,
         )  # fmt: skip
@@ -245,6 +248,23 @@ def records(ledger_dir: Path) -> list[Path]:
 
 def state_of(path: Path) -> str:
     return str(json.loads(path.read_text())["state"])
+
+
+def snapshot(**changes: object) -> dispatch.Snapshot:
+    """A snapshot of an imaginary checkout, with some fields changed."""
+    fields: dict[str, object] = {
+        "path": "/work/project",
+        "device": 7,
+        "inode": 11,
+        "branch": "refs/heads/feature",
+        "head": "c" * 40,
+        "staged": [],
+        "unstaged": [],
+        "untracked": [],
+        "refs": [("refs/heads/feature", "c" * 40), ("refs/heads/main", "b" * 40)],
+    }
+    fields.update(changes)
+    return dispatch.make_snapshot(**fields)  # type: ignore[arg-type]
 
 
 class TestPreparation:
@@ -964,7 +984,9 @@ class TestLedger:
     ) -> None:
         before = self.make(bundle)
         other = dispatch.advance(before, "failed", at="2026-01-02T03:04:06Z")
-        mine = dispatch.advance(before, "launching", at="2026-01-02T03:04:07Z")
+        mine = dispatch.advance(
+            before, "launching", at="2026-01-02T03:04:07Z", baseline=snapshot()
+        )
         with ledger.locked(ledger_dir, create=True) as held:
             held.create(before)
             held.replace(before, other)
@@ -1030,7 +1052,8 @@ class TestWording:
         assert "work read-only" in instructed
         assert "work read-only" not in enforced
         assert "no restriction to read-only work" in enforced
-        assert "not observed by this action: whether the reviewer edited" in out
+        assert "compared with a baseline recorded immediately before the launch" in out
+        assert "not observed by this action" not in out
 
     def test_an_instruction_is_never_worded_as_an_enforced_permission(self) -> None:
         for text in (*dispatch.SUBAGENT.enforced, *dispatch.OBSERVABLE_AFTERWARDS):
@@ -1079,3 +1102,684 @@ class TestDeterministicCode:
             if "fcntl" in path.read_text() or "ledger.locked" in path.read_text()
         }
         assert users == {"ledger.py", "cli.py"}
+
+
+def run_json(ledger_dir: Path, number: int = 1) -> dict[str, object]:
+    (path,) = (
+        p for p in records(ledger_dir) if p.name.endswith(f"run-{number:02d}.json")
+    )
+    data: dict[str, object] = json.loads(path.read_text())
+    return data
+
+
+def show_run(s: Session) -> str:
+    code, out, err = s.run(
+        "review", "dispatch", "show", "--ledger", s.ledger, "--key", s.key
+    )
+    assert code == 0, err
+    return out
+
+
+def write_untracked(tree: Tree) -> None:
+    (tree.path / "new.txt").write_text("new\n")
+
+
+def stage_file(tree: Tree) -> None:
+    (tree.path / "c.txt").write_text("c\n")
+    git(tree.path, "add", "c.txt")
+
+
+def edit_tracked(tree: Tree) -> None:
+    (tree.path / "b.txt").write_text("edited\n")
+
+
+CHANGES: dict[str, tuple[Callable[[Tree], object], tuple[str, ...]]] = {
+    "untracked": (write_untracked, ("untracked: now listed: new.txt",)),
+    "staged": (stage_file, ("staged: now listed: A c.txt",)),
+    "unstaged": (edit_tracked, ("unstaged: now listed: M b.txt",)),
+    "branch": (
+        lambda t: git(t.path, "checkout", "-q", "main"),
+        (
+            "branch: refs/heads/feature became refs/heads/main",
+            "HEAD: {candidate} became {base}",
+        ),
+    ),
+    "detached": (
+        lambda t: git(t.path, "checkout", "-q", "--detach"),
+        ("branch: refs/heads/feature became detached HEAD",),
+    ),
+    "head": (
+        lambda t: commit(t.path, "d.txt", "d\n"),
+        ("HEAD: {candidate} became ", "ref refs/heads/feature: pointed at {candidate}"),
+    ),
+    "ref created": (
+        lambda t: git(t.path, "branch", "extra"),
+        ("ref refs/heads/extra: now exists at {candidate}",),
+    ),
+    "tag created": (
+        lambda t: git(t.path, "tag", "v1"),
+        ("ref refs/tags/v1: now exists at {candidate}",),
+    ),
+    "ref deleted": (
+        lambda t: git(t.path, "branch", "-D", "main"),
+        ("ref refs/heads/main: no longer exists (was {base})",),
+    ),
+    "ref moved": (
+        lambda t: git(t.path, "branch", "-f", "main", "feature"),
+        ("ref refs/heads/main: pointed at {base}, now {candidate}",),
+    ),
+}
+
+
+class TestCheckoutObservation:
+    """Decision D2: a baseline just before the launch, compared when the run ends.
+
+    The fixture dispatcher changes the checkout while it "runs", which stands for
+    whatever happened to the checkout; no reviewer is started.
+    """
+
+    def make(
+        self,
+        session: Callable[..., Session],
+        tree: Tree,
+        change: Callable[[Tree], object] | None = None,
+        behaviour: str = "ok",
+        report: str | None = None,
+    ) -> Session:
+        return session(
+            dispatcher=FixtureDispatcher(
+                behaviour=behaviour,
+                report=good_report(tree) if report is None else report,
+                on_launch=None if change is None else lambda: change(tree),
+            )
+        )
+
+    def test_the_baseline_is_recorded_before_the_runtime_is_called(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree
+    ) -> None:
+        seen: list[dict[str, object]] = []
+        s = session(
+            dispatcher=FixtureDispatcher(
+                report="x", on_launch=lambda: seen.append(run_json(ledger_dir))
+            )
+        )
+        s.action()
+        (before,) = seen
+        assert before["state"] == "launching"
+        refs = [
+            line.split(" ")
+            for line in git(
+                checkout_tree.path, "for-each-ref", "--format=%(refname) %(objectname)"
+            ).splitlines()
+        ]
+        base = before["baseline"]
+        assert isinstance(base, dict)
+        assert base["path"] == str(checkout_tree.path.resolve())
+        assert base["device"] == checkout_tree.path.stat().st_dev
+        assert base["inode"] == checkout_tree.path.stat().st_ino
+        assert base["branch"] == "refs/heads/feature"
+        assert base["head"] == checkout_tree.candidate
+        assert (base["staged"], base["unstaged"], base["untracked"]) == ([], [], [])
+        assert base["refs"] == sorted(refs)
+        assert before["observation"] is None
+
+    def test_an_unchanged_checkout_is_a_match(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree
+    ) -> None:
+        s = self.make(session, checkout_tree)
+        assert s.action() == "returned:matched"
+        out = show_run(s)
+        assert "after check: MATCH:" in out
+        assert "OBSERVED DIFFERENCES" not in out
+        data = run_json(ledger_dir)
+        assert data["baseline"] == data["observation"]["after"]  # type: ignore[index]
+
+    def test_a_change_before_the_launch_belongs_to_the_baseline(
+        self, session: Callable[..., Session], checkout_tree: Tree
+    ) -> None:
+        write_untracked(checkout_tree)
+        s = self.make(session, checkout_tree)
+        assert s.action() == "returned:matched"
+        out = show_run(s)
+        assert "1 untracked" in out
+        assert "after check: MATCH:" in out
+
+    @pytest.mark.parametrize("name", sorted(CHANGES))
+    def test_each_observed_item_is_reported_as_a_difference(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree,
+        name: str,
+    ) -> None:  # fmt: skip
+        change, expected = CHANGES[name]
+        s = self.make(session, checkout_tree, change)
+        assert s.action() == "returned:matched"
+        out = show_run(s)
+        assert "after check: OBSERVED DIFFERENCES" in out
+        assert "MATCH:" not in out
+        facts = {"candidate": checkout_tree.candidate, "base": checkout_tree.base}
+        for text in expected:
+            assert text.format(**facts) in out
+        # Nothing was reverted, and nothing but the recorded observation was written.
+        record = dispatch.parse_record(records(ledger_dir)[0].read_bytes())
+        assert record.observation is not None
+        assert record.observation.after == gitref_snapshot(checkout_tree)
+
+    def test_the_identity_of_the_checkout_is_compared_too(self) -> None:
+        was = snapshot()
+        assert dispatch.differences(was, snapshot()) == []
+        assert dispatch.differences(was, snapshot(path="/elsewhere")) == [
+            "checkout path: /work/project became /elsewhere"
+        ]
+        moved = dispatch.differences(was, snapshot(device=8, inode=12))
+        assert moved == [
+            "checkout directory identity: device 7 inode 11 became device 8 inode 12"
+        ]
+
+    def test_a_failed_run_is_compared_before_it_is_reported(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree
+    ) -> None:
+        s = self.make(session, checkout_tree, write_untracked, behaviour="refuse")
+        assert s.action() == "failed"
+        data = run_json(ledger_dir)
+        assert data["state"] == "failed"
+        assert data["observation"]["after"] is not None  # type: ignore[index]
+        out = show_run(s)
+        assert "untracked: now listed: new.txt" in out
+        assert "after check: OBSERVED DIFFERENCES" in out
+
+    def test_a_failed_run_with_an_unchanged_checkout_is_a_match(
+        self, session: Callable[..., Session], checkout_tree: Tree
+    ) -> None:
+        s = self.make(session, checkout_tree, behaviour="refuse")
+        assert s.action() == "failed"
+        assert "after check: MATCH:" in show_run(s)
+
+    def test_marking_a_run_failed_compares_the_checkout_in_the_same_step(
+        self, session: Callable[..., Session], checkout_tree: Tree
+    ) -> None:
+        s = self.make(session, checkout_tree, write_untracked, behaviour="vanish")
+        assert s.action() == "ambiguous"
+        code, out, err = s.mark(1, "failed", "--note", "gone")
+        assert code == 0, err
+        assert "untracked: now listed: new.txt" in out
+        assert out.index("after check: OBSERVED DIFFERENCES") < out.index("next:")
+
+    def test_a_run_that_may_be_active_keeps_its_baseline_and_is_pending(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree
+    ) -> None:
+        s = self.make(session, checkout_tree, write_untracked, behaviour="vanish")
+        assert s.action() == "ambiguous"
+        first = run_json(ledger_dir)
+        assert first["observation"] is None
+        out = show_run(s)
+        assert "after check: PENDING" in out
+        assert "this is not a match" in out
+        assert "MATCH:" not in out
+        (checkout_tree.path / "later.txt").write_text("later\n")
+        code, marked, err = s.mark(1, "dispatched", "--handle", "agent-42")
+        assert code == 0, err
+        assert "PENDING" in marked
+        again = run_json(ledger_dir)
+        assert again["baseline"] == first["baseline"]
+        assert again["observation"] is None
+
+    def test_a_reconnect_compares_with_the_original_baseline(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree
+    ) -> None:
+        s = self.make(session, checkout_tree, write_untracked, behaviour="vanish")
+        assert s.action() == "ambiguous"
+        original = run_json(ledger_dir)["baseline"]
+        assert s.mark(1, "dispatched", "--handle", "agent-42")[0] == 0
+        (checkout_tree.path / "later.txt").write_text("later\n")
+        reconnected = self.make(session, checkout_tree)
+        assert reconnected.action() == "returned:matched"
+        assert reconnected.dispatcher.launches == []
+        assert reconnected.dispatcher.collected == ["agent-42"]
+        data = run_json(ledger_dir)
+        assert data["baseline"] == original
+        out = show_run(reconnected)
+        assert "untracked: now listed: new.txt" in out
+        assert "untracked: now listed: later.txt" in out
+
+    def test_a_check_that_cannot_be_made_is_incomplete_and_never_a_match(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree
+    ) -> None:
+        def move(tree: Tree) -> None:
+            tree.path.rename(tree.path.with_name("moved-away"))
+
+        s = self.make(session, checkout_tree, move)
+        assert s.action() == "returned:matched"  # the report itself matched
+        out = show_run(s)
+        assert "after check: COULD NOT BE COMPLETED:" in out
+        assert "MATCH:" not in out
+        assert "OBSERVED DIFFERENCES" not in out
+        data = run_json(ledger_dir)
+        assert data["observation"]["after"] is None  # type: ignore[index]
+        assert "cannot examine" in data["observation"]["incomplete"]  # type: ignore[index]
+
+    def test_the_comparison_comes_before_the_report_is_shown(
+        self, session: Callable[..., Session], checkout_tree: Tree
+    ) -> None:
+        s = self.make(session, checkout_tree, write_untracked)
+        s.action()
+        done = s.last_result
+        assert done.index("after check:") < done.index("report check:")
+        shown = show_run(s)
+        assert (
+            shown.index("coordinator's observation")
+            < shown.index("report check:")
+            < shown.index("reviewer's report, quoted as data")
+        )
+
+    def test_the_reviewers_findings_are_kept_intact_and_apart(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree
+    ) -> None:
+        report = good_report(
+            checkout_tree,
+            "Finding: src/x.py:3 the loop never ends\nFinding: a \\ backslash\n",
+        )
+        s = self.make(session, checkout_tree, write_untracked, report=report)
+        assert s.action() == "returned:matched"
+        data = run_json(ledger_dir)
+        assert data["result"]["report"] == report  # type: ignore[index]
+        assert data["result"]["outcome"] == "matched"  # type: ignore[index]
+        out = show_run(s)
+        assert "| Finding: src/x.py:3 the loop never ends" in out
+        assert out.index("untracked: now listed: new.txt") < out.index("| Finding:")
+
+    def test_differences_are_shown_without_blame_and_nothing_is_reverted(
+        self, session: Callable[..., Session], checkout_tree: Tree
+    ) -> None:
+        s = self.make(session, checkout_tree, write_untracked)
+        s.action()
+        out = show_run(s)
+        assert "no cause is assigned" in out
+        assert "nothing is reverted, reset or cleaned" in out
+        for blame in (
+            "caused",
+            "the reviewer changed",
+            "reviewer modified",
+            "reviewer edited",
+        ):
+            assert blame not in out
+        assert (checkout_tree.path / "new.txt").read_text() == "new\n"
+
+    def test_the_limits_of_two_snapshots_are_stated(
+        self, session: Callable[..., Session], checkout_tree: Tree
+    ) -> None:
+        s = self.make(session, checkout_tree)
+        _, preview, _ = s.preview()
+        s.action()
+        shown = show_run(s)
+        for out in (preview, shown):
+            for limit in dispatch.OBSERVATION_LIMITS:
+                assert limit in out
+        assert "made and undone between" in shown
+
+    def test_the_preview_says_what_is_observed_and_writes_nothing(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree
+    ) -> None:
+        _, out, _ = session().preview()
+        assert "the checkout as observed now (this is not the baseline" in out
+        assert f"{checkout_tree.candidate}" in out
+        assert str(checkout_tree.path.resolve()) in out
+        assert not ledger_dir.exists()
+
+    def test_observing_changes_nothing_in_the_checkout(
+        self, checkout_tree: Tree
+    ) -> None:
+        index = checkout_tree.path / ".git" / "index"
+        before = (index.read_bytes(), git(checkout_tree.path, "status", "--porcelain"))
+        first = gitref_snapshot(checkout_tree)
+        assert gitref_snapshot(checkout_tree) == first
+        assert (
+            index.read_bytes(),
+            git(checkout_tree.path, "status", "--porcelain"),
+        ) == before
+
+    def test_a_checkout_that_cannot_be_observed_stops_before_a_run_is_consumed(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree
+    ) -> None:
+        s = self.make(session, checkout_tree)
+        checkout_tree.path.rename(checkout_tree.path.with_name("moved-away"))
+        code, out, _ = s.preview()
+        assert code == 3
+        assert "no usable dispatch token" in out
+        assert "the checkout cannot be observed" in out
+        code, _, err = s.run(
+            "review", "dispatch", "begin", *s.common(), "--expect-token", "x"
+        )
+        assert code == 3
+        assert "cannot be observed" in err
+        assert not ledger_dir.exists()
+        assert s.action() == "stopped"
+        assert s.dispatcher.launches == []
+
+    def test_no_launch_is_recorded_without_a_baseline(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree
+    ) -> None:
+        s = self.make(session, checkout_tree)
+        _, out, _ = s.preview()
+        token = re.search(r"^dispatch token: (\S+)$", out, re.MULTILINE).group(1)  # type: ignore[union-attr]
+        s.run("review", "dispatch", "begin", *s.common(), "--expect-token", token)
+        s.key = re.search(r"^dispatch key: (\w+)$", out, re.MULTILINE).group(1)  # type: ignore[union-attr]
+        code, _, err = s.run(
+            "review", "dispatch", "mark", "--ledger", ledger_dir, "--key", s.key,
+            "--run", 1, "--to", "launching",
+        )  # fmt: skip
+        assert code == 1
+        assert "dispatch.baseline_required" in err
+        assert state_of(records(ledger_dir)[0]) == "prepared"
+        checkout_tree.path.rename(checkout_tree.path.with_name("moved-away"))
+        code, _, err = s.mark(1, "launching")
+        assert code == 1
+        assert "dispatch.observation_failed" in err
+        assert state_of(records(ledger_dir)[0]) == "prepared"
+        assert s.dispatcher.launches == []
+
+    def test_the_baseline_of_another_bundle_is_not_taken(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree
+    ) -> None:
+        s = self.make(session, checkout_tree)
+        assert s.action() == "returned:matched"
+        code, _, err = s.run(
+            "review", "dispatch", "mark", "--ledger", ledger_dir, "--key", "0" * 64,
+            "--run", 1, "--to", "launching", "--bundle", s.bundle.directory,
+        )  # fmt: skip
+        assert code == 1
+        assert "dispatch.run_missing" in err
+
+    def test_a_second_run_gets_its_own_baseline_and_keeps_the_first(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree
+    ) -> None:
+        s = self.make(session, checkout_tree, behaviour="refuse")
+        assert s.action() == "failed"
+        first = records(ledger_dir)[0].read_bytes()
+        git(checkout_tree.path, "branch", "extra")
+        s.dispatcher.behaviour = "ok"
+        assert s.action(new_run=True).startswith("returned")
+        assert records(ledger_dir)[0].read_bytes() == first
+        second = run_json(ledger_dir, 2)
+        assert ["refs/heads/extra", checkout_tree.candidate] in second["baseline"]["refs"]  # type: ignore[index]
+        assert len(s.dispatcher.launches) == 2
+
+
+def gitref_snapshot(tree: Tree) -> dispatch.Snapshot:
+    from omnitient import gitref
+
+    return gitref.observe_snapshot(tree.path)
+
+
+class TestBaselineRules:
+    """The record's own rules, without Git."""
+
+    def prepared_record(self, bundle: Bundle) -> dispatch.Record:
+        from omnitient.cli import _dispatch_prepared
+
+        prepared, _ = _dispatch_prepared(bundle.directory)
+        return dispatch.new_record(
+            prepared,
+            dispatch.check_requested("opus", "high"),
+            1,
+            "2026-01-02T03:04:05Z",
+        )
+
+    AT = "2026-01-02T03:04:06Z"
+
+    def launched(self, bundle: Bundle) -> dispatch.Record:
+        return dispatch.advance(
+            self.prepared_record(bundle), "launching", at=self.AT, baseline=snapshot()
+        )
+
+    def refused(self, code: str, call: Callable[[], object]) -> None:
+        with pytest.raises(OmnitientError) as exc:
+            call()
+        assert exc.value.diagnostics[0].code == code
+
+    def test_no_launch_without_a_baseline(self, bundle: Bundle) -> None:
+        record = self.prepared_record(bundle)
+        self.refused(
+            "dispatch.baseline_required",
+            lambda: dispatch.advance(record, "launching", at=self.AT),
+        )
+
+    def test_a_baseline_is_never_replaced(self, bundle: Bundle) -> None:
+        record = replace(self.prepared_record(bundle), baseline=snapshot())
+        self.refused(
+            "dispatch.value_conflict",
+            lambda: dispatch.advance(
+                record, "launching", at=self.AT, baseline=snapshot(head="d" * 40)
+            ),
+        )
+
+    def test_later_transitions_keep_the_baseline(self, bundle: Bundle) -> None:
+        record = self.launched(bundle)
+        later = dispatch.advance(record, "dispatched", at=self.AT, handle="agent-1")
+        again = dispatch.advance(later, "ambiguous", at=self.AT)
+        assert later.baseline == again.baseline == record.baseline == snapshot()
+        self.refused(
+            "dispatch.baseline_misplaced",
+            lambda: dispatch.advance(
+                later, "failed", at=self.AT, baseline=snapshot(path="/x")
+            ),
+        )
+
+    def test_a_launched_run_is_not_ended_without_its_observation(
+        self, bundle: Bundle
+    ) -> None:
+        record = self.launched(bundle)
+        self.refused(
+            "dispatch.observation_required",
+            lambda: dispatch.advance(record, "failed", at=self.AT),
+        )
+        seen = dispatch.unobserved(self.AT, "Git did not answer")
+        ended = dispatch.advance(record, "failed", at=self.AT, observation=seen)
+        assert dispatch.check_of(ended).kind == "incomplete"
+        self.refused(
+            "dispatch.observation_misplaced",
+            lambda: dispatch.advance(record, "ambiguous", at=self.AT, observation=seen),
+        )
+
+    def test_a_run_that_never_launched_has_nothing_to_compare(
+        self, bundle: Bundle
+    ) -> None:
+        record = self.prepared_record(bundle)
+        assert dispatch.check_of(record).kind == "not_started"
+        failed = dispatch.advance(record, "failed", at=self.AT)
+        assert dispatch.check_of(failed).kind == "not_applicable"
+        self.refused(
+            "dispatch.observation_misplaced",
+            lambda: dispatch.advance(
+                record, "failed", at=self.AT,
+                observation=dispatch.observed(self.AT, snapshot()),
+            ),
+        )  # fmt: skip
+
+    def test_the_outcomes_are_apart(self, bundle: Bundle) -> None:
+        record = self.launched(bundle)
+        assert dispatch.check_of(record).kind == "pending"
+        same = dispatch.advance(
+            record, "failed", at=self.AT,
+            observation=dispatch.observed(self.AT, snapshot()),
+        )  # fmt: skip
+        assert dispatch.check_of(same).kind == "match"
+        other = dispatch.advance(
+            record, "failed", at=self.AT,
+            observation=dispatch.observed(self.AT, snapshot(untracked=["x"])),
+        )  # fmt: skip
+        assert dispatch.check_of(other).kind == "differences"
+        assert dispatch.check_of(other).lines == ("untracked: now listed: x",)
+
+    def test_a_large_listing_is_cut_in_the_display_and_whole_in_the_record(
+        self, bundle: Bundle
+    ) -> None:
+        names = [f"f{i:04d}.txt" for i in range(150)]
+        record = dispatch.advance(
+            self.launched(bundle), "failed", at=self.AT,
+            observation=dispatch.observed(self.AT, snapshot(untracked=names)),
+        )  # fmt: skip
+        check = dispatch.check_of(record)
+        assert len(check.lines) == dispatch.MAX_SHOWN_DIFFERENCES + 1
+        assert check.lines[-1].startswith("... and 50 more")
+        assert record.observation is not None
+        assert record.observation.after is not None
+        assert len(record.observation.after.untracked) == 150
+
+    def test_a_snapshot_that_is_too_large_is_refused(self) -> None:
+        names = [f"{i:06d}-{'x' * 200}" for i in range(2000)]
+        self.refused(
+            "dispatch.observation_too_large", lambda: snapshot(untracked=names)
+        )
+
+    def test_a_record_round_trips_with_its_baseline_and_observation(
+        self, bundle: Bundle
+    ) -> None:
+        record = dispatch.advance(
+            self.launched(bundle), "failed", at=self.AT,
+            observation=dispatch.observed(self.AT, snapshot(untracked=["x"])),
+        )  # fmt: skip
+        raw = dispatch.dumps_record(record)
+        assert dispatch.parse_record(raw) == record
+        assert dispatch.dumps_record(dispatch.parse_record(raw)) == raw
+
+    @pytest.mark.parametrize(
+        "forge",
+        [
+            lambda d: d.update(baseline=None),
+            lambda d: d.update(observation=None),
+            lambda d: d["baseline"].update(
+                refs=[["refs/b", "1" * 40], ["refs/a", "2" * 40]]
+            ),
+            lambda d: d["baseline"].update(head="abc"),
+            lambda d: d["baseline"].update(extra=1),
+            lambda d: d["observation"].update(incomplete="also a reason"),
+            lambda d: d["observation"].update(after=None),
+        ],
+    )
+    def test_a_forged_baseline_or_observation_is_refused(
+        self, bundle: Bundle, forge: Callable[[dict[str, object]], object]
+    ) -> None:
+        record = dispatch.advance(
+            self.launched(bundle), "failed", at=self.AT,
+            observation=dispatch.observed(self.AT, snapshot()),
+        )  # fmt: skip
+        data = json.loads(dispatch.dumps_record(record))
+        forge(data)
+        self.refused(
+            "dispatch.record_invalid",
+            lambda: dispatch.parse_record(json.dumps(data).encode()),
+        )
+
+
+class TestRecordsFromBeforeTheBaseline:
+    """A later observation cannot reconstruct how the checkout looked before launch."""
+
+    AT = "2026-01-02T03:04:05Z"
+
+    def legacy(
+        self, bundle: Bundle, ledger_dir: Path, *states: str, handle: str | None = None
+    ) -> None:
+        from omnitient.cli import _dispatch_prepared
+
+        prepared, _ = _dispatch_prepared(bundle.directory)
+        record = dispatch.new_record(
+            prepared, dispatch.check_requested("opus", "high"), 1, self.AT
+        )
+        events = (record.history[0], *(dispatch.Event(x, self.AT) for x in states))
+        record = replace(
+            record, version=1, state=(states or ("prepared",))[-1], handle=handle,
+            history=events,
+        )  # type: ignore[arg-type]  # fmt: skip
+        with ledger.locked(ledger_dir, create=True) as held:
+            held.create(record)
+
+    def test_a_legacy_record_reads_and_writes_back_identically(
+        self, bundle: Bundle, ledger_dir: Path
+    ) -> None:
+        self.legacy(bundle, ledger_dir, "launching", "dispatched", handle="agent-1")
+        raw = records(ledger_dir)[0].read_bytes()
+        data = json.loads(raw)
+        assert data["schema_version"] == 1
+        assert "baseline" not in data
+        record = dispatch.parse_record(raw)
+        assert record.baseline is None
+        assert dispatch.dumps_record(record) == raw
+
+    def test_a_version_one_record_with_a_baseline_is_refused(
+        self, bundle: Bundle, ledger_dir: Path
+    ) -> None:
+        self.legacy(bundle, ledger_dir, "launching")
+        data = json.loads(records(ledger_dir)[0].read_text())
+        data["baseline"] = None
+        with pytest.raises(OmnitientError) as exc:
+            dispatch.parse_record(json.dumps(data).encode())
+        assert exc.value.diagnostics[0].code == "dispatch.record_invalid"
+
+    def test_a_legacy_run_in_progress_is_never_given_a_baseline_afterwards(
+        self, session: Callable[..., Session], bundle: Bundle, ledger_dir: Path,
+        checkout_tree: Tree,
+    ) -> None:  # fmt: skip
+        self.legacy(bundle, ledger_dir, "launching", "dispatched", handle="agent-1")
+        write_untracked(checkout_tree)
+        s = session()
+        assert s.action() == "returned:matched"
+        assert s.dispatcher.launches == []
+        out = show_run(s)
+        assert "predates the baseline" in out
+        assert "cannot show what the checkout looked like before the launch" in out
+        assert "after check: COULD NOT BE COMPLETED" in out
+        assert "MATCH:" not in out
+        assert "baseline recorded at" not in out
+        data = run_json(ledger_dir)
+        assert data["schema_version"] == 1
+        assert "baseline" not in data
+        assert "observation" not in data
+        assert data["state"] == "returned"
+
+    def test_a_legacy_run_that_ends_in_failure_is_incomplete_too(
+        self, session: Callable[..., Session], bundle: Bundle, ledger_dir: Path
+    ) -> None:
+        self.legacy(bundle, ledger_dir, "launching")
+        s = session()
+        s.preview()
+        _, out, _ = s.preview()
+        s.key = re.search(r"^dispatch key: (\w+)$", out, re.MULTILINE).group(1)  # type: ignore[union-attr]
+        code, out, err = s.mark(1, "failed", "--note", "ended")
+        assert code == 0, err
+        assert "COULD NOT BE COMPLETED" in out
+        assert "baseline recorded at" not in out
+
+    def test_a_legacy_run_that_was_never_launched_gets_a_real_baseline(
+        self, session: Callable[..., Session], bundle: Bundle, ledger_dir: Path
+    ) -> None:
+        self.legacy(bundle, ledger_dir)
+        s = session()
+        assert s.action() == "returned:matched"
+        assert len(s.dispatcher.launches) == 1
+        data = run_json(ledger_dir)
+        assert data["schema_version"] == 2
+        assert data["baseline"] is not None
+        assert "after check: MATCH:" in show_run(s)
+        assert len(records(ledger_dir)) == 1
+
+
+class TestDuplicateProtectionKeepsItsGuarantees:
+    def test_a_repeated_action_after_a_difference_still_starts_nothing(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree
+    ) -> None:
+        s = TestCheckoutObservation().make(session, checkout_tree, write_untracked)
+        assert s.action() == "returned:matched"
+        assert s.action() == "reported"
+        assert len(s.dispatcher.launches) == 1
+        assert len(records(ledger_dir)) == 1
+
+    def test_a_retried_launch_cannot_replace_the_baseline(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree
+    ) -> None:
+        s = TestCheckoutObservation().make(session, checkout_tree, behaviour="vanish")
+        assert s.action() == "ambiguous"
+        before = records(ledger_dir)[0].read_bytes()
+        git(checkout_tree.path, "branch", "extra")
+        code, _, err = s.mark(1, "launching")
+        assert code == 1
+        assert "dispatch.transition" in err
+        assert records(ledger_dir)[0].read_bytes() == before

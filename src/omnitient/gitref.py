@@ -26,7 +26,11 @@ locks off, so it never rewrites the index, and with hooks and the file system
 monitor switched off. The repository's own ``.git/config`` still applies, so
 this is not a defence against a repository a hostile party prepared. Review
 preparation does not look at the working tree, so whether it is clean is not
-observed there; only :func:`observe_checkout` asks.
+observed there; only :func:`observe_checkout` and :func:`observe_snapshot` ask.
+
+:func:`observe_snapshot` asks the same read-only questions to take the
+coordinator's snapshot of a checkout for a review dispatch
+(docs/review-dispatch-contract.md); it adds no verb.
 
 Nothing in this module writes to a repository: the session, never this program,
 creates a branch or a commit.
@@ -40,7 +44,7 @@ import stat
 import subprocess  # nosec B404 - fixed argument vectors, never a shell
 from pathlib import Path
 
-from omnitient import start
+from omnitient import dispatch, start
 from omnitient.errors import OmnitientError, refusal
 from omnitient.review import PINNED_GIT_CONFIG, PINNED_GIT_ENV, Basis, Comparison
 
@@ -593,4 +597,91 @@ def _observe(root: Path, seen: start.GitObservation) -> start.GitObservation:
         base_problem=base_problem,
         branch_problem=branch_problem,
         branch_id=branch_id,
+    )
+
+
+def _incomplete(why: str) -> OmnitientError:
+    return refusal(
+        "dispatch.observation_failed", f"the checkout could not be observed: {why}"
+    )
+
+
+def observe_snapshot(checkout: Path) -> dispatch.Snapshot:
+    """The coordinator's snapshot of one checkout, or a refusal that says why not.
+
+    It records the checkout's identity, the branch and full HEAD, the staged and
+    unstaged status, the non-ignored untracked paths, and every ref name with its
+    object id. Nothing is changed: the questions are the read-only ones of
+    :func:`observe_checkout`, and a difficulty is a refusal, never a guess.
+    """
+    try:
+        root = checkout.resolve(strict=True)
+        info = root.stat()
+    except (OSError, RuntimeError) as exc:
+        raise _incomplete(f"cannot examine {checkout}: {exc}") from exc
+    if not root.is_dir():
+        raise _incomplete(f"{root} is not a directory")
+    git = _Git(trusted_git(root), root)
+    major, minor, version = git.version()
+    if (major, minor) < MIN_GIT_VERSION:
+        raise _incomplete(f"this Git is too old ({version})")
+    code, out, err = git.run("rev-parse", "--is-inside-work-tree")
+    if code != 0 or out.strip() != "true":
+        raise _incomplete(
+            f"{root} is not a Git work tree ({err.strip() or 'no reason given'})"
+        )
+    code, out, _ = git.run("rev-parse", "--show-prefix")
+    if code != 0 or out != "\n":
+        raise _incomplete(f"{root} is not the top directory of its work tree")
+    code, out, _ = git.run("rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    head = out.strip() if code == 0 and _ID.fullmatch(out.strip()) else None
+    code, out, _ = git.run("symbolic-ref", "--quiet", "HEAD")
+    branch = out.removesuffix("\n") if code == 0 and out.strip() else None
+    code, raw, err_bytes = git.run_bytes(
+        "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames",
+        "--ignore-submodules=none",
+    )  # fmt: skip
+    if code != 0:
+        raise _incomplete(
+            f"Git could not report the status ({_text(err_bytes).strip() or 'no reason given'})"
+        )
+    staged: list[str] = []
+    unstaged: list[str] = []
+    untracked: list[str] = []
+    for entry in raw.split(b"\0"):
+        if len(entry) < 4:
+            continue
+        x, y, path = chr(entry[0]), chr(entry[1]), os.fsdecode(entry[3:])
+        if (x, y) == ("?", "?"):
+            untracked.append(path)
+        elif (x, y) == ("!", "!"):
+            continue
+        else:
+            if x != " ":
+                staged.append(f"{x} {path}")
+            if y != " ":
+                unstaged.append(f"{y} {path}")
+    code, listing, err = git.run("for-each-ref", "--format=%(refname)%09%(objectname)")
+    if code != 0:
+        raise _incomplete(
+            f"Git could not list the refs ({err.strip() or 'no reason given'})"
+        )
+    refs: list[tuple[str, str]] = []
+    for line in listing.split("\n"):
+        if not line:
+            continue
+        name, _, oid = line.partition("\t")
+        if not name or not _ID.fullmatch(oid):
+            raise _incomplete("Git named a ref that cannot be recorded")
+        refs.append((name, oid))
+    return dispatch.make_snapshot(
+        path=os.fsdecode(root),
+        device=info.st_dev,
+        inode=info.st_ino,
+        branch=branch,
+        head=head,
+        staged=staged,
+        unstaged=unstaged,
+        untracked=untracked,
+        refs=refs,
     )

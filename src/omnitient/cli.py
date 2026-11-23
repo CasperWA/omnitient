@@ -1289,6 +1289,26 @@ def _dispatch_facts(args: argparse.Namespace) -> _DispatchFacts:
     )
 
 
+def _observe_checkout(prepared: dispatch.Prepared) -> dispatch.Snapshot:
+    """The snapshot of the repository under review, or a refusal."""
+    return gitref.observe_snapshot(Path(prepared.repository))
+
+
+def _observation_after(record: dispatch.Record) -> dispatch.Observation | None:
+    """The check made when a launched run ends; ``None`` if nothing was launched
+    with a baseline. A check that cannot be made is recorded with its reason, so
+    the run is still recorded and the report says the check is incomplete."""
+    if record.baseline is None:
+        return None
+    at = ops.timestamp(_now())
+    try:
+        return dispatch.observed(
+            at, gitref.observe_snapshot(Path(record.baseline.path))
+        )
+    except OmnitientError as exc:
+        return dispatch.unobserved(at, "; ".join(d.message for d in exc.diagnostics))
+
+
 def _shown(lines: Iterable[str]) -> None:
     for line in lines:
         _out(escape_text(line))
@@ -1304,6 +1324,30 @@ def cmd_dispatch_preview(args: argparse.Namespace) -> int:
     _out("the reviewer is given exactly this one line, and nothing else:")
     _out(facts.instruction)
     problems = []
+    try:
+        now = _observe_checkout(facts.prepared)
+    except OmnitientError as exc:
+        problems.append(
+            "the checkout cannot be observed, so no baseline could be recorded "
+            "before a launch: " + "; ".join(d.message for d in exc.diagnostics)
+        )
+    else:
+        _shown(
+            [
+                (
+                    "the checkout as observed now (this is not the baseline; the "
+                    "baseline is taken when the launch is recorded):"
+                ),
+                (
+                    f"    {now.path}, {dispatch.snapshot_name(now.branch)}, HEAD "
+                    f"{now.head or 'no commit'}"
+                ),
+                (
+                    f"    {len(now.staged)} staged, {len(now.unstaged)} unstaged, "
+                    f"{len(now.untracked)} untracked, {len(now.refs)} refs"
+                ),
+            ]
+        )
     if not dispatch.selectable_for(facts.requested).honours:
         problems.append(
             "the runtime interface cannot select the requested model and effort; "
@@ -1324,6 +1368,15 @@ def cmd_dispatch_begin(args: argparse.Namespace) -> int:
             "omnitient review dispatch: the runtime interface cannot select the "
             "requested model and effort; nothing was written"
         )
+        return EXIT_NOT_READY
+    try:
+        _observe_checkout(facts.prepared)
+    except OmnitientError as exc:
+        _err(
+            "omnitient review dispatch: the checkout cannot be observed, so no "
+            "baseline could be recorded before a launch; nothing was written"
+        )
+        _shown(f"    {d.message}" for d in exc.diagnostics)
         return EXIT_NOT_READY
     if facts.token != args.expect_token:
         raise refusal(
@@ -1375,9 +1428,34 @@ def cmd_dispatch_begin(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _baseline_for(args: argparse.Namespace) -> dispatch.Snapshot:
+    """The baseline to record with the transition to launching, observed now."""
+    if args.bundle is None:
+        raise refusal(
+            "dispatch.baseline_required",
+            "--bundle names the prepared bundle whose checkout is observed; no "
+            "launch is recorded without a baseline, and nothing was changed",
+        )
+    prepared, _ = _dispatch_prepared(args.bundle)
+    if prepared.key.key_id != args.key:
+        raise refusal(
+            "dispatch.key_mismatch",
+            "the bundle is not the one this run was recorded for",
+        )
+    return _observe_checkout(prepared)
+
+
+def _observation_lines(record: dispatch.Record) -> None:
+    _shown(dispatch.observation_lines(record))
+
+
 def cmd_dispatch_mark(args: argparse.Namespace) -> int:
     with ledger.locked(_ledger_path(args)) as held:
         before = _run_of(held, args.key, args.run)
+        baseline = _baseline_for(args) if args.to == "launching" else None
+        # The comparison is made before the run is recorded as ended, so it
+        # comes before anything is reported.
+        observation = _observation_after(before) if args.to in dispatch.ENDED else None
         after = dispatch.advance(
             before,
             args.to,
@@ -1386,11 +1464,14 @@ def cmd_dispatch_mark(args: argparse.Namespace) -> int:
             reported_model=args.reported_model,
             reported_effort=args.reported_effort,
             note=args.note or "",
+            baseline=baseline,
+            observation=observation,
         )
         held.replace(before, after)
     _out(f"omnitient review dispatch: run {after.run:02d} is now {after.state}")
     _out(f"dispatch key: {after.key_id}")
     _shown([f"handle: {after.handle or 'none'}"])
+    _observation_lines(after)
     _out(f"next: {dispatch.STEP_TEXT[dispatch.next_step(after)]}")
     return EXIT_OK
 
@@ -1434,16 +1515,21 @@ def cmd_dispatch_result(args: argparse.Namespace) -> int:
     result = dispatch.check_report(text, prepared)
     with ledger.locked(_ledger_path(args)) as held:
         before = _run_of(held, args.key, args.run)
+        # The checkout is compared with its baseline before the report is
+        # recorded or shown, so the observation never follows the verdict.
+        observation = _observation_after(before)
         after = dispatch.returned(
             before,
             result,
             at=ops.timestamp(_now()),
             reported_model=args.reported_model,
             reported_effort=args.reported_effort,
+            observation=observation,
         )
         held.replace(before, after)
     _out(f"omnitient review dispatch: run {after.run:02d} returned")
     _out(f"dispatch key: {after.key_id}")
+    _observation_lines(after)
     if result.outcome == "matched":
         _out("report check: the report names the prepared candidate commit and tree")
     else:
@@ -2198,6 +2284,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = dispatch_sub.add_parser("mark", help="record a state change of one run")
     run_options(p)
     p.add_argument("--to", required=True, choices=dispatch.STATES)
+    p.add_argument(
+        "--bundle",
+        type=Path,
+        metavar="DIR",
+        help="required with --to launching: the prepared bundle whose checkout is "
+        "observed for the baseline, recorded together with the transition",
+    )
     p.add_argument("--handle", metavar="ID", help="the runtime's dispatch handle")
     p.add_argument("--reported-model", metavar="NAME")
     p.add_argument("--reported-effort", metavar="LEVEL")
