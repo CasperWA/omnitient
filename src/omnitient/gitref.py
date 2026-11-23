@@ -600,6 +600,48 @@ def _observe(root: Path, seen: start.GitObservation) -> start.GitObservation:
     )
 
 
+def _head_state(git: _Git) -> tuple[str | None, str | None]:
+    """The branch HEAD names and the commit it resolves to, or a refusal.
+
+    Git answers with exit status 1 where the answer is "no": HEAD is not a
+    symbolic ref (detached), or the branch it names has no commit yet. Any other
+    failure, including a fatal error (status 128) or a HEAD that names no commit,
+    is not an answer and is never read as one, so it cannot appear as a branch
+    that "became" detached or as two snapshots that agree.
+    """
+    code, out, err = git.run("symbolic-ref", "--quiet", "HEAD")
+    if code not in (0, 1):
+        raise _incomplete(
+            f"Git could not read HEAD ({err.strip() or 'no reason given'})"
+        )
+    branch = out.removesuffix("\n") if code == 0 else None
+    if code == 0 and not branch.startswith("refs/"):  # type: ignore[union-attr]
+        raise _incomplete("HEAD names something that is not a ref")
+    code, out, err = git.run("rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    if code == 0:
+        if not _ID.fullmatch(out.strip()):
+            raise _incomplete("Git did not name the commit HEAD resolves to")
+        return branch, out.strip()
+    if code != 1:
+        raise _incomplete(
+            f"Git could not resolve HEAD ({err.strip() or 'no reason given'})"
+        )
+    if branch is None:
+        raise _incomplete("a detached HEAD does not name a commit that exists")
+    # Only a branch that does not exist yet is a checkout without a commit. A ref
+    # that exists but names no commit (a missing object) is a fatal difficulty.
+    code, _, err = git.run("rev-parse", "--verify", "--quiet", branch)
+    if code == 0:
+        raise _incomplete(
+            f"HEAD names {branch}, which exists but does not resolve to a commit"
+        )
+    if code != 1:
+        raise _incomplete(
+            f"Git could not look up {branch} ({err.strip() or 'no reason given'})"
+        )
+    return branch, None
+
+
 def _incomplete(why: str) -> OmnitientError:
     return refusal(
         "dispatch.observation_failed", f"the checkout could not be observed: {why}"
@@ -633,10 +675,7 @@ def observe_snapshot(checkout: Path) -> dispatch.Snapshot:
     code, out, _ = git.run("rev-parse", "--show-prefix")
     if code != 0 or out != "\n":
         raise _incomplete(f"{root} is not the top directory of its work tree")
-    code, out, _ = git.run("rev-parse", "--verify", "--quiet", "HEAD^{commit}")
-    head = out.strip() if code == 0 and _ID.fullmatch(out.strip()) else None
-    code, out, _ = git.run("symbolic-ref", "--quiet", "HEAD")
-    branch = out.removesuffix("\n") if code == 0 and out.strip() else None
+    branch, head = _head_state(git)
     code, raw, err_bytes = git.run_bytes(
         "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames",
         "--ignore-submodules=none",

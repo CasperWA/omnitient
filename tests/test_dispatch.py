@@ -165,6 +165,7 @@ class Session:
         self.dispatcher, self.model, self.effort = dispatcher, model, effort
         self.key = ""
         self.last_result = ""
+        self.launch_token = ""  # from the last preview the session itself ran
 
     def common(self) -> list[object]:
         return [
@@ -173,17 +174,22 @@ class Session:
         ]  # fmt: skip
 
     def preview(self) -> tuple[int, str, str]:
-        return self.run("review", "dispatch", "preview", *self.common())
+        code, out, err = self.run("review", "dispatch", "preview", *self.common())
+        found = re.search(
+            r"^(?:new-run )?launch token[^:\n]*: (\S+)$", out, re.MULTILINE
+        )
+        self.launch_token = found.group(1) if found else ""
+        return code, out, err
 
     def mark(self, run_no: int, state: str, *extra: object) -> tuple[int, str, str]:
         if state == "launching" and "--bundle" not in extra:
             extra = (*extra, "--bundle", self.bundle.directory)
         if state == "launching" and "--expect-token" not in extra:
-            _, out, _ = self.preview()
-            found = re.search(r"^launch token: (\S+)$", out, re.MULTILINE)
+            # The token the owner confirmed in the session's own preview: it is
+            # never refreshed here, so a flow that is not completable fails.
             extra = (
                 *extra, "--model", self.model, "--effort", self.effort,
-                "--expect-token", found.group(1) if found else "no-token",
+                "--expect-token", self.launch_token or "no-token",
             )  # fmt: skip
         return self.run(
             "review", "dispatch", "mark", "--ledger", self.ledger,
@@ -2012,7 +2018,7 @@ class TestResumingAPreparedRun:
             assert code == 3
             assert "no usable dispatch token" in out
             assert "was recorded with route subagent, model opus, effort high" in out
-            assert "launch token" not in out
+            assert not re.search(r"^(new-run )?launch token", out, re.MULTILINE)
             assert not re.search(r"^dispatch token: ", out, re.MULTILINE)
             assert drifted.action() == "stopped"
             assert drifted.dispatcher.launches == []
@@ -2205,7 +2211,10 @@ class TestWhatTheReviewerReceives:
     def test_the_enforced_list_does_not_claim_isolation(self) -> None:
         enforced = " ".join(dispatch.SUBAGENT.enforced)
         assert "does not inherit this conversation" in enforced
-        assert "exactly the one generated instruction" in enforced
+        assert "documented behaviour, not verified from here" in enforced
+        # What the coordinator does is its own instruction, never a runtime guarantee.
+        assert "supplies" not in enforced
+        assert "exactly the one generated instruction" not in enforced
         assert "independent" not in enforced
         assert any("standing context" in t for t in dispatch.SUBAGENT.standing_context)
 
@@ -2218,3 +2227,324 @@ class TestWhatTheReviewerReceives:
         assert "not promised to be the same in every session" in contract
         assert "read-only instruction takes precedence" in contract
         assert "never as the prompt being all the reviewer receives" in skill
+
+
+def new_run_flow(
+    s: Session, ledger_dir: Path, *, run_no: int = 2
+) -> tuple[int, str, str, str]:
+    """The documented owner-chosen new run, with no helper that refreshes a token.
+
+    One preview is shown to the owner and its tokens are the only ones used by
+    ``begin --new-run`` and by ``mark --to launching`` after it.
+    """
+    code, preview, err = s.run("review", "dispatch", "preview", *s.common())
+    assert code == 0, err
+    dispatch_token = re.search(r"^dispatch token: (\S+)$", preview, re.MULTILINE)
+    new_run_token = re.search(
+        r"^new-run launch token \(only for 'begin --new-run', the owner's explicit "
+        r"choice\): (\S+)$",
+        preview,
+        re.MULTILINE,
+    )
+    assert dispatch_token is not None
+    assert new_run_token is not None, preview
+    assert not re.search(r"^launch token: ", preview, re.MULTILINE)
+    code, _, err = s.run(
+        "review", "dispatch", "begin", *s.common(), "--expect-token",
+        dispatch_token.group(1), "--new-run",
+    )  # fmt: skip
+    assert code == 0, err
+    assert len(records(ledger_dir)) == run_no
+    code, out, err = s.run(
+        "review", "dispatch", "mark", "--ledger", ledger_dir, "--key", s.key,
+        "--run", run_no, "--to", "launching", "--bundle", s.bundle.directory,
+        "--model", s.model, "--effort", s.effort,
+        "--expect-token", new_run_token.group(1),
+    )  # fmt: skip
+    return code, out, err, new_run_token.group(1)
+
+
+class TestTheNewRunSequenceAsDocumented:
+    """The skill's sequence for a run the owner chooses to start after another."""
+
+    @pytest.mark.parametrize("earlier", ["returned", "failed", "ambiguous", "waiting"])
+    def test_one_confirmed_preview_carries_the_whole_sequence(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree,
+        earlier: str,
+    ) -> None:  # fmt: skip
+        behaviour = {"failed": "refuse", "ambiguous": "vanish"}.get(earlier, "ok")
+        s = TestCheckoutObservation().make(session, checkout_tree, behaviour=behaviour)
+        if earlier == "waiting":
+            s.dispatcher.behaviour = "vanish"
+            assert s.action() == "ambiguous"
+            assert s.mark(1, "dispatched", "--handle", "agent-1")[0] == 0
+        else:
+            s.action()
+        first = records(ledger_dir)[0].read_bytes()
+        launched = len(s.dispatcher.launches)
+        s.dispatcher.behaviour = "ok"
+        code, out, err, _ = new_run_flow(s, ledger_dir)
+        assert code == 0, err
+        assert "run 02 is now launching" in out
+        assert records(ledger_dir)[0].read_bytes() == first  # the earlier run is kept
+        second = run_json(ledger_dir, 2)
+        assert second["state"] == "launching"
+        assert second["baseline"] is not None
+        assert len(s.dispatcher.launches) == launched  # no runtime call was made
+
+    def test_the_new_run_can_be_launched_and_ended_with_those_tokens_only(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree
+    ) -> None:
+        s = TestCheckoutObservation().make(session, checkout_tree)
+        assert s.action() == "returned:matched"
+        code, _, err, _ = new_run_flow(s, ledger_dir)
+        assert code == 0, err
+        handle = s.dispatcher.launch(s.bundle.instruction, s.model, s.effort)
+        assert s.mark(2, "dispatched", "--handle", handle)[0] == 0
+        assert s.collect(2, handle, None) == "returned:matched"
+        assert [state_of(p) for p in records(ledger_dir)] == ["returned", "returned"]
+
+    def test_a_token_from_before_the_new_run_is_still_the_one_that_is_checked(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree
+    ) -> None:
+        s = TestCheckoutObservation().make(session, checkout_tree)
+        assert s.action() == "returned:matched"
+        code, _, _, token = new_run_flow(s, ledger_dir)
+        assert code == 0
+        # The same token cannot launch the run again: the transition is refused.
+        again = s.run(
+            "review", "dispatch", "mark", "--ledger", ledger_dir, "--key", s.key,
+            "--run", 2, "--to", "launching", "--bundle", s.bundle.directory,
+            "--model", s.model, "--effort", s.effort, "--expect-token", token,
+        )  # fmt: skip
+        assert again[0] == 1
+        assert "dispatch.transition" in again[2]
+
+    def test_the_preview_names_the_token_for_what_it_is(
+        self, session: Callable[..., Session], checkout_tree: Tree
+    ) -> None:
+        s = TestCheckoutObservation().make(session, checkout_tree)
+        _, fresh, _ = s.preview()
+        assert re.search(r"^launch token: ", fresh, re.MULTILINE)
+        assert "new-run launch token" not in fresh
+        s.action()
+        _, ended, _ = s.preview()
+        assert "new-run launch token" in ended
+        assert not re.search(r"^launch token: ", ended, re.MULTILINE)
+
+    def test_the_helper_does_not_refresh_a_token(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree
+    ) -> None:
+        s = TestCheckoutObservation().make(session, checkout_tree)
+        s.action()
+        s.launch_token = ""  # nothing was confirmed in this session
+        code, _, _ = s.run(
+            "review", "dispatch", "begin", *s.common(), "--expect-token", "x",
+            "--new-run",
+        )  # fmt: skip
+        assert code == 1  # the token is checked, and nothing is silently refreshed
+        assert len(records(ledger_dir)) == 1
+
+
+class TestFatalGitErrorsAreNotObservations:
+    """A failure to ask Git is never an observed difference, nor an equal item."""
+
+    def head_file(self, tree: Tree) -> Path:
+        return tree.path / ".git" / "HEAD"
+
+    def test_a_checkout_without_a_commit_is_observed_as_such(
+        self, tmp_path: Path
+    ) -> None:
+        fresh = tmp_path / "fresh"
+        fresh.mkdir()
+        git(fresh, "init", "-q")
+        snap = gitref_snapshot(Tree(fresh, "", "", ""))
+        assert snap.head is None
+        assert snap.branch == "refs/heads/main"
+        assert snap.refs == ()
+
+    def test_a_detached_head_is_observed_as_detached(self, checkout_tree: Tree) -> None:
+        git(checkout_tree.path, "checkout", "-q", "--detach")
+        snap = gitref_snapshot(checkout_tree)
+        assert snap.branch is None
+        assert snap.head == checkout_tree.candidate
+
+    def test_a_detached_head_that_names_no_commit_is_refused(
+        self, checkout_tree: Tree
+    ) -> None:
+        self.head_file(checkout_tree).write_text("a" * 40 + "\n")
+        with pytest.raises(OmnitientError) as exc:
+            gitref_snapshot(checkout_tree)
+        assert exc.value.diagnostics[0].code == "dispatch.observation_failed"
+        assert (
+            "detached HEAD does not name a commit" in exc.value.diagnostics[0].message
+        )
+
+    def test_a_branch_that_exists_but_names_no_commit_is_not_an_unborn_branch(
+        self, checkout_tree: Tree
+    ) -> None:
+        ref = checkout_tree.path / ".git" / "refs" / "heads" / "feature"
+        ref.write_text("b" * 40 + "\n")
+        with pytest.raises(OmnitientError) as exc:
+            gitref_snapshot(checkout_tree)
+        assert exc.value.diagnostics[0].code == "dispatch.observation_failed"
+        assert "does not resolve to a commit" in exc.value.diagnostics[0].message
+
+    @pytest.mark.parametrize(
+        "verb",
+        [
+            ("symbolic-ref", "--quiet", "HEAD"),
+            ("rev-parse", "--verify", "--quiet", "HEAD^{commit}"),
+        ],
+    )
+    def test_a_fatal_exit_status_is_refused_not_read_as_no_answer(
+        self, checkout_tree: Tree, monkeypatch: pytest.MonkeyPatch,
+        verb: tuple[str, ...],
+    ) -> None:  # fmt: skip
+        from omnitient import gitref
+
+        real = gitref._Git.run
+
+        def fatal(self: object, *args: str) -> tuple[int, str, str]:
+            if args == verb:
+                return 128, "", "fatal: simulated failure"
+            return real(self, *args)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(gitref._Git, "run", fatal)
+        with pytest.raises(OmnitientError) as exc:
+            gitref_snapshot(checkout_tree)
+        assert exc.value.diagnostics[0].code == "dispatch.observation_failed"
+        assert "simulated failure" in exc.value.diagnostics[0].message
+
+    def test_a_fatal_error_at_the_after_check_is_incomplete_not_a_difference(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree
+    ) -> None:
+        head = self.head_file(checkout_tree)
+        s = TestCheckoutObservation().make(
+            session, checkout_tree, lambda _tree: head.write_text("a" * 40 + "\n")
+        )
+        assert s.action() == "returned:matched"
+        out = show_run(s)
+        assert "after check: COULD NOT BE COMPLETED:" in out
+        assert "detached HEAD does not name a commit" in out
+        assert "OBSERVED DIFFERENCES" not in out
+        assert "became detached HEAD" not in out
+        assert "MATCH:" not in out
+        data = run_json(ledger_dir)
+        assert data["observation"]["after"] is None  # type: ignore[index]
+
+    def test_the_same_fatal_error_before_a_launch_stops_it(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree
+    ) -> None:
+        s = TestCheckoutObservation().make(session, checkout_tree)
+        self.head_file(checkout_tree).write_text("a" * 40 + "\n")
+        code, out, _ = s.preview()
+        assert code == 3
+        assert "no usable dispatch token" in out
+        assert "detached HEAD does not name a commit" in out
+        assert s.action() == "stopped"
+        assert s.dispatcher.launches == []
+        assert not ledger_dir.exists()
+
+
+class TestARealCheckoutReplacedAtTheSamePath:
+    """A directory replaced at the same path has another identity."""
+
+    def replace(self, tree: Tree) -> None:
+        import shutil
+
+        moved = tree.path.with_name("replaced-original")
+        tree.path.rename(moved)
+        shutil.copytree(moved, tree.path, symlinks=True)
+
+    def test_the_replacement_is_an_observed_identity_difference(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree
+    ) -> None:
+        old = checkout_tree.path.stat()
+        s = TestCheckoutObservation().make(session, checkout_tree, self.replace)
+        assert s.action() == "returned:matched"
+        new = checkout_tree.path.stat()
+        assert (old.st_dev, old.st_ino) != (new.st_dev, new.st_ino)
+        out = show_run(s)
+        assert "after check: OBSERVED DIFFERENCES (1)" in out
+        assert (
+            "checkout directory identity: device "
+            f"{old.st_dev} inode {old.st_ino} became device {new.st_dev} inode "
+            f"{new.st_ino}"
+        ) in out
+        assert "COULD NOT BE COMPLETED" not in out
+        data = run_json(ledger_dir)
+        assert data["baseline"]["path"] == data["observation"]["after"]["path"]  # type: ignore[index]
+        assert data["baseline"]["inode"] != data["observation"]["after"]["inode"]  # type: ignore[index]
+
+    def test_a_replacement_keeps_every_other_observed_item_equal(
+        self, checkout_tree: Tree
+    ) -> None:
+        before = gitref_snapshot(checkout_tree)
+        self.replace(checkout_tree)
+        after = gitref_snapshot(checkout_tree)
+        assert dispatch.differences(before, after) == [
+            (
+                "checkout directory identity: device "
+                f"{before.device} inode {before.inode} became device {after.device} "
+                f"inode {after.inode}"
+            )
+        ]
+
+
+class TestTheLimitsOfASnapshot:
+    def test_changes_inside_the_git_directory_are_stated_as_not_observed(
+        self, session: Callable[..., Session], checkout_tree: Tree
+    ) -> None:
+        s = TestCheckoutObservation().make(session, checkout_tree)
+        _, preview, _ = s.preview()
+        s.action()
+        shown = show_run(s)
+        contract = (
+            SRC.parent.parent / "docs" / "review-dispatch-contract.md"
+        ).read_text()
+        for text in (preview, shown, contract):
+            assert "inside the Git directory itself" in text
+            assert "hooks" in text
+            assert "exclude" in text
+        assert "run at the owner's next commit" in contract
+
+    def test_a_change_inside_the_git_directory_is_indeed_not_seen(
+        self, session: Callable[..., Session], checkout_tree: Tree
+    ) -> None:
+        """Documented, not endorsed: the limit the contract states is real."""
+
+        def hide(tree: Tree) -> None:
+            (tree.path / ".git" / "info" / "exclude").write_text("hidden.txt\n")
+            (tree.path / "hidden.txt").write_text("x\n")
+
+        s = TestCheckoutObservation().make(session, checkout_tree, hide)
+        assert s.action() == "returned:matched"
+        assert "after check: MATCH:" in show_run(s)
+
+
+class TestKnownLimitationsAreKept:
+    """The report check and the record size budget are known limits, kept as such."""
+
+    def test_the_contract_lists_them(self) -> None:
+        contract = (
+            SRC.parent.parent / "docs" / "review-dispatch-contract.md"
+        ).read_text()
+        assert "Known limitations" in contract
+        for text in (
+            "an intermediate commit",
+            "package_file_sha256",
+            "last group of a UUID",
+            "record size budget",
+            "dispatch.record_too_large",
+        ):
+            assert text in contract
+
+    def test_the_report_check_still_fails_safe_on_an_intermediate_commit(
+        self, session: Callable[..., Session], checkout_tree: Tree
+    ) -> None:
+        extra = f"The candidate range includes {'1' * 40}.\n"
+        s = TestCheckoutObservation().make(
+            session, checkout_tree, report=good_report(checkout_tree, extra)
+        )
+        assert s.action() == "returned:mismatched"

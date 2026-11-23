@@ -124,8 +124,8 @@ SUBAGENT = Route(
     handle="an agent ID, returned when the agent is started in the background",
     enforced=(
         (
-            "a new agent that is not a fork does not inherit this conversation, and "
-            "the coordinator supplies it exactly the one generated instruction"
+            "a new agent that is not a fork does not inherit this conversation (the "
+            "runtime's documented behaviour, not verified from here)"
         ),
         "the model alias and the effort level that the runtime accepts",
     ),
@@ -153,6 +153,18 @@ SUBAGENT = Route(
     ),
 )
 ROUTES: Mapping[str, Route] = {SUBAGENT.name: SUBAGENT}
+
+# What the coordinator's skill instructs the coordinator to do. The runtime does
+# not check any of it, and what it does with its arguments is not observed.
+INSTRUCTIONS_TO_COORDINATOR = (
+    "supply the reviewer exactly the one generated instruction, and nothing else",
+    "start a fresh agent that is not a fork, and leave isolation out",
+    (
+        "send the model and effort that the run was recorded with and that the "
+        "owner confirmed (the launch token binds them, as declared to the "
+        "coordinator's own commands; what the runtime received is not observed)"
+    ),
+)
 
 INSTRUCTIONS_TO_REVIEWER = (
     "work read-only: edit no file, make no commit, push nothing and record no approval",
@@ -190,6 +202,12 @@ OBSERVATION_LIMITS = (
     (
         "ignored files, files outside the checkout and other repositories are "
         "not observed"
+    ),
+    (
+        "changes inside the Git directory itself (its config, hooks and exclude "
+        "file) are not observed, and one there can hide new files from the after "
+        "check (an exclude rule added between the snapshots) or run at the "
+        "owner's next commit (a hook)"
     ),
     (
         "the baseline is taken when the launch is recorded, just before the "
@@ -1437,6 +1455,8 @@ def preview_lines(
     )
     lines.append("what the reviewer is instructed, and nothing enforces:")
     lines += [f"    {text}" for text in INSTRUCTIONS_TO_REVIEWER]
+    lines.append("what the coordinator is instructed to do, and nothing enforces:")
+    lines += [f"    {text}" for text in INSTRUCTIONS_TO_COORDINATOR]
     lines.append("what the coordinator can observe afterwards:")
     lines += [f"    {text}" for text in OBSERVABLE_AFTERWARDS]
     lines.append("what the runtime reports of the run:")

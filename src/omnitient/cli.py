@@ -1368,12 +1368,18 @@ def cmd_dispatch_preview(args: argparse.Namespace) -> int:
         _shown(f"no usable dispatch token: {reason}" for reason in problems)
         return EXIT_NOT_READY
     _out(f"dispatch token: {facts.token}")
+    token = dispatch.launch_token(
+        facts.prepared, facts.requested, facts.instruction, facts.runs
+    )
     if dispatch.next_step(last) == "launch":
+        _out(f"launch token: {token}")
+    else:
+        # The owner may choose a new run. The run that 'begin --new-run' records
+        # is left out of the token, so this one, shown and confirmed now, is the
+        # one 'mark --to launching' checks for it.
         _out(
-            "launch token: "
-            + dispatch.launch_token(
-                facts.prepared, facts.requested, facts.instruction, facts.runs
-            )
+            f"new-run launch token (only for 'begin --new-run', the owner's "
+            f"explicit choice): {token}"
         )
     _out("nothing was launched and nothing was written")
     return EXIT_OK
