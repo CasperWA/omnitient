@@ -42,9 +42,13 @@ from omnitient.rules import ENGINE_ID, PACKAGE_ID, SHA256, TIMESTAMP
 from omnitient.safeio import loads_strict
 
 RECORD_SCHEMA = "omnitient/review-dispatch-record"
-RECORD_SCHEMA_VERSION = 2
-# Records written before the baseline existed. They are read and shown, and a
-# later observation never fills in what the checkout looked like before launch.
+RECORD_SCHEMA_VERSION = 3
+# Version 2 added the baseline and the observation; version 3 adds the tree of
+# the comparison basis and the bundle directory, so that a run can be recovered
+# and its report checked without preparing again, and the check of the request at
+# the return. Older records are read and shown, and a later observation never
+# fills in what the checkout looked like before launch.
+BASELINE_SCHEMA_VERSION = 2
 LEGACY_SCHEMA_VERSION = 1
 CONFIRMATION_TAG = "omnitient-dispatch-1"
 
@@ -78,7 +82,12 @@ MAX_RUNS = 99
 MAX_REPORT_BYTES = 262_144
 MAX_NOTE_CHARS = 200
 MAX_SNAPSHOT_BYTES = 262_144
-MAX_RECORD_BYTES = MAX_REPORT_BYTES * 2 + MAX_SNAPSHOT_BYTES * 2 + 16_384
+# The largest record that can be written. A report is stored as JSON text, where
+# one character outside ASCII takes up to six bytes, and a snapshot is stored
+# indented, so each limit is the worst case of its own kind of content: a
+# report and two snapshots that were each accepted always fit, and a completed
+# run cannot be left pending for want of room.
+MAX_RECORD_BYTES = MAX_REPORT_BYTES * 6 + MAX_SNAPSHOT_BYTES * 2 * 6 + 65_536
 MAX_SHOWN_DIFFERENCES = 100
 # A record's history is bounded so that every record can be read back. The
 # last two events are kept for the end of the run: a transition that leaves the
@@ -127,7 +136,10 @@ SUBAGENT = Route(
             "a new agent that is not a fork does not inherit this conversation (the "
             "runtime's documented behaviour, not verified from here)"
         ),
-        "the model alias and the effort level that the runtime accepts",
+        (
+            "the runtime refuses a model alias or an effort level that its own tool "
+            "does not accept (documented; not verified from here)"
+        ),
     ),
     reported=(
         "the agent ID",
@@ -144,6 +156,13 @@ SUBAGENT = Route(
             "observed in the pilot: the project's instruction files, the user's "
             "memory index and Git status information (the branch and recent commit "
             "subjects)"
+        ),
+        (
+            "the project's instruction files come from the checkout, which in the "
+            "pilot is the branch under review, so the candidate can control some of "
+            "what the reviewer is told besides the request; this action does not "
+            "prevent that, and it is an open decision of the owner (the contract, "
+            "section 9)"
         ),
         (
             "the archive is the coordinator's: the reviewer is told to work "
@@ -185,6 +204,14 @@ OBSERVABLE_AFTERWARDS = (
         "and unstaged status, the non-ignored untracked paths, and the Git ref "
         "names with their object ids"
     ),
+)
+
+# Stated wherever the ledger is named: what its records are worth.
+LEDGER_TRUST = (
+    "ledger trust: the ledger is private to the current user and every record is "
+    "checked for consistency when it is read, but it is not authenticated: any "
+    "process running as the same user can write or replace a record, so a record "
+    "shows what the coordinator wrote and not that nobody else did"
 )
 
 # What two snapshots can and cannot establish, stated wherever one is shown.
@@ -276,12 +303,18 @@ class Event:
     note: str = ""
 
 
+NO_REQUEST_CHECK = "not recorded (a record written before this was checked)"
+
+
 @dataclass(frozen=True)
 class Result:
     outcome: Literal["matched", "mismatched"]
     reasons: tuple[str, ...]
     report_sha256: str
     report: str
+    # What the coordinator found when it read the approved request bundle again
+    # as the run was recorded as returned.
+    request: str = NO_REQUEST_CHECK
 
 
 @dataclass(frozen=True)
@@ -331,6 +364,8 @@ class Record:
     version: int = RECORD_SCHEMA_VERSION
     baseline: Snapshot | None = None
     observation: Observation | None = None
+    basis_tree: str | None = None
+    bundle: str | None = None
 
     @property
     def key_id(self) -> str:
@@ -684,10 +719,41 @@ def prepared_from_bundle(
     )
 
 
+def prepared_from_record(record: Record) -> Prepared | None:
+    """The comparison a record holds, for checking a report without a bundle.
+
+    ``None`` for a record written before it held the tree of the basis: the
+    report check would then flag that tree as a different id.
+    """
+    if record.basis_tree is None:
+        return None
+    key = record.key
+    known = {
+        key.base_commit,
+        key.candidate_commit,
+        key.candidate_tree,
+        record.basis_commit,
+        record.basis_tree,
+        key.package_revision,
+        key.request_sha256,
+    }
+    return Prepared(
+        key,
+        record.package_id,
+        record.basis,
+        record.basis_commit,
+        record.basis_tree,
+        record.baseline.path if record.baseline is not None else "",
+        frozenset(known),
+    )
+
+
 # --- records ------------------------------------------------------------------
 
 
-def new_record(prepared: Prepared, requested: Requested, run: int, at: str) -> Record:
+def new_record(
+    prepared: Prepared, requested: Requested, run: int, at: str, bundle: str
+) -> Record:
     if not 1 <= run <= MAX_RUNS:
         raise refusal(
             "dispatch.too_many_runs",
@@ -706,6 +772,8 @@ def new_record(prepared: Prepared, requested: Requested, run: int, at: str) -> R
         None,
         Reported(),
         (Event("prepared", at),),
+        basis_tree=prepared.basis_tree,
+        bundle=bundle,
     )
 
 
@@ -853,7 +921,7 @@ def _baseline_step(
             )
         if observation is not None:
             raise refusal("dispatch.transition", "no observation belongs to a launch")
-        return RECORD_SCHEMA_VERSION, baseline
+        return max(record.version, BASELINE_SCHEMA_VERSION), baseline
     if baseline is not None:
         raise refusal(
             "dispatch.baseline_misplaced",
@@ -935,27 +1003,69 @@ STEP_TEXT: Mapping[Step, str] = {
 
 _TOKEN = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{12,64}(?![0-9A-Za-z])")
 _ABOUT = re.compile(r"\b(?:candidate|tree)\b", re.IGNORECASE)
+_CANDIDATE_WORD = re.compile(r"\bcandidate\b", re.IGNORECASE)
+_TREE_WORD = re.compile(r"\btree\b", re.IGNORECASE)
+_VERDICT = re.compile(
+    r"^[^\n]*\bverdict\b[^\n]{0,80}?\b(?:approved?|accept(?:ed)?|"
+    r"changes[ _-](?:required|requested)|reject(?:ed)?|pass(?:ed)?|fail(?:ed)?|"
+    r"blocked|ready|not[ _-]ready|no[ _-]findings|clean)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+# What a reviewer says when it could not do the review at all. A screen for the
+# usual wordings, not a parser: a report that says this is never a verdict.
+_NOT_PERFORMED = re.compile(
+    r"(?:\breview\W+(?:\w+\W+){0,2}?"
+    r"(?:could not|cannot|can't|was not|were not|is not|did not|has not)\W+"
+    r"(?:be\W+|been\W+)?(?:performed|completed|conducted|done)\b)"
+    r"|(?:\b(?:could not|cannot|can't|unable to|failed to|not able to)\W+"
+    r"(?:\w+\W+){0,3}?(?:perform|complete|conduct|carry out)\W+(?:\w+\W+){0,2}?"
+    r"review\b)"
+    r"|(?:\b(?:bundle|manifest)\W+(?:\w+\W+){0,3}?"
+    r"(?:failed|mismatch(?:ed)?|does not match|did not match)\b)"
+    r"|(?:\bsha-?256\W+(?:\w+\W+){0,2}?(?:mismatch(?:ed)?|does not match)\b)"
+    r"|(?:\bnot performed\b)",
+    re.IGNORECASE,
+)
+
+
+def _labelled(report: str, word: re.Pattern[str], full_id: str) -> bool:
+    """Whether a line with ``word`` names ``full_id`` (or a prefix of 12 or more)."""
+    for line in report.splitlines():
+        if word.search(line) and any(
+            full_id.startswith(t) for t in _TOKEN.findall(line)
+        ):
+            return True
+    return False
 
 
 def check_report(report: str, prepared: Prepared) -> Result:
-    """Whether a report names the prepared candidate commit and its tree.
+    """Whether a report is a verdict on the prepared candidate and tree.
 
-    A textual check and no more. A token is a run of 12 to 64 lowercase
-    hexadecimal digits that is not part of a longer word; it names an id when it
-    is that id or a prefix of it. The report matches when it names the candidate
-    and the tree, and no token on a line that mentions the word candidate or tree
-    is a different id: ids that belong to the comparison (the base, the basis,
-    the package revision and the request's digest) are not different. It cannot
-    show that the review concerns the change; it shows that the reviewer
-    named what was prepared.
+    A textual check, and no more than that. It matches only when all of these
+    hold: a line that says candidate names the prepared candidate commit, a line
+    that says tree names the prepared candidate tree (an id is named in full or
+    by a prefix of 12 or more hexadecimal digits), no line about the candidate or
+    the tree names a different id (ids of the comparison itself, such as the
+    base, the basis, the package revision and the request's digest, are not
+    different), the report states a verdict, and it does not say that the review
+    could not be performed. A report that names the right ids only to say that
+    the check failed is therefore not a verdict. The check cannot show that the
+    report is complete, that it is the report of this run, or that the review
+    concerns the change; the CLI adds the checks it can make (the runtime's
+    status and handle of the run, and a report already recorded for another run),
+    and what remains is the owner's judgement.
     """
     key = prepared.key
-    tokens = _TOKEN.findall(report)
     reasons: list[str] = []
-    if not any(key.candidate_commit.startswith(t) for t in tokens):
-        reasons.append("the report does not name the prepared candidate commit")
-    if not any(key.candidate_tree.startswith(t) for t in tokens):
-        reasons.append("the report does not name the prepared candidate tree")
+    if not _labelled(report, _CANDIDATE_WORD, key.candidate_commit):
+        reasons.append(
+            "no line of the report that says candidate names the prepared "
+            "candidate commit"
+        )
+    if not _labelled(report, _TREE_WORD, key.candidate_tree):
+        reasons.append(
+            "no line of the report that says tree names the prepared candidate tree"
+        )
     other: list[str] = []
     for line in report.splitlines():
         if not _ABOUT.search(line):
@@ -968,6 +1078,13 @@ def check_report(report: str, prepared: Prepared) -> Result:
             f"a line about the candidate or tree names {short}, which is not an "
             "id of the prepared comparison"
         )
+    if _NOT_PERFORMED.search(report):
+        reasons.append(
+            "the report says that the review or a check it depends on could not "
+            "be performed, so it is not a verdict"
+        )
+    if _VERDICT.search(report) is None:
+        reasons.append("the report states no verdict")
     return Result(
         "matched" if not reasons else "mismatched",
         tuple(reasons),
@@ -989,13 +1106,20 @@ def observation_dict(seen: Observation) -> dict[str, Any]:
 
 def record_dict(record: Record) -> dict[str, Any]:
     data = _record_core(record)
-    if record.version != LEGACY_SCHEMA_VERSION:
+    if record.version >= BASELINE_SCHEMA_VERSION:
         data["baseline"] = (
             None if record.baseline is None else snapshot_dict(record.baseline)
         )
         data["observation"] = (
             None if record.observation is None else observation_dict(record.observation)
         )
+    if record.version >= RECORD_SCHEMA_VERSION:
+        data["bundle"] = record.bundle
+        data["comparison"]["basis_tree"] = record.basis_tree
+        if data["result"] is not None:
+            data["result"]["request"] = (
+                NO_REQUEST_CHECK if record.result is None else record.result.request
+            )
     return data
 
 
@@ -1104,12 +1228,15 @@ def parse_record(raw: bytes) -> Record:
         not isinstance(data, dict)
         or data.get("schema") != RECORD_SCHEMA
         or type(data.get("schema_version")) is not int
-        or data["schema_version"] not in (LEGACY_SCHEMA_VERSION, RECORD_SCHEMA_VERSION)
+        or data["schema_version"]
+        not in (LEGACY_SCHEMA_VERSION, BASELINE_SCHEMA_VERSION, RECORD_SCHEMA_VERSION)
     ):
         raise _bad("not a record of the supported schema and version")
     version = data["schema_version"]
-    if version != LEGACY_SCHEMA_VERSION:
+    if version >= BASELINE_SCHEMA_VERSION:
         expected |= {"baseline", "observation"}
+    if version >= RECORD_SCHEMA_VERSION:
+        expected |= {"bundle"}
     if set(data) != expected:
         raise _bad("the record has the wrong fields for its version")
     raw_key = data["key"]
@@ -1138,8 +1265,11 @@ def parse_record(raw: bytes) -> Record:
     )
     if not all(isinstance(x, dict) for x in (comparison, req, sel, rep)):
         raise _bad("a section is not an object")
+    comparison_fields = {"basis", "basis_commit"}
+    if version >= RECORD_SCHEMA_VERSION:
+        comparison_fields |= {"basis_tree"}
     if (
-        set(comparison) != {"basis", "basis_commit"}
+        set(comparison) != comparison_fields
         or set(req) != {"route", "model", "effort"}
         or set(sel) != {"route", "models", "efforts", "honours"}
         or set(rep) != {"model", "effort"}
@@ -1185,9 +1315,12 @@ def parse_record(raw: bytes) -> Record:
     result = None
     raw_result = data["result"]
     if raw_result is not None:
+        result_fields = {"outcome", "reasons", "report_sha256", "report"}
+        if version >= RECORD_SCHEMA_VERSION:
+            result_fields |= {"request"}
         if (
             not isinstance(raw_result, dict)
-            or set(raw_result) != {"outcome", "reasons", "report_sha256", "report"}
+            or set(raw_result) != result_fields
             or raw_result["outcome"] not in ("matched", "mismatched")
             or not isinstance(raw_result["report"], str)
             or state != "returned"
@@ -1199,17 +1332,39 @@ def parse_record(raw: bytes) -> Record:
             != hashlib.sha256(report.encode("utf-8")).hexdigest()
         ):
             raise _bad("the report does not match its digest")
+        request_check = NO_REQUEST_CHECK
+        if version >= RECORD_SCHEMA_VERSION:
+            request_check = raw_result["request"]
+            if (
+                not isinstance(request_check, str)
+                or not 1 <= len(request_check) <= 600
+                or not request_check.isprintable()
+            ):
+                raise _bad("the request check of a result is malformed")
         result = Result(
             raw_result["outcome"],
             _strings(raw_result["reasons"], "reasons"),
             raw_result["report_sha256"],
             report,
+            request_check,
         )
     elif state == "returned":
         raise _bad("a returned run has no result")
     baseline, observation = _parse_observed(data, version)
     launched = any(e.state == "launching" for e in events)
-    if version != LEGACY_SCHEMA_VERSION:
+    basis_tree: str | None = None
+    bundle: str | None = None
+    if version >= RECORD_SCHEMA_VERSION:
+        basis_tree = _text(comparison, "basis_tree", _HEX_ID)
+        bundle = data["bundle"]
+        if (
+            not isinstance(bundle, str)
+            or not bundle.startswith("/")
+            or len(bundle) > 4096
+            or not bundle.isprintable()
+        ):
+            raise _bad("bundle is not an absolute path")
+    if version >= BASELINE_SCHEMA_VERSION:
         if launched != (baseline is not None):
             raise _bad("a launched run has a baseline, and no other run has one")
         if (state in ENDED and baseline is not None) != (observation is not None):
@@ -1239,6 +1394,8 @@ def parse_record(raw: bytes) -> Record:
         version,
         baseline,
         observation,
+        basis_tree,
+        bundle,
     )
 
 
@@ -1287,7 +1444,7 @@ def _snapshot(raw: object, what: str) -> Snapshot:
 def _parse_observed(
     data: Mapping[str, Any], version: int
 ) -> tuple[Snapshot | None, Observation | None]:
-    if version == LEGACY_SCHEMA_VERSION:
+    if version < BASELINE_SCHEMA_VERSION:
         return None, None
     base = None if data["baseline"] is None else _snapshot(data["baseline"], "baseline")
     raw = data["observation"]
@@ -1312,9 +1469,18 @@ def token(
     requested: Requested,
     instruction: str,
     runs: Sequence[Record],
+    ledger_path: str,
 ) -> str:
-    """Binds a confirmation to the facts shown, including the recorded runs."""
-    return f"{CONFIRMATION_TAG}.{_digest(prepared, requested, instruction, runs)}"
+    """Binds a confirmation to the facts shown, including the recorded runs.
+
+    The ledger is part of it (its resolved path), so a confirmation given for one
+    ledger is not accepted for another, and so is the request (through the key
+    and the instruction).
+    """
+    return (
+        f"{CONFIRMATION_TAG}."
+        f"{_digest(prepared, requested, instruction, runs, ledger_path)}"
+    )
 
 
 def launch_token(
@@ -1322,19 +1488,23 @@ def launch_token(
     requested: Requested,
     instruction: str,
     runs: Sequence[Record],
+    ledger_path: str,
 ) -> str:
     """Binds the launch to the facts the owner confirmed.
 
-    The run about to be launched (a trailing ``prepared`` run) is left out, so the
-    token the preview prints before ``begin`` is the one ``mark --to launching``
-    checks after it, and a resumed run, which skips ``begin``, checks the same. The
-    requested model and effort are part of it, so what is sent to the runtime must
-    be what was shown.
+    Runs that were never launched (``prepared``) are left out, so the token the
+    preview prints before ``begin`` is the one ``mark --to launching`` checks
+    after it, whether it launches a run that was just recorded, a prepared run
+    that is resumed, or a new run recorded beside an unlaunched one. Only a run
+    that went past ``prepared`` can make a launch a duplicate. The requested
+    model and effort are part of it, so what is sent to the runtime must be what
+    was shown.
     """
-    earlier = list(runs)
-    if earlier and earlier[-1].state == "prepared":
-        earlier.pop()
-    return f"{LAUNCH_TAG}.{_digest(prepared, requested, instruction, earlier)}"
+    earlier = [r for r in runs if r.state != "prepared"]
+    return (
+        f"{LAUNCH_TAG}."
+        f"{_digest(prepared, requested, instruction, earlier, ledger_path)}"
+    )
 
 
 def _digest(
@@ -1342,15 +1512,57 @@ def _digest(
     requested: Requested,
     instruction: str,
     runs: Sequence[Record],
+    ledger_path: str,
 ) -> str:
     facts = {
         "key": prepared.key.as_dict(),
         "requested": [requested.route, requested.model, requested.effort],
         "instruction": hashlib.sha256(instruction.encode("utf-8")).hexdigest(),
         "observed_checkout": prepared.repository,
+        "ledger": ledger_path,
         "runs": [[r.run, r.state, r.handle] for r in runs],
     }
     return hashlib.sha256(_canonical(facts)).hexdigest()
+
+
+def siblings(everything: Sequence[Record], key: RunKey) -> list[Record]:
+    """Runs of the same review under another request that may still be active.
+
+    The request file names the checkout's branch and HEAD, so its digest, and with
+    it the key, changes when the checkout moves after a launch. The review (the
+    package revision, the comparison and the track) is the same, and so is the
+    reviewer that may still be working on it; preparing again must not offer a
+    second one.
+    """
+    return [
+        r
+        for r in everything
+        if r.key_id != key.key_id
+        and r.state in ACTIVE
+        and review_identity(r.key) == review_identity(key)
+    ]
+
+
+def review_identity(key: RunKey) -> tuple[str, ...]:
+    """The key without the request's digest."""
+    return (
+        key.package_revision,
+        key.base_commit,
+        key.candidate_commit,
+        key.candidate_tree,
+        key.track,
+    )
+
+
+def sibling_lines(found: Sequence[Record]) -> list[str]:
+    lines = []
+    for record in found:
+        lines.append(
+            f"run {record.run:02d} under dispatch key {record.key_id} (request "
+            f"{record.key.request_sha256}) is {record.state}, handle "
+            f"{record.handle or 'none'}"
+        )
+    return lines
 
 
 def request_disagreement(record: Record, requested: Requested) -> str | None:
@@ -1377,8 +1589,9 @@ def run_lines(record: Record) -> list[str]:
             f"model {record.requested.model}, effort {record.requested.effort}"
         ),
         (
-            f"  runtime can select: models {models}; efforts {efforts}; honours "
-            f"the request: {'yes' if record.selectable.honours else 'NO'}"
+            f"  documented interface lists: models {models}; efforts {efforts}; lists "
+            f"the request: {'yes' if record.selectable.honours else 'NO'} (not "
+            "verified against the running session, and not what ran)"
         ),
         (
             f"  runtime reported: model {reported.model or NOT_REPORTED}, "
@@ -1389,6 +1602,8 @@ def run_lines(record: Record) -> list[str]:
         f"  {e.at} {e.state}{': ' + e.note if e.note else ''}" for e in record.history
     ]
     lines += observation_lines(record)
+    if record.bundle is not None:
+        lines.append(f"  approved request bundle: {record.bundle}")
     if record.result is not None:
         r = record.result
         lines.append(
@@ -1402,6 +1617,7 @@ def run_lines(record: Record) -> list[str]:
         )
         lines += [f"    {reason}" for reason in r.reasons]
         lines.append(f"  report sha-256: {r.report_sha256}")
+        lines.append(f"  approved request, read again at the return: {r.request}")
     lines.append(f"  next: {STEP_TEXT[next_step(record)]}")
     return lines
 
@@ -1411,6 +1627,7 @@ def preview_lines(
     requested: Requested,
     request_file: Path,
     runs: Sequence[Record],
+    ledger_path: str,
 ) -> list[str]:
     """What the owner confirms before anything is launched, one fact per line."""
     k = prepared.key
@@ -1437,16 +1654,27 @@ def preview_lines(
         ),
     ]
     if route is None:
-        lines.append(f"runtime can select: route {requested.route} is not supported")
+        lines.append(
+            f"documented interface lists: route {requested.route} is not supported"
+        )
     else:
         lines += [
             (
-                f"runtime can select: models {', '.join(route.models)} "
+                f"documented interface lists: models {', '.join(route.models)} "
                 f"({route.model_form}); efforts {', '.join(route.efforts)}"
             ),
             f"runtime hands back: {route.handle}",
         ]
-    lines.append(f"the runtime honours the request: {'yes' if sel.honours else 'NO'}")
+    lines.append(
+        f"the documented interface lists the request: {'yes' if sel.honours else 'NO'}"
+    )
+    lines.append(
+        "what the current interface establishes: only that list. Whether the running "
+        "session's own tool accepts this alias and effort is not established from "
+        "here (the coordinator compares its tool's parameters before launching, "
+        "which nothing verifies), and the model and effort that actually ran are "
+        "established only if the runtime reports them (it is not known to)"
+    )
     lines.append("what is enforced by the runtime:")
     lines += [f"    {text}" for text in (route.enforced if route else ())]
     lines.append(
@@ -1467,6 +1695,15 @@ def preview_lines(
         f"the checkout the coordinator observes (baseline just before the launch, "
         f"compared when the run ends): {prepared.repository}"
     )
+    lines.append(f"ledger: {ledger_path}")
+    lines.append(LEDGER_TRUST)
+    lines.append(
+        "the reviewer reads the request file by its path and checks it against the "
+        "manifest beside it, and the one-line instruction does not name the "
+        f"request's sha-256 ({prepared.key.request_sha256}); the coordinator reads "
+        "the bundle again at the launch and at the return, which narrows the window "
+        "and does not close it"
+    )
     lines.append("what two snapshots can establish:")
     lines += [f"    {limit}" for limit in OBSERVATION_LIMITS]
     lines.append(
@@ -1475,4 +1712,35 @@ def preview_lines(
     )
     for record in runs:
         lines += [f"  {line}" for line in run_lines(record)]
+    return lines
+
+
+def recovery_lines(found: Sequence[Record], ledger_path: str) -> list[str]:
+    """The runs of a ledger that may still be active, for recovery without preparing.
+
+    Nothing here needs a bundle or a clean checkout: it is read from the ledger
+    alone, so a checkout that moved, or a preparation that is now blocked, cannot
+    hide a run.
+    """
+    lines = [
+        "omnitient review dispatch: recover",
+        f"ledger: {ledger_path}",
+        LEDGER_TRUST,
+    ]
+    if not found:
+        lines.append("no run is recorded as launching, dispatched or ambiguous")
+        return lines
+    lines.append(
+        f"{len(found)} run(s) may still be active; none of them is replaced or "
+        "repeated by a new preparation, and no second reviewer is started while one "
+        "is"
+    )
+    for record in found:
+        lines.append(f"dispatch key: {record.key_id}")
+        lines.append(f"package revision: {record.key.package_revision}")
+        lines.append(f"candidate commit: {record.key.candidate_commit}")
+        lines.append(f"candidate tree: {record.key.candidate_tree}")
+        lines.append(f"request sha-256: {record.key.request_sha256}")
+        lines.append(f"bundle: {record.bundle or 'not recorded'}")
+        lines += run_lines(record)
     return lines

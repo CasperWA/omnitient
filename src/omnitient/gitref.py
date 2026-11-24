@@ -21,8 +21,9 @@ too old to know ``GIT_NO_LAZY_FETCH`` and whatever the repository's own
 ``protocol.<name>.allow`` says, and the verbs are a fixed allowlist of
 ``version``, ``rev-parse``, ``symbolic-ref``, ``merge-base`` and
 ``for-each-ref``, plus ``status`` and ``check-ref-format`` for the commit mode of
-``omnitient start`` (docs/start-contract.md). ``status`` runs with optional
-locks off, so it never rewrites the index, and with hooks and the file system
+``omnitient start`` (docs/start-contract.md), and ``config --local --list`` and
+``ls-files --stage`` for the snapshot of a review dispatch. ``status`` runs with
+optional locks off, so it never rewrites the index, and with hooks and the file system
 monitor switched off. The repository's own ``.git/config`` still applies, so
 this is not a defence against a repository a hostile party prepared. Review
 preparation does not look at the working tree, so whether it is clean is not
@@ -30,7 +31,15 @@ observed there; only :func:`observe_checkout` and :func:`observe_snapshot` ask.
 
 :func:`observe_snapshot` asks the same read-only questions to take the
 coordinator's snapshot of a checkout for a review dispatch
-(docs/review-dispatch-contract.md); it adds no verb.
+(docs/review-dispatch-contract.md), with the two read-only verbs named above. ``git status`` can start a
+helper that the repository's own configuration names (a clean or process filter,
+and a submodule's own ``git status``), and the pinned settings cannot switch those
+off, so the snapshot first reads the repository's own configuration, which starts
+nothing, and refuses to observe a checkout whose configuration or content could
+start one. It records ref and branch names as the bytes Git printed
+(``os.fsdecode``, which keeps distinct names distinct), and it treats any
+diagnostic that Git prints as an observation that is incomplete, so that a warning
+about a broken ref or an unreadable directory is never read as a complete listing.
 
 Nothing in this module writes to a repository: the session, never this program,
 creates a branch or a commit.
@@ -57,6 +66,17 @@ _REF_PREFIX = "refs/heads/"
 # An older Git would silently apply it, so it is refused rather than used.
 MIN_GIT_VERSION = (2, 32)
 _VERSION = re.compile(r"git version (\d+)\.(\d+)(?:\.(\d+))?")
+# What the repository's own configuration can name that ``git status`` would start:
+# a filter's clean or process program, a file-system monitor, an included file
+# (which could name any of them) and a per-worktree configuration file.
+_STATUS_HELPERS = re.compile(
+    r"^(?:filter\..*\.(?:clean|smudge|process)"
+    r"|core\.fsmonitor"
+    r"|include\..*|includeif\..*"
+    r"|extensions\.worktreeconfig)$",
+    re.IGNORECASE,
+)
+_GITLINK = re.compile(rb"^160000 ")
 _AMBIGUOUS = re.compile(
     r"^(?:warning: refname '.*' is ambiguous\.|"
     r"error: short object ID \S+ is ambiguous)$",
@@ -600,6 +620,48 @@ def _observe(root: Path, seen: start.GitObservation) -> start.GitObservation:
     )
 
 
+def _require_safe_status(git: _Git) -> None:
+    """Refuse unless ``git status`` can run without starting a configured helper.
+
+    Reading the configuration and the index starts no helper. A checkout whose
+    configuration names a filter, a file-system monitor or an include, or whose
+    index holds a submodule (``git status`` then runs another Git in it, with its
+    own configuration), is refused: it is not observed, so nothing is launched
+    against a baseline that could not be taken safely.
+    """
+    code, raw, err = git.run_bytes("config", "--local", "--list", "-z")
+    if code not in (0, 1) or (code == 1 and raw):
+        raise _incomplete(
+            "the repository's own configuration could not be read "
+            f"({_text(err).strip() or 'no reason given'})"
+        )
+    named = []
+    for entry in raw.split(b"\0"):
+        key = entry.split(b"\n", 1)[0].decode("utf-8", errors="replace")
+        if key and _STATUS_HELPERS.fullmatch(key):
+            named.append(key)
+    if named:
+        raise _incomplete(
+            "the repository's configuration names "
+            + ", ".join(sorted(set(named)))
+            + ", which Git could start (or load more configuration that could) "
+            "when it reports the status, so the checkout is not observed; "
+            "this is a refusal, not a finding about the repository"
+        )
+    code, staged, err = git.run_bytes("ls-files", "--stage", "-z")
+    if code != 0 or err.strip():
+        raise _incomplete(
+            "Git could not list the index "
+            f"({_text(err).strip() or 'no reason given'})"
+        )
+    if any(_GITLINK.match(item) for item in staged.split(b"\0")):
+        raise _incomplete(
+            "the index holds a submodule, and Git would run another Git in it "
+            "with that repository's own configuration when it reports the "
+            "status, so the checkout is not observed"
+        )
+
+
 def _head_state(git: _Git) -> tuple[str | None, str | None]:
     """The branch HEAD names and the commit it resolves to, or a refusal.
 
@@ -609,12 +671,14 @@ def _head_state(git: _Git) -> tuple[str | None, str | None]:
     is not an answer and is never read as one, so it cannot appear as a branch
     that "became" detached or as two snapshots that agree.
     """
-    code, out, err = git.run("symbolic-ref", "--quiet", "HEAD")
-    if code not in (0, 1):
+    code, raw_out, raw_err = git.run_bytes("symbolic-ref", "--quiet", "HEAD")
+    if code not in (0, 1) or (code == 0 and raw_err.strip()):
         raise _incomplete(
-            f"Git could not read HEAD ({err.strip() or 'no reason given'})"
+            f"Git could not read HEAD ({_text(raw_err).strip() or 'no reason given'})"
         )
-    branch = out.removesuffix("\n") if code == 0 else None
+    # The name is kept as the bytes Git printed, so two branch names that differ
+    # in bytes that cannot be decoded stay two names.
+    branch = os.fsdecode(raw_out.removesuffix(b"\n")) if code == 0 else None
     if code == 0 and not branch.startswith("refs/"):  # type: ignore[union-attr]
         raise _incomplete("HEAD names something that is not a ref")
     code, out, err = git.run("rev-parse", "--verify", "--quiet", "HEAD^{commit}")
@@ -675,14 +739,17 @@ def observe_snapshot(checkout: Path) -> dispatch.Snapshot:
     code, out, _ = git.run("rev-parse", "--show-prefix")
     if code != 0 or out != "\n":
         raise _incomplete(f"{root} is not the top directory of its work tree")
+    _require_safe_status(git)
     branch, head = _head_state(git)
     code, raw, err_bytes = git.run_bytes(
         "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames",
         "--ignore-submodules=none",
     )  # fmt: skip
-    if code != 0:
+    if code != 0 or err_bytes.strip():
+        # A warning (an unreadable directory, say) means the listing may be partial.
         raise _incomplete(
-            f"Git could not report the status ({_text(err_bytes).strip() or 'no reason given'})"
+            "Git could not report the status completely "
+            f"({_text(err_bytes).strip() or 'no reason given'})"
         )
     staged: list[str] = []
     unstaged: list[str] = []
@@ -700,19 +767,35 @@ def observe_snapshot(checkout: Path) -> dispatch.Snapshot:
                 staged.append(f"{x} {path}")
             if y != " ":
                 unstaged.append(f"{y} {path}")
-    code, listing, err = git.run("for-each-ref", "--format=%(refname)%09%(objectname)")
-    if code != 0:
+    code, listing, err_bytes = git.run_bytes(
+        "for-each-ref", "--format=%(refname)%09%(objectname)"
+    )
+    if code != 0 or err_bytes.strip():
+        # Exit status 0 with a warning ("ignoring broken ref") is a listing that
+        # left a ref out.
         raise _incomplete(
-            f"Git could not list the refs ({err.strip() or 'no reason given'})"
+            "Git could not list the refs completely "
+            f"({_text(err_bytes).strip() or 'no reason given'})"
         )
+    if listing and not listing.endswith(b"\n"):
+        raise _incomplete("the listing of the refs ended in the middle of a line")
     refs: list[tuple[str, str]] = []
-    for line in listing.split("\n"):
+    for line in listing.split(b"\n"):
         if not line:
             continue
-        name, _, oid = line.partition("\t")
-        if not name or not _ID.fullmatch(oid):
+        raw_name, _, raw_oid = line.partition(b"\t")
+        oid = raw_oid.decode("ascii", errors="replace")
+        if not raw_name or not _ID.fullmatch(oid):
             raise _incomplete("Git named a ref that cannot be recorded")
-        refs.append((name, oid))
+        refs.append((os.fsdecode(raw_name), oid))
+    if len({name for name, _ in refs}) != len(refs):
+        raise _incomplete("Git listed one ref name twice")
+    # The listing must agree with what HEAD said, or one of the two is partial.
+    if branch is not None and head is not None and (branch, head) not in refs:
+        raise _incomplete(
+            f"HEAD names {branch} at {head}, which the listing of the refs does "
+            "not hold"
+        )
     return dispatch.make_snapshot(
         path=os.fsdecode(root),
         device=info.st_dev,

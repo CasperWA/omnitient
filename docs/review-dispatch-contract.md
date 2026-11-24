@@ -34,12 +34,13 @@ Validation, context resolution and rendering stay free of reviewer launching, ne
 
 The skill runs these steps, and stops at the first that fails:
 
+0. **Recover first.** `omnitient review dispatch recover --ledger DIR` lists, from the ledger alone, every run that may still be active (`launching`, `dispatched`, `ambiguous`), with its key, candidate, tree, request digest, handle and bundle. It needs no bundle and no clean checkout, so a checkout that moved, or a preparation that is now blocked, cannot hide a run. While a run may be active the skill waits for it, reports it or asks the owner, and prepares nothing new for the same review (section 4.1).
 1. **Prepare.** `omnitient review prepare --track regular --out NEW_DIR`. A package that is not ready (exit 3) or a refused input (exit 1) shows its actionable reason and launches nothing.
 2. **Preview.** `omnitient review dispatch preview` reads the verified bundle and the ledger and writes nothing. It shows the facts of section 3 and what a repeated action would do.
 3. **Confirm.** The owner confirms the facts shown. Nothing is launched without this further confirmation.
 4. **Record, then launch.** `begin` writes the run as `prepared`; `mark --to launching --bundle DIR` observes the checkout and records the baseline (section 4.2) together with the state, immediately before the runtime call; the runtime is called once; `mark --to dispatched --handle ID` records its handle. If the checkout cannot be observed, no launch is recorded and none is made.
 5. **Wait.** The runtime notifies the session when the reviewer ends; the handle and the baseline are kept in the ledger across the wait, a retry or a reconnect.
-6. **Compare, check and report.** When the run is known to have ended, `result` (or `mark --to failed`) observes the checkout again and compares it with the baseline before anything is reported (section 4.2). `result` also checks the report against the prepared candidate and tree (section 5) and records both. The session shows the coordinator's observation first and apart, then the verdict, the findings and the stated verification limits exactly as the reviewer returned them.
+6. **Compare, check and report.** When the run is known to have ended, `result` (or `mark --to failed`) observes the checkout again and compares it with the baseline before anything is reported (section 4.2). `result` also checks the report against the prepared candidate and tree and against the run it belongs to (section 5) and records both. It records nothing unless the runtime reported the run completed (`--runtime-status completed`); with `unknown` it writes nothing and says what is not known. The session shows the coordinator's observation first and apart, then the verdict, the findings and the stated verification limits exactly as the reviewer returned them.
 
 The owner copies no generated instruction between sessions.
 
@@ -51,13 +52,15 @@ The preview prints, one fact per line and escaped like the other commands:
 - the base commit, the candidate commit and the candidate tree as full object ids, and the comparison basis (merge base or exact) with its commit and tree;
 - the review request file and its SHA-256, and the dispatch key (section 4);
 - the requested reviewer (model, effort, route) and what the runtime interface can select and what it hands back;
-- whether the interface honours the request. If it does not, the preview is informational (exit 3, `no usable dispatch token`), no run is consumed, and the owner decides what to request instead;
+- whether the documented interface lists the request, and what the current interface establishes, which is only that list. Whether the running session's own tool accepts the alias and effort is not established by Omnitient (the coordinator compares its tool's parameters before launching, which nothing verifies), and the model and effort that ran are established only if the runtime reports them. The preview never says that the runtime honours the request. If the list does not include it, the preview is informational (exit 3, `no usable dispatch token`), no run is consumed, and the owner decides what to request instead;
+- the ledger (its resolved path) and its trust boundary (section 4.3), and what the one-line instruction does not bind (section 5.1);
 - the checkout the coordinator observes, as it is now (not the baseline), what the baseline and the after check cover, and what two snapshots can establish (section 4.2). If the checkout cannot be observed the preview is informational (exit 3, `no usable dispatch token`) and no run is consumed;
 - three separate lists (section 6);
 - every recorded run for the key with its state and what the repeated action does next;
 - the one generated line the coordinator supplies to the reviewer, the context the runtime may add on its own (section 6), a `dispatch token` that `begin` checks and, when a launch is next, a `launch token` that `mark --to launching` checks.
 
-`begin --expect-token` refuses (`dispatch.changed`, nothing written) when the bundle, the instruction, the request or the runs recorded for the key are no longer what was shown.
+The preview offers no token while the ledger holds a run of the same review under another request that may still be active, or a record that cannot be read (section 4.1).
+`begin --expect-token` refuses (`dispatch.changed`, nothing written) when the bundle, the instruction, the request, the ledger or the runs recorded for the key are no longer what was shown.
 
 What is recorded, what is shown and what is sent agree before a launch (section 4.3).
 
@@ -66,21 +69,24 @@ What is recorded, what is shown and what is sent agree before a launch (section 
 The key is the SHA-256 of the canonical JSON of the package revision, the base commit, the candidate commit, the candidate tree, the track and the request digest.
 The request digest is the SHA-256 of `review-request.md` that the manifest lists, so it binds the basis and every other fact in the file.
 Preparing the same review again writes an identical request, so it has the same key and finds the same run.
+The request also names the checkout's branch and HEAD, so after the checkout moves a new preparation has another digest and so another key. The review is still the same (package revision, base, candidate, tree and track), and so is a reviewer that may still be working on it, which is why section 4.1 looks across keys.
 
 The ledger is a directory chosen by the owner (`--ledger`), outside the checkout (refused, by path, inside the repository under review), owned by the current user with the mode 0700; a directory that others can read or write is refused.
-Each run is one file, `KEY.run-NN.json`, mode 0600, created exclusively, and replaced only by an allowed transition while the file still holds the bytes that were read, under an exclusive lock.
+Each run is one file, `KEY.run-NN.json`, mode 0600. It is written whole to a temporary file and flushed, and only then given its final name: exclusively for a new run (a link that fails if the name is taken) and by an atomic rename for an allowed transition, while the file still holds the bytes that were read, under an exclusive lock. An interruption therefore leaves the earlier record or the complete new one, never a partial file under a record's name, and a temporary file left by a crash is removed the next time the ledger is locked (it exists only while its writer holds the lock).
 An earlier run is never changed except by those transitions or removed: a further run is a further file.
 A run that is missing from the numbering is a changed ledger and is refused.
 
-A record holds, apart from each other:
+A record is schema version 3. Version 2 (the baseline and the observation) and version 1 are still read and shown (section 4.2).
+A version 3 record holds the tree of the comparison basis and the directory of the prepared bundle, so a run can be recovered, and its report checked, without preparing again.
+It holds, apart from each other:
 
 - `requested`: the route, the model and the effort that were asked for;
-- `selectable`: what the interface could select when the run was made, and whether it honours the request;
+- `selectable`: what the documented interface listed when the run was made, and whether that list includes the request (the field is named `honours` for the sake of the stored format; it is not a statement about the running session);
 - `reported`: the model and the effort the runtime reported for the run, each `null` (shown as `not reported`) unless it reported one. A value is never inferred from the request, and a recorded value is never replaced;
 - `state`, `handle` (when the runtime gave one) and a `history` of timestamped events;
 - `baseline`: the coordinator's snapshot of the checkout, recorded once with the transition to `launching` (section 4.2);
 - `observation`: the check made when a launched run was recorded as ended, a snapshot or the reason none could be made;
-- `result`: the outcome of the report check and the report, once one returned.
+- `result`: the outcome of the report check, its reasons, the report and what the coordinator found when it read the approved request bundle again at the return (section 5.1), once one returned.
 
 | State | Meaning |
 | --- | --- |
@@ -105,8 +111,12 @@ A snapshot holds:
 - the non-ignored untracked paths, listed individually;
 - every Git ref name with its object id.
 
-It is taken with the read-only Git questions of `omnitient.gitref` (`status`, `rev-parse`, `symbolic-ref`, `for-each-ref`, with hooks, the file system monitor, optional locks and every transport switched off) and changes nothing in the checkout; the repository's own configuration still applies, as for the commit mode of `omnitient start`.
+It is taken with the read-only Git questions of `omnitient.gitref` (`status`, `rev-parse`, `symbolic-ref`, `for-each-ref`, and `config --local --list` and `ls-files --stage` to decide whether the others are safe, with hooks, the file system monitor, optional locks and every transport switched off) and changes nothing in the checkout.
 A snapshot that would take more than 262144 bytes to record is refused as a baseline, so no launch is recorded for such a checkout.
+
+**Safe observation.** `git status` can start a helper that the repository's own configuration names, and the pinned settings cannot switch those off. Before the first question about the work tree, the snapshot reads the repository's own configuration (which starts nothing) and the index, and refuses (`dispatch.observation_failed`) when the configuration names a filter's `clean`, `smudge` or `process` program, a file-system monitor, an `include` or `includeIf` (which could name any of them) or a per-worktree configuration file, or when the index holds a submodule (Git would then run another Git in it, with that repository's own configuration). At the baseline that stops the launch and the preview gives no token; at the after check it is `COULD NOT BE COMPLETED`. The refusal is not a finding about the repository, and it is the same as any other failure to observe: never a match. The commit mode of `omnitient start` asks `git status` too and is not changed here (section 12.2).
+**An observation is complete or it is refused.** Any diagnostic that Git prints while it reports the status or lists the refs (a warning about a broken ref, an unreadable directory) makes the observation incomplete, because the listing may have left something out. A ref listing that ends in the middle of a line, names a ref twice, or does not hold the ref and commit that HEAD names is refused too.
+**Names are kept as Git printed them.** Ref, branch and path names are decoded as the file system names them (`os.fsdecode`), which keeps two names that differ in bytes that are not UTF-8 distinct, so a rename between them is a difference and never a match. They are stored in the record as JSON escapes and shown escaped.
 
 - **Baseline.** `mark --to launching --bundle DIR` takes it and writes it in the same locked write as the state, immediately before the runtime call. It is never replaced: a wait, a retry (a launching run cannot be launched again) and a reconnect find and keep it, and a further run (`--new-run`) has its own. The earlier record stays byte for byte.
 - **After check.** `result`, and `mark --to failed` for a run that was launched, take a second snapshot before the run is recorded as ended and record it with the state, so the comparison precedes the report. The comparison is made against the baseline of the record, not against any snapshot taken at a reconnect. A run that ended in failure is compared too.
@@ -158,27 +168,48 @@ A repeated action, a reconnect and an ambiguous launch look at the last recorded
 Only the owner's explicit choice, `begin --new-run`, starts a further run; it keeps the earlier record.
 `begin` without it refuses (exit 3) when a run is recorded, and two sessions that act at once cannot both create the same run number.
 
+**Across keys.** The key changes when the checkout moves after a launch (section 4), so a repeated action that prepares again would not find the run by its key. Therefore the preview, `begin` and `mark --to launching` also look at every record of the ledger: a run of the same package revision, base, candidate, tree and track, under another request digest, that is `launching`, `dispatched` or `ambiguous` gives no token and refuses (`dispatch.sibling_active`), whatever the checkout looks like now. The owner recovers that run (wait, report, or record what happened); there is no token for a second reviewer while one may be active. A record that cannot be read is treated the same way, because it could be such a run; it is shown by name and the owner repairs it by hand as its owner. `recover` lists these runs, and needs neither a bundle nor a preparation that is ready.
+**A new run with other settings.** A prepared run that was never launched keeps the model and effort it was recorded with, and `mark --to launching` refuses others (`dispatch.request_mismatch`). When the owner asks for other settings, the preview says so and prints a `new-run launch token` as well as the `dispatch token`: choosing the new run (`begin --new-run`) is the owner's explicit confirmation, it keeps the unlaunched record, and it consumes no reviewer run until it is launched.
+
 ### 4.3 Writes that read back, and a launch that agrees with what was shown
 
 - **Every write reads back.** A record is serialised only if the normal reader reads it back unchanged (`dispatch.record_unreadable` otherwise, with nothing written, so the earlier record stays). A run is recorded as `returned` only by `result`, after the report is checked and kept: `mark --to returned` and the library's `advance` refuse it (`dispatch.result_required`).
 - **The history has a boundary.** A record holds at most 33 events. A transition that leaves the run open (`dispatched` and `ambiguous` can alternate) is refused from the 32nd event on (`dispatch.history_full`), so the last places are kept for how the run ends: `failed`, or `returned` by `result`. A refusal changes nothing and the key stays usable.
-- **A launch agrees with what was shown.** `mark --to launching` needs `--model` and `--effort`, the values about to be sent to the runtime, and `--expect-token`, the preview's `launch token`. It refuses, before the checkout is read, when the run was recorded with another request (`dispatch.request_mismatch`), when the token is not the one for these facts, the instruction and the recorded runs (`dispatch.changed`), or when a later run exists. The run being launched (a trailing `prepared` run) is left out of the token, so the token printed before `begin` is the one checked after it, and a resumed run, which skips `begin`, checks the same. For a resumed run the preview itself gives no token when it asks for other settings than the run was recorded with, and says so. A refusal consumes no reviewer run and leaves the record as it was.
+- **A launch agrees with what was shown.** `mark --to launching` needs `--model` and `--effort`, the values about to be sent to the runtime, and `--expect-token`, the preview's `launch token`. It refuses, before the checkout is read, when the run was recorded with another request (`dispatch.request_mismatch`), when the token is not the one for these facts, the instruction and the recorded runs (`dispatch.changed`), or when a later run exists. Runs that were never launched (`prepared`) are left out of the token, so the token printed before `begin` is the one checked after it, whether it launches the run just recorded, a prepared run that is resumed, or a new run recorded beside an unlaunched one. Both tokens contain the ledger's resolved path and the key, which contains the request's digest, so a confirmation given for one ledger or one request is not accepted for another. A refusal consumes no reviewer run and leaves the record as it was.
 - **A new run the owner chooses.** After a run that ended, or one that may still be active, the preview prints a `new-run launch token` instead of a `launch token`. It is the token `mark --to launching` checks for the run that `begin --new-run` records, because that new run is left out of it like any trailing `prepared` run. So one preview, shown to and confirmed by the owner, carries the whole sequence: `begin --new-run` with the `dispatch token`, then `mark --to launching` with the `new-run launch token`. The skill does not preview again, and the tests run the sequence with exactly those tokens.
+- **Interruption and size.** The write protocol of section 4 leaves a usable state when a write is interrupted, and a failed write (a record the reader would not accept, or one that is too large) changes nothing. `MAX_RECORD_BYTES` is the worst case of its parts: a report of at most 262144 bytes can take six times that as JSON text (one control character is six bytes), and each of the two snapshots is indented. A report and two snapshots that were each accepted therefore always fit, and a completed run is not left pending for want of room.
+- **The ledger's trust boundary.** The ledger is private to the current user, and every record is checked for consistency when it is read (the key is the digest of its fields, the history follows the transitions, the report matches its digest). Nothing authenticates a record: any process running as the same user can write or replace one, so a record shows what the coordinator wrote and not that nobody else did. A hostile process of the same user is outside what this action defends against; the preview, `recover` and `show` say so.
 - **What this shows.** The three agree as declared to the coordinator's own commands; what the runtime then does with its arguments is not observed here, and what it reports of the model and effort stays a separate fact.
 
 ## 5. The returned report
 
-`result` checks that the report names the prepared candidate and tree.
-It is a textual check and no more: a token is a run of 12 to 64 lowercase hexadecimal digits that is not part of a longer word, and it names an id when it is that id or a prefix of it.
-The outcome is `matched` when the report names the candidate commit and the candidate tree, and no token on a line that contains the word candidate or tree is an id of something else.
-The base, the basis, the package revision and the request's digest are ids of the comparison and are not something else.
-Anything else is `mismatched`, with each reason: neither named, only one named, or another id named on such a line.
-A mismatched report is recorded and shown as a mismatch, with its reasons, and is not presented as a verdict on the prepared candidate; the run is still a returned run, and a repeated action does not start another.
+`result` checks that the report is a verdict on the prepared candidate and tree, and that it belongs to the run it is recorded for.
+The check of the text is a textual check and no more. The outcome is `matched` only when all of these hold:
 
-The request that `prepare` writes does not ask the reviewer to repeat the ids, and this action does not add to it (the coordinator supplies the generated request and nothing else), so a report that is correct but names neither id is shown as a mismatch.
-That is a deliberate cost of binding the result to the candidate without changing the bundle.
-The owner can decide to ask `prepare` to request the ids; that is outside this package.
-The check does not show that the review concerns the change, that the findings are right or that the reviewer stayed read-only.
+- a line that says candidate names the candidate commit, and a line that says tree names the candidate tree (an id in full, or a prefix of 12 or more lowercase hexadecimal digits that is not part of a longer word), so the ids appearing anywhere in the report is not enough;
+- no token on a line that says candidate or tree is an id of something else (the base, the basis, the package revision and the request's digest are ids of the comparison and are not something else);
+- the report states a verdict (a line with the word verdict and a recognised outcome such as pass, fail, approved, rejected or changes required);
+- the report does not say that the review, or a check it depends on, could not be performed (a screen for the usual wordings: that the review could not be performed or completed, or that the bundle, the manifest or a SHA-256 failed or did not match), so a report that names the right ids only to say the check failed is not a verdict.
+
+The command adds what it can establish about the run:
+
+- **The end of the run.** `--runtime-status completed` is required, and it is the coordinator's statement that the runtime reported the run ended. With `unknown` nothing is recorded, the run stays as it is, its baseline is kept and its after check stays `PENDING`, and the output says what is not known (whether the reviewer finished, and whether the text is its final report or a part of it).
+- **The handle.** When the run has a handle, `--handle` must name it, so a report delivered for another agent is refused (`dispatch.handle_mismatch`) and nothing is changed. A run without a handle is tied to the report only by the run number the coordinator named, and the output says so.
+- **A repeated report.** A report whose SHA-256 is already recorded for another run of the same key is mismatched (it may be stale).
+- **The request.** Section 5.1.
+
+Anything else is `mismatched`, with each reason, recorded and shown as a mismatch and not presented as a verdict on the prepared candidate; the run is still a returned run, and a repeated action does not start another.
+The report is checked against the run's own record (from schema version 3), so it can be recorded when the checkout moved, the preparation is blocked or the bundle is gone; a record written before it held the whole comparison needs `--bundle`.
+
+The request that `prepare` writes does not ask the reviewer to repeat the ids or to state a verdict in a fixed form, and this action does not add to it (the coordinator supplies the generated request and nothing else), so a report that is correct but names neither id, or states no verdict, is shown as a mismatch.
+That is a deliberate cost of binding the result without changing the bundle.
+The owner can decide to ask `prepare` to request a structured report; that is outside this package (section 12.2).
+The check cannot show that the report is complete (a report cut short that still has a verdict and the ids passes), that it is the report of this run beyond the handle, that the review concerns the change, that the findings are right or that the reviewer stayed read-only.
+
+### 5.1 The approved request
+
+The one-line instruction names the request file by its path and its last line, and tells the reviewer to check the file against the SHA-256 in the manifest beside it. It does not name the request's SHA-256, and it cannot without changing the public contract of `review prepare`, so the reviewer reads whatever is at that path.
+The coordinator narrows the window and does not close it: `mark --to launching` reads the bundle again (it must verify and have the key's request digest), and `result` reads it again at the return. A bundle that no longer verifies or no longer holds the approved bytes makes the result `mismatched` (`CHANGED`), because what the reviewer read is then not established as the approved request. A bundle that is gone is shown as `NOT VERIFIED` and does not by itself mismatch the report. What the reviewer actually read is not observed, and a change made and undone between the readings is not seen.
 
 Review completion accepts nothing: it does not record an approval, mark the candidate accepted or close the package, and the package file is not touched.
 
@@ -186,9 +217,9 @@ Review completion accepts nothing: it does not record an approval, mark the cand
 
 The preview, the report and this contract keep three kinds of statement apart:
 
-- **Enforced by the runtime.** For the subagent route: a new agent that is not a fork does not inherit the coordinator's conversation, and the runtime accepts a model alias and an effort level. Nothing restricts the reviewer to read-only work: a shell cannot be narrowed to read-only by a tool list alone.
+- **Enforced by the runtime.** For the subagent route: a new agent that is not a fork does not inherit the coordinator's conversation, and the runtime refuses an alias or effort level that its own tool does not accept (documented, not verified from here; what ran is not reported). Nothing restricts the reviewer to read-only work: a shell cannot be narrowed to read-only by a tool list alone.
 - **Instructed to the coordinator, and nothing enforces.** The skill tells the coordinator to supply the reviewer exactly the one generated instruction, to start a fresh agent that is not a fork, and to send the model and effort that the run was recorded with. The runtime does not check any of it. The launch token binds the model, effort and instruction as declared to the coordinator's own commands, and what the runtime received is not observed.
-- **Supplied by the runtime on its own.** The runtime can add standing context that this action neither supplies nor controls. In the pilot the reviewer observed the project's instruction files, the user's memory index (including guidance about pushing) and a Git status block with the branch name and recent commit subjects. That is not coordinator history, so the scope holds; it is also not promised to be the same in every session, and the reviewer's context is not described as identical or isolated.
+- **Supplied by the runtime on its own.** The runtime can add standing context that this action neither supplies nor controls. In the pilot the reviewer observed the project's instruction files, the user's memory index (including guidance about pushing) and a Git status block with the branch name and recent commit subjects. That is not coordinator history, so the scope holds. The project's instruction files come from the checkout, which in the pilot is the branch under review, so the candidate can control some of what the reviewer is told besides the request; this action does not prevent that (section 12.2). It is also not promised to be the same in every session, and the reviewer's context is not described as identical or isolated.
 - **The archive is the coordinator's.** A standing instruction can tell a session to save a summary under an archive path outside the checkout. The reviewer is instructed to work read-only, and that read-only instruction takes precedence; the coordinator, not the reviewer, writes any archive file from the report it received. A write outside the checkout is not observed by section 4.2.
 - **Instructed, and nothing enforces.** The request tells the reviewer to work read-only (no edits, commits or pushes, no approval), to verify the bundle and to form its own verdict. An instruction is never worded as a permission.
 - **Observed by the coordinator afterwards.** The handle and the record, whether the report names the candidate and tree, what the runtime reports of the model and the effort, and the checkout and its refs compared with the baseline taken before the launch (section 4.2). A difference is an observation of the checkout, not a finding about who made it, and a match does not show that the reviewer stayed read-only: the limits of two snapshots apply.
@@ -200,7 +231,7 @@ Inspected without launching a reviewer, from the Agent tool's own definition in 
 | Capability | In-session subagent tool (the route this action uses) | Separate headless `claude` session (not used) |
 | --- | --- | --- |
 | Independent context | A new agent that is not a fork does not inherit the coordinator's conversation (the runtime's documented behaviour, not verified from inside). The skill instructs the coordinator to supply exactly the one generated instruction; the runtime does not check that. The runtime can add standing context of its own (section 6); the pilot observed project instructions, a memory index and Git status information, and none of it is promised to be the same in every session | A new session, with the same caveat for what the runtime adds |
-| Model selection | An alias only (`sonnet`, `opus`, `haiku`, `fable`); the runtime maps it to its current model | A model name or alias |
+| Model selection | An alias only (`sonnet`, `opus`, `haiku`, `fable`); the runtime maps it to its current model. This list is the documented interface; the running session's own tool is compared by the coordinator and not verified | A model name or alias |
 | Effort selection | An effort level | An effort option |
 | Access constraint | The agent type's tool list; no way to narrow a shell to read-only | Options for a tool allowlist and a permission mode, not verified to confine a shell |
 | Handle | An agent ID, named by the launch result | A caller-chosen or printed session ID |
@@ -216,7 +247,7 @@ The owner's decisions for the first pilot, recorded in the package (revision `bf
 
 ## 8. Offline test coverage
 
-Every test uses a fixture dispatcher that records what it is given and starts no reviewer, and temporary Git repositories (`tests/test_dispatch.py`).
+Every test uses a fixture dispatcher that records what it is given and starts no reviewer, and temporary Git repositories and ledgers (`tests/test_dispatch.py`); none touches a real ledger.
 A fixture dispatcher establishes the protocol: the order of the writes, the refusals, the duplicate prevention and the check of a returned report.
 It does not establish that a reviewer was dispatched or returned, and no result here may be reported as that.
 
@@ -226,6 +257,11 @@ It does not establish that a reviewer was dispatched or returned, and no result 
 | Dispatch refusal | A stale or missing confirmation writes nothing. A launch that the runtime refuses is recorded as failed and not retried. Only allowed transitions are accepted. |
 | Duplicate prevention | A repeated action, an ambiguous launch, a session that ended after `launching`, a reconnect and a re-prepared bundle start nothing; two writers cannot create one run; only `--new-run` starts a further run and the earlier record stays byte for byte. |
 | Mismatched result | A report that names another candidate, neither id or only one is shown as a mismatch and never as a verdict; abbreviated ids match; ids of the comparison on a candidate line do not mismatch; an oversized report is refused, not truncated. |
+| Recovery (F-1, T-2) | `recover` lists an ambiguous or waiting run with no bundle, after the checkout moved, with a blocked preparation, and says when a record cannot be read; a drifted preparation (another request digest) offers no token and `begin` and `mark --to launching` refuse while a run may be active; an ended run does not block; a token for one ledger is refused for another. |
+| Result binding (F-3, T-3, T-5) | A run whose end is not established is left alone; a handle that is not the run's is refused; a report with no verdict, with ids only on unlabelled lines, with only one id, naming another id, or saying the review could not be performed is never a match, while a verdict that mentions what it could not run still is; the same report is not taken for a second run; a request that changed after the launch is a mismatch, one that is gone is shown as not verified, and an unchanged one as verified; the report is recorded from the record after the bundle is gone. |
+| Safe observation (F-2, F-5, F-6, T-1, T-9) | A configured filter is refused and never run (a marker file is not created); each helper, include and worktree configuration key and a submodule are refused; an ordinary configuration is observed; the preview gives no token and nothing is written; a warning about a broken ref or an unreadable directory, a listing cut mid-line and a listing without HEAD's ref are refused; ref and branch names that are not UTF-8 stay distinct, survive the record and are shown escaped. |
+| Ledger (T-7, T-8) | An interrupted first write leaves no file that blocks the key; a stray temporary file is removed under the lock; an interrupted replacement keeps the earlier record; the largest accepted report (with each of the worst characters) is recorded and read back; a result that cannot be recorded leaves the run `dispatched`. |
+| Capability wording (F-4, T-4) | The preview never says the runtime honours the request; requested, documented-selectable and reported are three lines; the standing context the candidate can control is stated; D1 and D2 wording is unchanged. |
 | Records | Round trip and refusal of a forged or hand-edited record; requested, selectable and reported are recorded apart; the ledger is private and outside the checkout. |
 | Checkout observation (D2) | The baseline is recorded with `launching`, before the runtime is called, and is never replaced; a wait, a retry and a reconnect compare with the original; each observed item (identity, branch, HEAD, staged, unstaged, untracked, refs created, deleted and moved) is reported as a difference and identical snapshots as a match; a failed run is compared before it is reported; a run that may be active is pending; a check that cannot be made is incomplete and never a match; the reviewer's report is stored unchanged and shown after the observation; nothing is reverted or attributed; the limits are stated; a record from before the baseline is read, written back unchanged and never given one. |
 
@@ -282,9 +318,23 @@ Not built here. A scheduler that recommends launching or deferring a review woul
 
 Kept as limits, not corrected here:
 
-- **The report check can mismatch a correct report.** On a line that contains the word candidate or tree, every run of 12 to 64 lowercase hexadecimal digits must be an id of the comparison. Legitimate text breaks that: an intermediate commit of a multi-commit range, the manifest's `package_file_sha256`, or the last group of a UUID in a path on a "work tree" line. The request does not tell the reviewer about the rule. It fails safe: the report is shown as a mismatch, which costs a run and never produces a wrong verdict.
-- **The record size budget can be too small in a rare case.** `MAX_RECORD_BYTES` allows twice the report limit and twice the snapshot limit. The record is ASCII-escaped, indented JSON, so a maximum-size report of four-byte characters takes about three times its size, and snapshots of many very short paths grow by more than two times. If both happen, `result` is refused with `dispatch.record_too_large` and the run can only be marked failed.
-- **Not tested, and not claimed:** that a new session can wait on an agent ID from an earlier session. If it cannot, a run stays `dispatched` with "wait" as the next step until the owner chooses a new run.
+- **The report check can mismatch a correct report.** On a line that contains the word candidate or tree, every run of 12 to 64 lowercase hexadecimal digits must be an id of the comparison, and the report must say candidate and tree on the lines that name the ids, state a verdict and not use the wordings the screen takes for "could not be performed". Legitimate text breaks that: an intermediate commit of a multi-commit range, the manifest's `package_file_sha256`, or the last group of a UUID in a path on a "work tree" line. The request does not tell the reviewer about the rule. It fails safe: the report is shown as a mismatch, which costs a run and never produces a wrong verdict.
+- **Not tested, and not claimed:** that a new session can wait on an agent ID from an earlier session. If it cannot, a run stays `dispatched` with "wait" as the next step until the owner chooses a new run, and the skill never sends a message to an agent to resume it (section 12.2).
+
+### 12.2 Residuals and the owner's decisions
+
+The first live regular review (Codex, candidate `bd199493`) asked for guarantees that the approved package or the supported runtime cannot give. They are not claimed. Each is a residual with the decision that would remove it, for the owner:
+
+| Residual | Why it remains | Decision that would remove it |
+| --- | --- | --- |
+| **R1.** The reviewer can read other request bytes than the approved ones (T-5). | The one-line instruction names a path and an end marker, not the SHA-256, and the public contract of `review prepare` stays as it is. The coordinator reads the bundle at the launch and at the return (section 5.1). | Ask `review prepare` to name the SHA-256 in the instruction, or to publish the bundle in a location that cannot change after preparation. |
+| **R2.** A non-fork reviewer can load standing context that the candidate controls (T-6): the project's instruction files and the memory index. | The runtime supplies it; the subagent tool has no option to leave it out, and a clean base checkout is not part of the package. | Review from a checkout of the base or a clean export, or a headless session that can name which instruction sources to load (decision D1's alternative route). |
+| **R3.** A reconnect from a new session may not retrieve the original completion, and messaging a finished agent can re-execute it (T-3). | The runtime returns a handle and a notification, and nothing is stored from the originating session. The skill therefore never messages an agent to resume it, and a handle this session cannot see is reported as unknown. | The headless route with a caller-chosen, stored session ID (D1's alternative), or a runtime that stores the final message. |
+| **R4.** The effective model and effort are not observed (T-4). | The alias is mapped by the runtime and the run's identity is not reported; the interface list is documentation. | The same route as R3, if it reports the model that ran. |
+| **R5.** A report can be complete in form and incomplete in fact, and the request asks for no fixed report form. | The text check cannot know. | Ask `review prepare` to request a structured report. |
+| **R6.** A process running as the same user can forge a record or the bundle. | The ledger is private to the user and checked for consistency, not authenticated. | A separate account, or signed records; neither is in scope. |
+| **R7.** The commit mode of `omnitient start` still asks `git status` with the repository's own configuration. | Changing it changes `docs/start-contract.md`, which the package excludes, and would refuse every checkout with a Git LFS filter. | Apply the same refusal to `start`, accepting that such checkouts are refused. |
+| **R8.** The snapshot also refuses a checkout with a filter or a submodule, which a reviewer could be launched against without harm. | Fail closed is the only way to promise that no helper starts. | Allow it for a checkout the owner names as trusted. |
 
 ## 13. Acceptance
 
@@ -293,9 +343,11 @@ Kept as limits, not corrected here:
 | One owner action takes a package and a comparison through readiness, `prepare`, one dispatch and the return, with `prepare` unchanged | `TestPreparation`, `TestProtocol`, and the unchanged `tests/test_review.py` |
 | The facts and the requested reviewer are shown before launch; a blocked preparation launches nothing; the reviewer gets the generated request only | `TestPreparation` |
 | Requested, selectable and reported are recorded apart; an unsupported selection is shown before a run is consumed | `TestProtocol`, `TestPreparation`, `TestRecords` |
-| The record is written before the launch; the handle survives a wait; an ambiguous launch and a reconnect never start a duplicate | `TestProtocol`, `TestDuplicatePrevention`, `TestRecords` |
-| The launch and the verdict are bound to the same candidate and tree; a mismatched report is not a verdict; acceptance stays with the owner | `TestMismatchedResult` |
-| Enforced access, instructions and observations are kept apart | `TestWording`, `TestCheckoutObservation` |
+| The record is written before the launch; the handle survives a wait; an ambiguous launch and a reconnect never start a duplicate, also after the checkout moved or a preparation is blocked; a confirmation is bound to the ledger and the request | `TestProtocol`, `TestDuplicatePrevention`, `TestRecords`, `TestRecoveryBeforeAnyNewPreparation`, `TestPreparingAgainAfterTheCheckoutMoved`, `TestConfirmationIsBoundToTheLedger` |
+| The launch and the verdict are bound to the same candidate, tree, request and run; a partial, stale, wrong-target or inconclusive report is not a verdict; acceptance stays with the owner | `TestMismatchedResult`, `TestTheReturnedResultBelongsToItsRun` |
+| Enforced access, instructions and observations are kept apart; the requested, documented and reported reviewer are three facts | `TestWording`, `TestCheckoutObservation`, `TestWhatTheInterfaceEstablishesIsKeptApart` |
+| The observation starts no configured helper, is never a match when it is incomplete, and keeps distinct names distinct | `TestObservationNeverStartsAConfiguredHelper`, `TestAnIncompleteListingIsNeverAMatch`, `TestDistinctGitNamesStayDistinct` |
+| A failed or interrupted write keeps usable state, and a completed run always fits its record | `TestTheLedgerSurvivesInterruptionAndSize` |
 | D1: the `opus` alias at high effort is requested, with requested, selectable and reported kept apart and an unreported value shown as `not reported` | `TestProtocol`, `TestPreparation` |
 | D2: a baseline before the launch kept across waits and reconnects; a comparison before the report, also after a failure; pending for a run that may be active; match, differences and an incomplete check kept apart; findings intact; no blame, no revert; the limits stated; records from before the baseline | `TestCheckoutObservation`, `TestBaselineRules`, `TestRecordsFromBeforeTheBaseline` |
 | Offline coverage uses a fixture dispatcher and does not present it as a live dispatch | this document, section 8, and the module docstring of `tests/test_dispatch.py` |

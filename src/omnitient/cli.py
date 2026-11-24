@@ -14,7 +14,7 @@ import os
 import re
 import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path
@@ -1267,11 +1267,26 @@ class _DispatchFacts:
     requested: dispatch.Requested
     instruction: str
     runs: list[dispatch.Record]
+    others: list[dispatch.Record]
+    unreadable: list[str]
 
     @property
     def token(self) -> str:
         return dispatch.token(
-            self.prepared, self.requested, self.instruction, self.runs
+            self.prepared,
+            self.requested,
+            self.instruction,
+            self.runs,
+            str(self.ledger),
+        )
+
+    def launch_token(self, requested: dispatch.Requested | None = None) -> str:
+        return dispatch.launch_token(
+            self.prepared,
+            requested or self.requested,
+            self.instruction,
+            self.runs,
+            str(self.ledger),
         )
 
 
@@ -1279,6 +1294,7 @@ def _dispatch_facts(args: argparse.Namespace) -> _DispatchFacts:
     prepared, request_file = _dispatch_prepared(args.bundle)
     requested = dispatch.check_requested(args.model, args.effort)
     path = _dispatch_ledger(args.ledger, prepared)
+    everything, unreadable = ledger.read_all(path)
     return _DispatchFacts(
         prepared,
         request_file,
@@ -1286,6 +1302,8 @@ def _dispatch_facts(args: argparse.Namespace) -> _DispatchFacts:
         requested,
         review.regular_instruction_for(request_file, prepared.key.candidate_commit),
         ledger.read_runs(path, prepared.key.key_id),
+        dispatch.siblings(everything, prepared.key),
+        unreadable,
     )
 
 
@@ -1314,16 +1332,44 @@ def _shown(lines: Iterable[str]) -> None:
         _out(escape_text(line))
 
 
+def _ledger_blockers(
+    others: Sequence[dispatch.Record], unreadable: Sequence[str]
+) -> list[str]:
+    """Why no new run may be offered, from the whole ledger and not one key."""
+    found = []
+    if others:
+        found.append(
+            "a run of this review may still be active under another request "
+            "(the request names the checkout's branch and HEAD, so it changes when "
+            "the checkout moves): "
+            + "; ".join(dispatch.sibling_lines(others))
+            + ". Recover it with 'omnitient review dispatch recover'; no second "
+            "reviewer is offered while it may be active"
+        )
+    if unreadable:
+        found.append(
+            "the ledger holds a record that cannot be read, which could be a run "
+            "that is still active: "
+            + "; ".join(unreadable)
+            + ". Repair or remove it by hand, as its owner, and then ask again"
+        )
+    return found
+
+
 def cmd_dispatch_preview(args: argparse.Namespace) -> int:
     facts = _dispatch_facts(args)
     _shown(
         dispatch.preview_lines(
-            facts.prepared, facts.requested, facts.request_file, facts.runs
+            facts.prepared,
+            facts.requested,
+            facts.request_file,
+            facts.runs,
+            str(facts.ledger),
         )
     )
     _out("the coordinator supplies exactly this one generated instruction:")
     _out(facts.instruction)
-    problems = []
+    problems = _ledger_blockers(facts.others, facts.unreadable)
     try:
         now = _observe_checkout(facts.prepared)
     except OmnitientError as exc:
@@ -1350,28 +1396,34 @@ def cmd_dispatch_preview(args: argparse.Namespace) -> int:
         )
     if not dispatch.selectable_for(facts.requested).honours:
         problems.append(
-            "the runtime interface cannot select the requested model and effort; "
+            "the documented interface does not list the requested model and effort; "
             "no run is consumed until the owner decides what to request"
         )
     last = facts.runs[-1] if facts.runs else None
+    changed = None
     if last is not None and last.state == "prepared":
         # A resumed run keeps what it was recorded with; what is shown, confirmed
-        # and then sent must be that.
-        disagreement = dispatch.request_disagreement(last, facts.requested)
-        if disagreement is not None:
-            problems.append(
-                f"{disagreement}; the run keeps its recorded request, so ask for "
-                "that (or for another run with --new-run, the owner's explicit "
-                "choice), and no reviewer run is consumed"
+        # and then sent must be that. A different request is a new run, which is
+        # the owner's explicit choice and keeps the unlaunched record.
+        changed = dispatch.request_disagreement(last, facts.requested)
+        if changed is not None:
+            _shown(
+                [
+                    (
+                        f"{changed}; the unlaunched run keeps its recorded request. "
+                        "To ask for the settings shown above instead, the owner "
+                        "chooses a new run ('begin --new-run'), which keeps the "
+                        "earlier record and consumes no reviewer run until it is "
+                        "launched; to launch the recorded settings, ask for them"
+                    )
+                ]
             )
     if problems:
         _shown(f"no usable dispatch token: {reason}" for reason in problems)
         return EXIT_NOT_READY
     _out(f"dispatch token: {facts.token}")
-    token = dispatch.launch_token(
-        facts.prepared, facts.requested, facts.instruction, facts.runs
-    )
-    if dispatch.next_step(last) == "launch":
+    token = facts.launch_token()
+    if dispatch.next_step(last) == "launch" and changed is None:
         _out(f"launch token: {token}")
     else:
         # The owner may choose a new run. The run that 'begin --new-run' records
@@ -1389,9 +1441,14 @@ def cmd_dispatch_begin(args: argparse.Namespace) -> int:
     facts = _dispatch_facts(args)
     if not dispatch.selectable_for(facts.requested).honours:
         _err(
-            "omnitient review dispatch: the runtime interface cannot select the "
+            "omnitient review dispatch: the documented interface does not list the "
             "requested model and effort; nothing was written"
         )
+        return EXIT_NOT_READY
+    blockers = _ledger_blockers(facts.others, facts.unreadable)
+    if blockers:
+        _err("omnitient review dispatch: no new run; nothing was written")
+        _shown(f"    {reason}" for reason in blockers)
         return EXIT_NOT_READY
     try:
         _observe_checkout(facts.prepared)
@@ -1406,8 +1463,8 @@ def cmd_dispatch_begin(args: argparse.Namespace) -> int:
         raise refusal(
             "dispatch.changed",
             "the facts the owner confirmed changed after the preview (the bundle, "
-            "the request, the instruction, or the runs recorded for it); nothing "
-            "was written. Show the owner a new preview.",
+            "the request, the instruction, the ledger, or the runs recorded for "
+            "it); nothing was written. Show the owner a new preview.",
         )
     key = facts.prepared.key
     with ledger.locked(facts.ledger, create=True) as held:
@@ -1420,6 +1477,12 @@ def cmd_dispatch_begin(args: argparse.Namespace) -> int:
                 "another session recorded a run after the preview; nothing was "
                 "written",
             )
+        everything, unreadable = held.everything()
+        late = _ledger_blockers(dispatch.siblings(everything, key), unreadable)
+        if late:
+            _err("omnitient review dispatch: no new run; nothing was written")
+            _shown(f"    {reason}" for reason in late)
+            return EXIT_NOT_READY
         if runs and not args.new_run:
             _shown(dispatch.run_lines(runs[-1]))
             _err(
@@ -1439,6 +1502,7 @@ def cmd_dispatch_begin(args: argparse.Namespace) -> int:
             facts.requested,
             len(runs) + 1,
             ops.timestamp(_now()),
+            str(facts.request_file.parent),
         )
         held.create(record)
     _out("omnitient review dispatch: run recorded before any launch")
@@ -1495,15 +1559,25 @@ def _baseline_for(
             "a later run is recorded for this review, so this one is not launched; "
             "nothing was changed",
         )
+    everything, unreadable = held.everything()
+    blockers = _ledger_blockers(dispatch.siblings(everything, prepared.key), unreadable)
+    if blockers:
+        raise refusal(
+            "dispatch.sibling_active",
+            "nothing was launched and the record is unchanged: " + "; ".join(blockers),
+        )
     instruction = review.regular_instruction_for(
         request_file, prepared.key.candidate_commit
     )
-    if args.expect_token != dispatch.launch_token(prepared, sent, instruction, runs):
+    ledger_path = str(_ledger_path(args))
+    expected = dispatch.launch_token(prepared, sent, instruction, runs, ledger_path)
+    if args.expect_token != expected:
         raise refusal(
             "dispatch.changed",
             "what the owner confirmed (the request, the model and effort, the "
-            "instruction or the recorded runs) is not what would be launched; "
-            "nothing was launched and the record is unchanged. Show a new preview.",
+            "instruction, the ledger or the recorded runs) is not what would be "
+            "launched; nothing was launched and the record is unchanged. Show a "
+            "new preview.",
         )
     return _observe_checkout(prepared)
 
@@ -1560,13 +1634,100 @@ def _run_of(held: ledger.Ledger, key: str, run: int) -> dispatch.Record:
     )
 
 
-def cmd_dispatch_result(args: argparse.Namespace) -> int:
-    prepared, _ = _dispatch_prepared(args.bundle)
-    if prepared.key.key_id != args.key:
+def _prepared_for_result(
+    args: argparse.Namespace, before: dispatch.Record
+) -> dispatch.Prepared:
+    """What the report is checked against: the record's own comparison.
+
+    A bundle named on the command line must verify and be the one the run was
+    recorded for. Without one, the record carries the comparison itself (from
+    schema version 3), so a run is reported without preparing again.
+    """
+    if args.bundle is not None:
+        prepared, _ = _dispatch_prepared(args.bundle)
+        if prepared.key != before.key:
+            raise refusal(
+                "dispatch.key_mismatch",
+                "the bundle is not the one this run was recorded for",
+            )
+        return prepared
+    found = dispatch.prepared_from_record(before)
+    if found is None:
         raise refusal(
-            "dispatch.key_mismatch",
-            "the bundle is not the one this run was recorded for",
+            "dispatch.bundle_required",
+            "this record was written before it held the whole comparison, so "
+            "--bundle must name the bundle the run was prepared from",
         )
+    return found
+
+
+def _request_check(before: dispatch.Record) -> tuple[str, str | None]:
+    """The approved request read again: what was found and why it fails, if so.
+
+    ``None`` as the second value means the request is the approved one, or could
+    not be read again because its directory is gone (then the text says so); a
+    string is the reason the request is no longer the approved one.
+    """
+    if before.bundle is None:
+        return "not checked: this record does not name its bundle", None
+    folder = Path(before.bundle)
+    if not folder.exists():
+        return (
+            (
+                f"NOT VERIFIED: the bundle {before.bundle} is gone, so the request "
+                "the reviewer read cannot be compared with the approved one"
+            ),
+            None,
+        )
+    try:
+        prepared, _ = _dispatch_prepared(folder)
+    except OmnitientError as exc:
+        why = "; ".join(d.message for d in exc.diagnostics)
+        return (
+            f"CHANGED: the bundle {before.bundle} no longer verifies ({why})",
+            (
+                "the approved request bundle no longer verifies, so what the "
+                "reviewer read is not established as the approved request"
+            ),
+        )
+    if prepared.key != before.key:
+        return (
+            (
+                f"CHANGED: the bundle {before.bundle} no longer holds the approved "
+                f"request (sha-256 {prepared.key.request_sha256}, not "
+                f"{before.key.request_sha256})"
+            ),
+            (
+                "the bundle no longer holds the approved request bytes, so what "
+                "the reviewer read is not established as the approved request"
+            ),
+        )
+    return (
+        (
+            f"verified: the bundle {before.bundle} still verifies and holds request "
+            f"sha-256 {before.key.request_sha256} (read when the run was recorded as "
+            "returned; the reviewer's own reading is not observed)"
+        ),
+        None,
+    )
+
+
+def cmd_dispatch_result(args: argparse.Namespace) -> int:
+    if args.runtime_status != "completed":
+        _out(
+            "omnitient review dispatch: the end of the run is not established, so "
+            "nothing was recorded"
+        )
+        _out(
+            "what is not known: whether the reviewer finished, and whether the text "
+            "is its final report or a part of it"
+        )
+        _out(
+            "the run is kept as it is, its baseline is kept, and its after check "
+            "stays PENDING; record the result only when the runtime reports the "
+            "run completed"
+        )
+        return EXIT_NOT_READY
     try:
         raw = read_regular(args.report_file, dispatch.MAX_REPORT_BYTES)
         if len(raw) > dispatch.MAX_REPORT_BYTES:
@@ -1579,9 +1740,44 @@ def cmd_dispatch_result(args: argparse.Namespace) -> int:
             "dispatch.report_unreadable",
             f"the report file cannot be used: {exc}. Nothing was truncated.",
         ) from exc
-    result = dispatch.check_report(text, prepared)
     with ledger.locked(_ledger_path(args)) as held:
         before = _run_of(held, args.key, args.run)
+        if before.handle is not None and args.handle != before.handle:
+            raise refusal(
+                "dispatch.handle_mismatch",
+                f"run {before.run:02d} was recorded with handle {before.handle}; "
+                "--handle must name the run whose notification delivered the "
+                "report, so a report of another run is not recorded for this one; "
+                "nothing was changed",
+            )
+        if before.handle is None and args.handle is not None:
+            raise refusal(
+                "dispatch.handle_mismatch",
+                f"run {before.run:02d} has no recorded handle, so the report cannot "
+                "be tied to it by one; omit --handle; nothing was changed",
+            )
+        prepared = _prepared_for_result(args, before)
+        result = dispatch.check_report(text, prepared)
+        reasons = list(result.reasons)
+        for other in held.runs(args.key):
+            if (
+                other.run != before.run
+                and other.result is not None
+                and other.result.report_sha256 == result.report_sha256
+            ):
+                reasons.append(
+                    f"the same report was already recorded for run {other.run:02d}, "
+                    "so it may be stale and is not taken as this run's"
+                )
+        request, changed = _request_check(before)
+        if changed is not None:
+            reasons.append(changed)
+        result = replace(
+            result,
+            outcome="mismatched" if reasons else "matched",
+            reasons=tuple(reasons),
+            request=request,
+        )
         # The checkout is compared with its baseline before the report is
         # recorded or shown, so the observation never follows the verdict.
         observation = _observation_after(before)
@@ -1597,8 +1793,18 @@ def cmd_dispatch_result(args: argparse.Namespace) -> int:
     _out(f"omnitient review dispatch: run {after.run:02d} returned")
     _out(f"dispatch key: {after.key_id}")
     _observation_lines(after)
+    _shown([f"approved request, read again at the return: {request}"])
+    if before.handle is None:
+        _out(
+            "the run has no recorded handle, so the report is tied to it only by the "
+            "run number you named"
+        )
     if result.outcome == "matched":
-        _out("report check: the report names the prepared candidate commit and tree")
+        _out(
+            "report check: the report names the prepared candidate and tree and "
+            "states a verdict (a textual check; it cannot show that the report is "
+            "complete)"
+        )
     else:
         _out(
             "report check: MISMATCHED. This is not a verdict on the prepared "
@@ -1610,6 +1816,37 @@ def cmd_dispatch_result(args: argparse.Namespace) -> int:
         "package"
     )
     return EXIT_OK if result.outcome == "matched" else EXIT_NOT_READY
+
+
+def cmd_dispatch_recover(args: argparse.Namespace) -> int:
+    path = _ledger_path(args)
+    if not path.exists():
+        _out(f"omnitient review dispatch: there is no ledger directory {path}")
+        _out("no run is recorded there; name the ledger that holds the run")
+        return EXIT_NOT_READY
+    if args.key is not None and not dispatch.KEY_ID.fullmatch(args.key):
+        raise refusal(
+            "dispatch.key_invalid", "--key is the 64 hexadecimal digits of a key"
+        )
+    everything, unreadable = ledger.read_all(path)
+    found = [
+        r
+        for r in everything
+        if r.state in dispatch.ACTIVE and (args.key is None or r.key_id == args.key)
+    ]
+    _shown(dispatch.recovery_lines(found, str(path)))
+    if unreadable:
+        _shown(
+            [
+                (
+                    "records that could not be read (one of them could be a run that "
+                    "is still active), so the listing above may be incomplete:"
+                ),
+                *(f"    {line}" for line in unreadable),
+            ]
+        )
+        return EXIT_NOT_READY
+    return EXIT_OK
 
 
 def cmd_dispatch_show(args: argparse.Namespace) -> int:
@@ -2381,11 +2618,40 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_dispatch_mark)
 
     p = dispatch_sub.add_parser(
+        "recover",
+        help="list the runs of a ledger that may still be active; needs no bundle "
+        "and writes nothing",
+    )
+    ledger_option(p)
+    p.add_argument("--key", metavar="KEY", help="only the runs of this dispatch key")
+    _escape_usage_errors(p)
+    p.set_defaults(func=cmd_dispatch_recover)
+
+    p = dispatch_sub.add_parser(
         "result", help="check a returned report against the prepared candidate"
     )
     run_options(p)
-    bundle_option(p)
+    p.add_argument(
+        "--bundle",
+        type=Path,
+        metavar="DIR",
+        help="only for a record written before it held the whole comparison: the "
+        "bundle the run was prepared from",
+    )
     p.add_argument("--report-file", required=True, type=Path, metavar="FILE")
+    p.add_argument(
+        "--runtime-status",
+        required=True,
+        choices=("completed", "unknown"),
+        help="completed only when the runtime reported that the run ended; with "
+        "unknown nothing is recorded and the run stays as it is",
+    )
+    p.add_argument(
+        "--handle",
+        metavar="ID",
+        help="the handle of the run whose notification delivered the report; "
+        "required when the run has one, and it must be that one",
+    )
     p.add_argument("--reported-model", metavar="NAME")
     p.add_argument("--reported-effort", metavar="LEVEL")
     _escape_usage_errors(p)

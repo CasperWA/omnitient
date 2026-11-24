@@ -13,16 +13,29 @@ earlier record is kept.
 
 Every change is made under an exclusive lock on a ``.lock`` file in the
 directory, so two sessions that act at once cannot both start a run: the second
-finds the first's record. A file is created exclusively, and replaced only
-when it still holds the bytes that were read.
+finds the first's record. A record is written whole to a temporary file, flushed,
+and only then given its final name, exclusively for a new run and by replacement
+(and only when it still holds the bytes that were read) for a change, so an
+interruption leaves either the earlier record or the complete new one and never a
+partial file under a record's name. A temporary file that an interruption left
+behind is removed the next time the ledger is locked, which is safe because a
+temporary file exists only while its writer holds the lock.
+
+The ledger is trusted only as far as the current user: the directory is private
+to that user and each record is checked for consistency when it is read, but
+nothing authenticates a record, and a process running as the same user can write
+or replace one. The records show what the coordinator wrote, not that nobody else
+did.
 """
 
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import os
 import re
+import secrets
 import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -33,7 +46,9 @@ from omnitient.dispatch import Record
 from omnitient.errors import OmnitientError, refusal
 
 LOCK_NAME = ".lock"
+TEMP_PREFIX = ".tmp-"
 _FLAGS = os.O_CLOEXEC | os.O_NOFOLLOW
+_RECORD_NAME = re.compile(r"^([0-9a-f]{64})\.run-(\d\d)\.json$")
 
 
 def _unsafe(path: Path, why: str) -> OmnitientError:
@@ -126,6 +141,80 @@ def read_runs(path: Path, key_id: str) -> list[Record]:
         os.close(dir_fd)
 
 
+def _all_runs(dir_fd: int) -> tuple[list[Record], list[str]]:
+    """Every record of the ledger that can be read, and what could not be.
+
+    One unreadable record must not hide the others, because a run that may still
+    be active is found through this: the problems are returned, never dropped.
+    """
+    found: list[Record] = []
+    problems: list[str] = []
+    for name in sorted(os.listdir(dir_fd)):
+        match = _RECORD_NAME.fullmatch(name)
+        if match is None:
+            continue
+        try:
+            record = dispatch.parse_record(_read(dir_fd, name))
+        except (OmnitientError, OSError) as exc:
+            why = (
+                "; ".join(d.message for d in exc.diagnostics)
+                if isinstance(exc, OmnitientError)
+                else exc.strerror or str(exc)
+            )
+            problems.append(f"{name}: {why}")
+            continue
+        if record.key_id != match.group(1) or record.run != int(match.group(2)):
+            problems.append(f"{name}: holds another key or run than its name says")
+            continue
+        found.append(record)
+    return found, problems
+
+
+def read_all(path: Path) -> tuple[list[Record], list[str]]:
+    """Every readable record of the ledger and the problems; nothing if absent.
+
+    Takes no lock and changes nothing, so the owner's recovery can read it.
+    """
+    dir_fd = _open_directory(path, create=False)
+    if dir_fd is None:
+        return [], []
+    try:
+        return _all_runs(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+# What a file system without hard links answers to ``link``.
+_NO_HARD_LINKS = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV})
+
+
+def _exists(dir_fd: int, name: str) -> bool:
+    try:
+        os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _write_new(dir_fd: int, name: str, data: bytes) -> str:
+    """A complete, flushed temporary file with the given bytes; its name."""
+    temp = f"{TEMP_PREFIX}{os.getpid()}-{secrets.token_hex(8)}-{name}"
+    fd = os.open(
+        temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _FLAGS, 0o600, dir_fd=dir_fd
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp, dir_fd=dir_fd)
+        raise
+    return temp
+
+
 class Ledger:
     """An open ledger directory, locked for the changes of one command."""
 
@@ -135,28 +224,41 @@ class Ledger:
     def runs(self, key_id: str) -> list[Record]:
         return [record for record, _ in _runs(self._fd, key_id)]
 
+    def everything(self) -> tuple[list[Record], list[str]]:
+        """Every readable record of every key, and what could not be read."""
+        return _all_runs(self._fd)
+
     def create(self, record: Record) -> str:
-        """Write a new run exclusively; the name is returned."""
+        """Write a new run exclusively; the name is returned.
+
+        The bytes are written and flushed under a temporary name and linked to the
+        final name, which fails if the name is taken, so the final name never
+        holds a partial record, and an interruption leaves nothing that blocks
+        the run's name.
+        """
         name = run_name(record.key_id, record.run)
-        data = dispatch.dumps_record(record)
+        data = dispatch.dumps_record(record)  # refused before anything is written
+        temp = _write_new(self._fd, name, data)
         try:
-            fd = os.open(
-                name,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | _FLAGS,
-                0o600,
-                dir_fd=self._fd,
-            )
+            try:
+                os.link(temp, name, src_dir_fd=self._fd, dst_dir_fd=self._fd)
+            except OSError as exc:
+                if exc.errno not in _NO_HARD_LINKS:
+                    raise
+                # A file system without hard links: the lock already keeps every
+                # cooperating writer out, so look, and then rename.
+                if _exists(self._fd, name):
+                    raise FileExistsError(name) from exc
+                os.replace(temp, name, src_dir_fd=self._fd, dst_dir_fd=self._fd)
         except FileExistsError as exc:
             raise refusal(
                 "dispatch.run_exists",
                 f"run {record.run:02d} of this review is already recorded, so "
                 "another session started it first; nothing was written",
             ) from exc
-        with os.fdopen(fd, "wb") as handle:
-            os.fchmod(handle.fileno(), 0o600)
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(temp, dir_fd=self._fd)
         os.fsync(self._fd)
         return name
 
@@ -171,22 +273,26 @@ class Ledger:
                 f"{name} changed while this command ran; read it again",
             )
         data = dispatch.dumps_record(after)  # refused before anything is written
-        temp = f".tmp-{os.getpid()}-{name}"
-        fd = os.open(
-            temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _FLAGS, 0o600, dir_fd=self._fd
-        )
+        temp = _write_new(self._fd, name, data)
         try:
-            with os.fdopen(fd, "wb") as handle:
-                os.fchmod(handle.fileno(), 0o600)
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
             os.replace(temp, name, src_dir_fd=self._fd, dst_dir_fd=self._fd)
         except BaseException:
             with contextlib.suppress(OSError):
                 os.unlink(temp, dir_fd=self._fd)
             raise
         os.fsync(self._fd)
+
+
+def _remove_leftovers(dir_fd: int) -> None:
+    """Remove temporary files that an interrupted writer left behind.
+
+    Only called while the lock is held, and a temporary file exists only while its
+    writer holds the lock, so none of these is in use.
+    """
+    for name in os.listdir(dir_fd):
+        if name.startswith(TEMP_PREFIX):
+            with contextlib.suppress(OSError):
+                os.unlink(name, dir_fd=dir_fd)
 
 
 @contextmanager
@@ -207,6 +313,7 @@ def locked(path: Path, *, create: bool = False) -> Iterator[Ledger]:
         lock = os.open(LOCK_NAME, os.O_RDWR | os.O_CREAT | _FLAGS, 0o600, dir_fd=dir_fd)
         try:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            _remove_leftovers(dir_fd)
             yield Ledger(dir_fd)
         finally:
             os.close(lock)
