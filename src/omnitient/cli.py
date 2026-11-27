@@ -1356,6 +1356,38 @@ def _ledger_blockers(
     return found
 
 
+def _active_here(runs: Sequence[dispatch.Record]) -> list[dispatch.Record]:
+    """Runs of this very key that may still be active."""
+    return [r for r in runs if r.state in dispatch.ACTIVE]
+
+
+def _active_here_text(runs: Sequence[dispatch.Record]) -> str:
+    return (
+        "a run of this review may still be active ("
+        + "; ".join(
+            f"run {r.run:02d} is {r.state}, handle {r.handle or 'none'}" for r in runs
+        )
+        + "). Recover or reconcile it first: wait for it with its handle, or, when "
+        "the owner establishes that it ended or never ran, record that with "
+        "'omnitient review dispatch mark --to failed'. An explicit --new-run does "
+        "not start a second reviewer while one may be active"
+    )
+
+
+def _coordinator_code_lines(prepared: dispatch.Prepared) -> list[str]:
+    """What the preview says about the code that runs these commands."""
+    lines = [dispatch.COORDINATOR_CODE]
+    here = Path(__file__).resolve()
+    repository = Path(prepared.repository).resolve()
+    if repository == here or repository in here.parents:
+        lines.append(
+            f"observed: the omnitient code running this command ({here}) lies inside "
+            "the checkout under review, so the candidate controls what these "
+            "commands do"
+        )
+    return lines
+
+
 def cmd_dispatch_preview(args: argparse.Namespace) -> int:
     facts = _dispatch_facts(args)
     _shown(
@@ -1369,6 +1401,7 @@ def cmd_dispatch_preview(args: argparse.Namespace) -> int:
     )
     _out("the coordinator supplies exactly this one generated instruction:")
     _out(facts.instruction)
+    _shown(_coordinator_code_lines(facts.prepared))
     problems = _ledger_blockers(facts.others, facts.unreadable)
     try:
         now = _observe_checkout(facts.prepared)
@@ -1421,6 +1454,21 @@ def cmd_dispatch_preview(args: argparse.Namespace) -> int:
     if problems:
         _shown(f"no usable dispatch token: {reason}" for reason in problems)
         return EXIT_NOT_READY
+    active = _active_here(facts.runs)
+    if active:
+        # Only the owner's reconciliation of a run that may be active opens the
+        # way to another; neither token is offered meanwhile, so no new run is
+        # authorized by this preview, explicit choice or not.
+        _shown(
+            [
+                (
+                    "no dispatch token and no new-run launch token are offered: "
+                    f"{_active_here_text(active)}"
+                )
+            ]
+        )
+        _out("nothing was launched and nothing was written")
+        return EXIT_OK
     _out(f"dispatch token: {facts.token}")
     token = facts.launch_token()
     if dispatch.next_step(last) == "launch" and changed is None:
@@ -1446,6 +1494,8 @@ def cmd_dispatch_begin(args: argparse.Namespace) -> int:
         )
         return EXIT_NOT_READY
     blockers = _ledger_blockers(facts.others, facts.unreadable)
+    if _active_here(facts.runs):
+        blockers.append(_active_here_text(_active_here(facts.runs)))
     if blockers:
         _err("omnitient review dispatch: no new run; nothing was written")
         _shown(f"    {reason}" for reason in blockers)
@@ -1479,6 +1529,8 @@ def cmd_dispatch_begin(args: argparse.Namespace) -> int:
             )
         everything, unreadable = held.everything()
         late = _ledger_blockers(dispatch.siblings(everything, key), unreadable)
+        if _active_here(runs):
+            late.append(_active_here_text(_active_here(runs)))
         if late:
             _err("omnitient review dispatch: no new run; nothing was written")
             _shown(f"    {reason}" for reason in late)
@@ -1518,8 +1570,14 @@ def cmd_dispatch_begin(args: argparse.Namespace) -> int:
 
 def _baseline_for(
     args: argparse.Namespace, held: ledger.Ledger, before: dispatch.Record
-) -> dispatch.Snapshot:
-    """The baseline to record with the transition to launching, observed now.
+) -> tuple[dispatch.Snapshot, str]:
+    """The baseline to record with the transition to launching, observed now, and
+    the bundle directory the reviewer is directed to.
+
+    The bundle is the one named here: the launch token binds the instruction, and
+    with it the request file's path, so it is the bundle the owner was shown. It
+    replaces the one ``begin`` recorded, because the reviewer reads this request
+    file and the return must check the same one.
 
     Before the checkout is read, the request recorded for the run, the one shown
     to the owner (the launch token) and the model and effort about to be sent to
@@ -1559,6 +1617,13 @@ def _baseline_for(
             "a later run is recorded for this review, so this one is not launched; "
             "nothing was changed",
         )
+    earlier_active = _active_here(runs[:-1])
+    if earlier_active:
+        raise refusal(
+            "dispatch.run_active",
+            "nothing was launched and the record is unchanged: "
+            + _active_here_text(earlier_active),
+        )
     everything, unreadable = held.everything()
     blockers = _ledger_blockers(dispatch.siblings(everything, prepared.key), unreadable)
     if blockers:
@@ -1579,7 +1644,7 @@ def _baseline_for(
             "launched; nothing was launched and the record is unchanged. Show a "
             "new preview.",
         )
-    return _observe_checkout(prepared)
+    return _observe_checkout(prepared), str(request_file.parent)
 
 
 def _observation_lines(record: dispatch.Record) -> None:
@@ -1589,10 +1654,10 @@ def _observation_lines(record: dispatch.Record) -> None:
 def cmd_dispatch_mark(args: argparse.Namespace) -> int:
     with ledger.locked(_ledger_path(args)) as held:
         before = _run_of(held, args.key, args.run)
-        baseline = (
+        baseline, launch_bundle = (
             _baseline_for(args, held, before)
             if args.to == "launching" and before.state == "prepared"
-            else None
+            else (None, None)
         )
         # The comparison is made before the run is recorded as ended, so it
         # comes before anything is reported.
@@ -1607,6 +1672,7 @@ def cmd_dispatch_mark(args: argparse.Namespace) -> int:
             note=args.note or "",
             baseline=baseline,
             observation=observation,
+            bundle=launch_bundle,
         )
         held.replace(before, after)
     _out(f"omnitient review dispatch: run {after.run:02d} is now {after.state}")
@@ -1661,30 +1727,56 @@ def _prepared_for_result(
     return found
 
 
+_LONG_PATH = 120
+_WHY_CHARS = 200
+
+
+def _bundle_label(path: str) -> str:
+    """The bundle in the one-line request check, within the record's bounds.
+
+    A record accepts a bundle path of 4096 characters, and the check is a text of
+    at most 600. A long path is therefore not repeated in the text: the record
+    holds it, and ``show`` prints it on its own line.
+    """
+    if len(path) <= _LONG_PATH:
+        return f"the bundle {path}"
+    return (
+        "the recorded bundle (its path is long and is on the 'approved request "
+        "bundle' line of the record)"
+    )
+
+
+def _cut(text: str) -> str:
+    return text if len(text) <= _WHY_CHARS else text[:_WHY_CHARS] + " ... (cut)"
+
+
 def _request_check(before: dispatch.Record) -> tuple[str, str | None]:
     """The approved request read again: what was found and why it fails, if so.
 
-    ``None`` as the second value means the request is the approved one, or could
-    not be read again because its directory is gone (then the text says so); a
-    string is the reason the request is no longer the approved one.
+    The bundle read is the one recorded with the launch: the directory the
+    reviewer was pointed to. ``None`` as the second value means the request is
+    the approved one, or could not be read again because its directory is gone
+    (then the text says so); a string is the reason the request is no longer the
+    approved one.
     """
     if before.bundle is None:
         return "not checked: this record does not name its bundle", None
     folder = Path(before.bundle)
+    named = _bundle_label(before.bundle)
     if not folder.exists():
         return (
             (
-                f"NOT VERIFIED: the bundle {before.bundle} is gone, so the request "
-                "the reviewer read cannot be compared with the approved one"
+                f"NOT VERIFIED: {named} is gone, so the request the reviewer read "
+                "cannot be compared with the approved one"
             ),
             None,
         )
     try:
         prepared, _ = _dispatch_prepared(folder)
     except OmnitientError as exc:
-        why = "; ".join(d.message for d in exc.diagnostics)
+        why = _cut("; ".join(d.message for d in exc.diagnostics))
         return (
-            f"CHANGED: the bundle {before.bundle} no longer verifies ({why})",
+            f"CHANGED: {named} no longer verifies ({why})",
             (
                 "the approved request bundle no longer verifies, so what the "
                 "reviewer read is not established as the approved request"
@@ -1693,9 +1785,8 @@ def _request_check(before: dispatch.Record) -> tuple[str, str | None]:
     if prepared.key != before.key:
         return (
             (
-                f"CHANGED: the bundle {before.bundle} no longer holds the approved "
-                f"request (sha-256 {prepared.key.request_sha256}, not "
-                f"{before.key.request_sha256})"
+                f"CHANGED: {named} no longer holds the approved request (sha-256 "
+                f"{prepared.key.request_sha256}, not {before.key.request_sha256})"
             ),
             (
                 "the bundle no longer holds the approved request bytes, so what "
@@ -1704,8 +1795,8 @@ def _request_check(before: dispatch.Record) -> tuple[str, str | None]:
         )
     return (
         (
-            f"verified: the bundle {before.bundle} still verifies and holds request "
-            f"sha-256 {before.key.request_sha256} (read when the run was recorded as "
+            f"verified: {named} still verifies and holds request sha-256 "
+            f"{before.key.request_sha256} (read when the run was recorded as "
             "returned; the reviewer's own reading is not observed)"
         ),
         None,
@@ -1811,6 +1902,11 @@ def cmd_dispatch_result(args: argparse.Namespace) -> int:
             "candidate; show it as a mismatch"
         )
         _shown(f"    {reason}" for reason in result.reasons)
+        _out(
+            "the check is textual and cannot establish what the report concludes; "
+            "the report is kept exactly as returned, and 'review dispatch show' "
+            "prints it for the owner to read"
+        )
     _out(
         "review completion accepts nothing: it records no approval and closes no "
         "package"

@@ -49,6 +49,11 @@ LOCK_NAME = ".lock"
 TEMP_PREFIX = ".tmp-"
 _FLAGS = os.O_CLOEXEC | os.O_NOFOLLOW
 _RECORD_NAME = re.compile(r"^([0-9a-f]{64})\.run-(\d\d)\.json$")
+# The name _write_new gives: the prefix, the writer's process id, 16 hexadecimal
+# digits and the record's final name. Nothing else is the ledger's to remove.
+_TEMP_NAME = re.compile(
+    rf"^{re.escape(TEMP_PREFIX)}\d+-[0-9a-f]{{16}}-[0-9a-f]{{64}}\.run-\d\d\.json$"
+)
 
 
 def _unsafe(path: Path, why: str) -> OmnitientError:
@@ -155,11 +160,13 @@ def _all_runs(dir_fd: int) -> tuple[list[Record], list[str]]:
             continue
         try:
             record = dispatch.parse_record(_read(dir_fd, name))
-        except (OmnitientError, OSError) as exc:
+        except (OmnitientError, OSError, ValueError) as exc:
+            # ValueError covers a record the parser did not expect to fail on: one
+            # damaged record is listed as a problem and never ends the listing.
             why = (
                 "; ".join(d.message for d in exc.diagnostics)
                 if isinstance(exc, OmnitientError)
-                else exc.strerror or str(exc)
+                else (exc.strerror if isinstance(exc, OSError) else None) or str(exc)
             )
             problems.append(f"{name}: {why}")
             continue
@@ -287,10 +294,12 @@ def _remove_leftovers(dir_fd: int) -> None:
     """Remove temporary files that an interrupted writer left behind.
 
     Only called while the lock is held, and a temporary file exists only while its
-    writer holds the lock, so none of these is in use.
+    writer holds the lock, so none of these is in use. Only a name of the pattern
+    the ledger itself gives its temporary files is removed: the directory is the
+    owner's, and a file that merely starts with the prefix is not the ledger's.
     """
     for name in os.listdir(dir_fd):
-        if name.startswith(TEMP_PREFIX):
+        if _TEMP_NAME.fullmatch(name):
             with contextlib.suppress(OSError):
                 os.unlink(name, dir_fd=dir_fd)
 
