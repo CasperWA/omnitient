@@ -38,16 +38,27 @@ from typing import Any, Literal, cast
 
 from omnitient import review
 from omnitient.errors import OmnitientError, refusal
+from omnitient.overview_render import escape_text
 from omnitient.rules import ENGINE_ID, PACKAGE_ID, SHA256, TIMESTAMP
 from omnitient.safeio import loads_strict
 
 RECORD_SCHEMA = "omnitient/review-dispatch-record"
-RECORD_SCHEMA_VERSION = 3
+RECORD_SCHEMA_VERSION = 4
 # Version 2 added the baseline and the observation; version 3 adds the tree of
 # the comparison basis and the bundle directory, so that a run can be recovered
 # and its report checked without preparing again, and the check of the request at
-# the return. Older records are read and shown, and a later observation never
-# fills in what the checkout looked like before launch.
+# the return; version 4 adds ``bundle_at_launch``, which says that the bundle
+# directory was captured with the transition to launching (the directory the
+# reviewer was pointed to) and not only when the run was prepared. A version 3
+# record holds the directory of the preparation whether or not it was launched,
+# and nothing in it shows which, so its launch bundle is reported as unverified.
+# Older records are read and shown, and a later observation never fills in what
+# the checkout looked like before launch. Writers that predate a version refuse
+# its records (the reader is strict about fields), which is a fence for the runs
+# the newer writer created or launched, and no more (docs/review-dispatch-contract.md
+# section 12.3).
+BUNDLE_SCHEMA_VERSION = 3
+LAUNCH_SCHEMA_VERSION = 4
 BASELINE_SCHEMA_VERSION = 2
 LEGACY_SCHEMA_VERSION = 1
 CONFIRMATION_TAG = "omnitient-dispatch-1"
@@ -373,6 +384,9 @@ class Record:
     observation: Observation | None = None
     basis_tree: str | None = None
     bundle: str | None = None
+    # Whether ``bundle`` was captured with the transition to launching. Only a
+    # record of version 4 or later can say so; a version 3 record never does.
+    bundle_at_launch: bool = False
 
     @property
     def key_id(self) -> str:
@@ -467,6 +481,27 @@ def unobserved(at: str, reason: str) -> Observation:
     """An observation that could not be made, with a printable one-line reason."""
     line = "".join(c if c.isprintable() else "?" for c in reason).strip()
     return Observation(at, None, (line or "no reason was given")[:400])
+
+
+_PARTIAL_ESCAPE = re.compile(r"\\(?:x[0-9a-f]?|u[0-9a-f]{0,3}|U[0-9a-f]{0,7})?$")
+
+
+def bounded_diagnostic(text: str, limit: int) -> str:
+    """Text that came from outside this module, made safe to keep in a record.
+
+    Every character a terminal or a reader could act on becomes an escape first
+    (a newline in a file name from a manifest, a control character, an unassigned
+    code point), and only then is the text cut to ``limit`` characters, without
+    ending in the middle of an escape. The result is printable, one line and at
+    most ``limit`` characters plus the mark that says it was cut, so a record that
+    holds it is always one the reader accepts. The mark is part of the bound.
+    """
+    escaped = escape_text(text)
+    if len(escaped) <= limit:
+        return escaped
+    mark = " ... (cut)"
+    cut = escaped[: max(limit - len(mark), 0)]
+    return _PARTIAL_ESCAPE.sub("", cut) + mark
 
 
 def snapshot_name(ref: str | None) -> str:
@@ -910,13 +945,19 @@ def _advance(
     model = _fixed("reported model", record.reported.model, reported_model)
     effort = _fixed("reported effort", record.reported.effort, reported_effort)
     launch_bundle = record.bundle
+    captured = record.bundle_at_launch
     if state == "launching" and bundle is not None and record.bundle is not None:
-        # A record of an older schema holds no bundle and keeps none.
+        # A record of an older schema holds no bundle and keeps none. One that
+        # holds the directory of its preparation takes the one the reviewer is
+        # directed to, and from then on says that it was captured at the launch.
         launch_bundle = bundle
+        captured = True
+        version = max(version, LAUNCH_SCHEMA_VERSION)
     return replace(
         record,
         state=state,
         bundle=launch_bundle,
+        bundle_at_launch=captured,
         handle=kept,
         reported=Reported(model, effort),
         history=(*record.history, Event(state, at, _check_note(note))),
@@ -1105,6 +1146,39 @@ def _labelled(report: str, word: re.Pattern[str], full_id: str) -> bool:
     return False
 
 
+# The comparison's own wording ("Comparison basis: merge-base, merge base of the
+# base and the candidate: commit ID, tree ID", which the regular request prints
+# and a reviewer may repeat) names the basis commit and tree, and says candidate
+# only as the other end of the comparison. An id so named is the basis, not the
+# thing the report presents as the candidate.
+_BASIS_LABEL = re.compile(
+    r"\b(?:comparison[\s_-]+basis|basis|merge[\s_-]?base)\b", re.IGNORECASE
+)
+_PHRASE_OBJECT = re.compile(
+    r"\b(?:and|with|to|from|of|between|against)\s+(?:the\s+)?$", re.IGNORECASE
+)
+_LABELLED_CANDIDATE = re.compile(r"\bcandidate\W*$", re.IGNORECASE)
+_SENTENCE_END = re.compile(r"[.;!?|]")
+
+
+def _names_the_basis(line: str, occurrence: re.Match[str], role: str) -> bool:
+    """Whether ``occurrence`` is part of the comparison-basis wording of its line.
+
+    The text before the word, back to the last sentence end, must carry a basis
+    label. For the word candidate it must also be the object of that phrase ("the
+    base and the candidate"), not a label of its own ("candidate commit ID"); for
+    the word tree it must not itself be labelled candidate ("candidate tree ID").
+    """
+    before = line[: occurrence.start()]
+    ends = list(_SENTENCE_END.finditer(before))
+    segment = before[ends[-1].end() :] if ends else before
+    if _BASIS_LABEL.search(segment) is None:
+        return False
+    if role == "candidate":
+        return _PHRASE_OBJECT.search(segment) is not None
+    return _LABELLED_CANDIDATE.search(segment) is None
+
+
 def _wrong_target(
     report: str,
     word: re.Pattern[str],
@@ -1120,7 +1194,9 @@ def _wrong_target(
     basis, and not the prepared candidate, the report is about another commit,
     and the right id standing on another line does not change that. A line that
     names the base beside the candidate ("the candidate differs from ID") is not
-    this.
+    this, and neither is the comparison-basis wording of the request itself
+    (:func:`_names_the_basis`), where the word only belongs to the phrase that
+    names the basis.
     """
     found: list[str] = []
     for line in report.splitlines():
@@ -1132,6 +1208,8 @@ def _wrong_target(
             if right.startswith(token):
                 continue
             if any(w.startswith(token) for w in wrong):
+                if _names_the_basis(line, occurrence, what):
+                    continue
                 found.append(
                     f"the report presents {token[:12]}, which is {wrong_is}, as the "
                     f"{what}, and not the prepared {what}: it may be about another "
@@ -1155,66 +1233,122 @@ def _verdict_lines(report: str) -> list[str]:
     return joined
 
 
+# What takes a statement back or puts another in its place. The narrow set is read
+# in any clause that also refers back to a verdict or an outcome; the wide set is
+# read in a clause that has the word verdict itself ("verdict revised to fail").
+_WITHDRAWN_NARROW = (
+    r"withdr(?:aw|aws|awing|awn|ew)|retract(?:s|ed|ing)?|rescind(?:s|ed|ing)?|"
+    r"revok(?:e|es|ed|ing)|supersed(?:e|es|ed|ing)|disregard(?:s|ed|ing)?|"
+    r"ignore\s+(?:the\s+)?(?:above|previous|earlier|preceding|prior)"
+)
+_WITHDRAWAL = re.compile(rf"\b(?:{_WITHDRAWN_NARROW})\b", re.IGNORECASE)
+_WITHDRAWAL_WIDE = re.compile(
+    rf"\b(?:{_WITHDRAWN_NARROW}|void(?:ed|s)?|no\s+longer|revis(?:e|es|ed|ing)|"
+    r"amend(?:s|ed|ing)?|"
+    r"overrid(?:e|es|den|ing)|overrul(?:e|es|ed|ing)|correction|"
+    r"reconsider(?:s|ed|ing)?|chang(?:ed|ing)|revers(?:e|es|ed|ing)|instead)\b",
+    re.IGNORECASE,
+)
+_REFERS_BACK = re.compile(
+    rf"\b(?:verdict|above|previous|earlier|preceding|prior|former|conclusion|"
+    rf"assessment|decision|statement|{_OUTCOME[3:-1]})\b",
+    re.IGNORECASE,
+)
+# What directly follows the word verdict and says there is none to give.
+_NO_VERDICT_AFTER = re.compile(
+    rf"{_SEPARATORS}(?:(?:is|was|are|remains?|stays?|will\s+be|has\s+been)\b"
+    rf"{_SEPARATORS})?"
+    r"(?:withh[eo]ld|withheld|withdrawn|retracted|rescinded|revoked|superseded|"
+    r"not|unknown|undetermined|unclear|pending|open|deferred|postponed|none|n/a|"
+    r"tbd|unavailable|unresolved|inconclusive|suspended)\b",
+    re.IGNORECASE,
+)
+
+
+def _clause(line: str, start: int, end: int) -> str:
+    """The clause of ``line`` that holds the span ``start`` to ``end``."""
+    left = max((m.end() for m in _CLAUSE_END.finditer(line[:start])), default=0)
+    stop = _CLAUSE_END.search(line, end)
+    return line[left : stop.start() if stop else len(line)]
+
+
 def _verdict_reasons(report: str) -> list[str]:
     """Why the report does not state one clear verdict; empty if it does.
 
-    A textual check. A verdict is stated when the word verdict is followed by an
-    outcome (pass, fail, approved, rejected, changes required and the like) in
+    A textual check, made on every occurrence of the word verdict in the report,
+    several in one line included. A verdict is stated when the word is followed by
+    an outcome (pass, fail, approved, rejected, changes required and the like) in
     the same clause, with no negation before the word and nothing that takes the
     outcome back after it. An outcome word elsewhere in the line is not a
-    statement, a negated or withheld verdict is not one, and statements that
-    contradict each other are not one. In each of these cases the check says that
-    the verdict cannot be established from the text, and the report is kept and
-    shown exactly as it was returned for the owner to read.
+    statement, and these are not one either: a negated or withheld verdict
+    (``verdict withheld``, ``no verdict``), a verdict withdrawn, retracted or
+    superseded by a later statement (in its own clause or in another), and
+    statements that contradict each other. In each of these cases, and whenever
+    the text is ambiguous, no verdict is established: the check says so, and the
+    report is kept and shown exactly as it was returned for the owner to read.
     """
     stated: list[str] = []
     problems: list[str] = []
     for line in _verdict_lines(report):
-        word = _WORD_VERDICT.search(line)
-        if word is None:
-            continue
         shown = " ".join(line.split())[:80]
-        start = max(
-            (m.end() for m in _CLAUSE_END.finditer(line[: word.start()])), default=0
-        )
-        if _NEGATION.search(line[start : word.start()]):
-            problems.append(
-                f"a line about the verdict negates or withholds it ('{shown}'), so "
-                "no verdict is established"
+        for word in _WORD_VERDICT.finditer(line):
+            clause_start = max(
+                (m.end() for m in _CLAUSE_END.finditer(line[: word.start()])),
+                default=0,
             )
-            continue
-        statement = _STATEMENT.match(line, word.end())
-        if statement is None:
-            if _ANY_OUTCOME.search(line[word.end() :]):
+            if _NEGATION.search(line[clause_start : word.start()]):
                 problems.append(
-                    f"a line about the verdict names an outcome only after other "
-                    f"words ('{shown}'), so it is not read as a statement of one"
+                    f"a line about the verdict negates or withholds it ('{shown}'), "
+                    "so no verdict is established"
                 )
-            continue
-        tail_end = _CLAUSE_END.search(line, statement.end())
-        tail = line[statement.end() : tail_end.start() if tail_end else len(line)]
-        negative = _NEGATIVE.fullmatch(statement.group("outcome")) is not None
-        opposite = _POSITIVE if negative else _NEGATIVE
-        if _TAKEN_BACK.match(tail):
-            problems.append(
-                f"a line takes the outcome of its verdict back ('{shown}'), so no "
-                "verdict is established"
-            )
-        elif opposite.search(tail):
-            problems.append(
-                f"a line about the verdict names opposite outcomes ('{shown}'), so "
-                "no verdict is established"
-            )
-        else:
-            stated.append("negative" if negative else "positive")
+                continue
+            if _WITHDRAWAL_WIDE.search(_clause(line, word.start(), word.end())):
+                problems.append(
+                    f"a line about the verdict withdraws, revises or replaces it "
+                    f"('{shown}'), so no verdict is established"
+                )
+                continue
+            if _NO_VERDICT_AFTER.match(line, word.end()):
+                problems.append(
+                    f"a line about the verdict says it is withheld, open or not "
+                    f"given ('{shown}'), so no verdict is established"
+                )
+                continue
+            statement = _STATEMENT.match(line, word.end())
+            if statement is None:
+                if _ANY_OUTCOME.search(line[word.end() :]):
+                    problems.append(
+                        f"a line about the verdict names an outcome only after "
+                        f"other words ('{shown}'), so it is not read as a "
+                        "statement of one"
+                    )
+                continue
+            tail_end = _CLAUSE_END.search(line, statement.end())
+            tail = line[statement.end() : tail_end.start() if tail_end else len(line)]
+            negative = _NEGATIVE.fullmatch(statement.group("outcome")) is not None
+            opposite = _POSITIVE if negative else _NEGATIVE
+            if _TAKEN_BACK.match(tail):
+                problems.append(
+                    f"a line takes the outcome of its verdict back ('{shown}'), so "
+                    "no verdict is established"
+                )
+            elif opposite.search(tail):
+                problems.append(
+                    f"a line about the verdict names opposite outcomes ('{shown}'), "
+                    "so no verdict is established"
+                )
+            else:
+                stated.append("negative" if negative else "positive")
     if "positive" in stated and "negative" in stated:
         problems.append(
-            "the report states opposite verdicts on different lines, so no verdict "
-            "is established"
+            "the report states opposite verdicts (on different lines or in "
+            "different clauses of one line), so no verdict is established"
         )
+    if stated:
+        problems += _later_withdrawals(report)
     if problems:
         return [
-            *problems,
+            *dict.fromkeys(problems),
             (
                 "the verdict cannot be established from the text; the report is "
                 "kept exactly as returned, and what it concludes is for the owner "
@@ -1229,6 +1363,27 @@ def _verdict_reasons(report: str) -> list[str]:
             )
         ]
     return []
+
+
+def _later_withdrawals(report: str) -> list[str]:
+    """Clauses that take back an earlier statement without naming the verdict.
+
+    Read only in a report that does state a verdict, in any order: a clause with
+    a word of withdrawal that refers back (to an outcome, the conclusion, "the
+    above" and the like), or that is no more than a few words ("Withdrawn.").
+    """
+    found: list[str] = []
+    for line in report.splitlines():
+        for clause in _CLAUSE_END.split(line):
+            if _WITHDRAWAL.search(clause) is None:
+                continue
+            if _REFERS_BACK.search(clause) or len(clause.split()) <= 3:
+                shown = " ".join(clause.split())[:80]
+                found.append(
+                    f"a clause withdraws, retracts or supersedes an earlier "
+                    f"statement ('{shown}'), so no verdict is established"
+                )
+    return found
 
 
 def check_report(report: str, prepared: Prepared) -> Result:
@@ -1321,13 +1476,15 @@ def record_dict(record: Record) -> dict[str, Any]:
         data["observation"] = (
             None if record.observation is None else observation_dict(record.observation)
         )
-    if record.version >= RECORD_SCHEMA_VERSION:
+    if record.version >= BUNDLE_SCHEMA_VERSION:
         data["bundle"] = record.bundle
         data["comparison"]["basis_tree"] = record.basis_tree
         if data["result"] is not None:
             data["result"]["request"] = (
                 NO_REQUEST_CHECK if record.result is None else record.result.request
             )
+    if record.version >= LAUNCH_SCHEMA_VERSION:
+        data["bundle_at_launch"] = record.bundle_at_launch
     return data
 
 
@@ -1437,14 +1594,21 @@ def parse_record(raw: bytes) -> Record:
         or data.get("schema") != RECORD_SCHEMA
         or type(data.get("schema_version")) is not int
         or data["schema_version"]
-        not in (LEGACY_SCHEMA_VERSION, BASELINE_SCHEMA_VERSION, RECORD_SCHEMA_VERSION)
+        not in (
+            LEGACY_SCHEMA_VERSION,
+            BASELINE_SCHEMA_VERSION,
+            BUNDLE_SCHEMA_VERSION,
+            LAUNCH_SCHEMA_VERSION,
+        )
     ):
         raise _bad("not a record of the supported schema and version")
     version = data["schema_version"]
     if version >= BASELINE_SCHEMA_VERSION:
         expected |= {"baseline", "observation"}
-    if version >= RECORD_SCHEMA_VERSION:
+    if version >= BUNDLE_SCHEMA_VERSION:
         expected |= {"bundle"}
+    if version >= LAUNCH_SCHEMA_VERSION:
+        expected |= {"bundle_at_launch"}
     if set(data) != expected:
         raise _bad("the record has the wrong fields for its version")
     raw_key = data["key"]
@@ -1474,7 +1638,7 @@ def parse_record(raw: bytes) -> Record:
     if not all(isinstance(x, dict) for x in (comparison, req, sel, rep)):
         raise _bad("a section is not an object")
     comparison_fields = {"basis", "basis_commit"}
-    if version >= RECORD_SCHEMA_VERSION:
+    if version >= BUNDLE_SCHEMA_VERSION:
         comparison_fields |= {"basis_tree"}
     if (
         set(comparison) != comparison_fields
@@ -1524,7 +1688,7 @@ def parse_record(raw: bytes) -> Record:
     raw_result = data["result"]
     if raw_result is not None:
         result_fields = {"outcome", "reasons", "report_sha256", "report"}
-        if version >= RECORD_SCHEMA_VERSION:
+        if version >= BUNDLE_SCHEMA_VERSION:
             result_fields |= {"request"}
         if (
             not isinstance(raw_result, dict)
@@ -1543,7 +1707,7 @@ def parse_record(raw: bytes) -> Record:
         if _text(raw_result, "report_sha256", SHA256) != digest:
             raise _bad("the report does not match its digest")
         request_check = NO_REQUEST_CHECK
-        if version >= RECORD_SCHEMA_VERSION:
+        if version >= BUNDLE_SCHEMA_VERSION:
             request_check = raw_result["request"]
             if (
                 not isinstance(request_check, str)
@@ -1564,7 +1728,8 @@ def parse_record(raw: bytes) -> Record:
     launched = any(e.state == "launching" for e in events)
     basis_tree: str | None = None
     bundle: str | None = None
-    if version >= RECORD_SCHEMA_VERSION:
+    at_launch = False
+    if version >= BUNDLE_SCHEMA_VERSION:
         basis_tree = _text(comparison, "basis_tree", _HEX_ID)
         bundle = data["bundle"]
         if (
@@ -1574,6 +1739,10 @@ def parse_record(raw: bytes) -> Record:
             or not bundle.isprintable()
         ):
             raise _bad("bundle is not an absolute path")
+    if version >= LAUNCH_SCHEMA_VERSION:
+        at_launch = data["bundle_at_launch"]
+        if type(at_launch) is not bool or (at_launch and not launched):
+            raise _bad("a bundle captured at the launch belongs to a launched run")
     if version >= BASELINE_SCHEMA_VERSION:
         if launched != (baseline is not None):
             raise _bad("a launched run has a baseline, and no other run has one")
@@ -1606,6 +1775,7 @@ def parse_record(raw: bytes) -> Record:
         observation,
         basis_tree,
         bundle,
+        at_launch,
     )
 
 
@@ -1787,6 +1957,27 @@ def request_disagreement(record: Record, requested: Requested) -> str | None:
     )
 
 
+def bundle_source_text(record: Record) -> str:
+    """Where the recorded bundle directory comes from, and what that establishes."""
+    if record.bundle is None:
+        return "no bundle directory is recorded"
+    if record.bundle_at_launch:
+        return (
+            "captured with the launch: the directory the reviewer was directed to "
+            "(what the reviewer read there is not observed)"
+        )
+    if not any(e.state == "launching" for e in record.history):
+        return (
+            "recorded when the run was prepared; a launch records the directory the "
+            "reviewer is directed to"
+        )
+    return (
+        "UNVERIFIED: recorded when the run was prepared and not captured with the "
+        "launch (a record written before launches recorded their bundle), so it is "
+        "not shown to be the directory the reviewer was directed to"
+    )
+
+
 def run_lines(record: Record) -> list[str]:
     """One recorded run, for reading, with the three kinds of fact apart."""
     reported = record.reported
@@ -1814,6 +2005,7 @@ def run_lines(record: Record) -> list[str]:
     lines += observation_lines(record)
     if record.bundle is not None:
         lines.append(f"  approved request bundle: {record.bundle}")
+        lines.append(f"    {bundle_source_text(record)}")
     if record.result is not None:
         r = record.result
         lines.append(
@@ -1925,32 +2117,50 @@ def preview_lines(
     return lines
 
 
-def recovery_lines(found: Sequence[Record], ledger_path: str) -> list[str]:
+def recovery_lines(
+    found: Sequence[Record], ledger_path: str, key: str | None = None
+) -> list[str]:
     """The runs of a ledger that may still be active, for recovery without preparing.
 
     Nothing here needs a bundle or a clean checkout: it is read from the ledger
     alone, so a checkout that moved, or a preparation that is now blocked, cannot
-    hide a run.
+    hide a run. With ``key`` the listing is of that key alone, and says so: runs
+    of other keys of the ledger are not in it, whatever state they are in.
     """
     lines = [
         "omnitient review dispatch: recover",
         f"ledger: {ledger_path}",
         LEDGER_TRUST,
     ]
+    if key is None:
+        scope = "no run"
+        listed = (
+            "this lists every such run of the whole ledger, which can hold several "
+            "reviews: nothing here knows which of them, if any, belongs to the "
+            "review you are about to act on, so none is selected for you. Read the "
+            "package, the base, the candidate and the tree of each, and say which "
+            "one is yours"
+        )
+    else:
+        scope = f"no run under the dispatch key {key}"
+        listed = (
+            f"this lists only the runs under the dispatch key {key}: runs of other "
+            "keys of the ledger (another request of the same review, or another "
+            "review) are NOT included, so an empty or short listing does not show "
+            "that none is active. Run recover without --key for the whole ledger. "
+            "Nothing here selects a run for you"
+        )
     if not found:
-        lines.append("no run is recorded as launching, dispatched or ambiguous")
+        lines.append(f"{scope} is recorded as launching, dispatched or ambiguous")
+        if key is not None:
+            lines.append(listed)
         return lines
     lines.append(
         f"{len(found)} run(s) may still be active; none of them is replaced or "
         "repeated by a new preparation, and no second reviewer is started for the "
         "same review while one is, whatever request or key a new preparation has"
     )
-    lines.append(
-        "this lists every such run of the whole ledger, which can hold several "
-        "reviews: nothing here knows which of them, if any, belongs to the review "
-        "you are about to act on, so none is selected for you. Read the package, "
-        "the base, the candidate and the tree of each, and say which one is yours"
-    )
+    lines.append(listed)
     for record in found:
         lines.append(f"dispatch key: {record.key_id}")
         lines.append(f"package: {record.package_id}")
@@ -1960,5 +2170,8 @@ def recovery_lines(found: Sequence[Record], ledger_path: str) -> list[str]:
         lines.append(f"candidate tree: {record.key.candidate_tree}")
         lines.append(f"request sha-256: {record.key.request_sha256}")
         lines.append(f"bundle: {record.bundle or 'not recorded'}")
+        lines.append(
+            f"identity to carry on: key {record.key_id}, run {record.run:02d}, handle {record.handle or 'none'}"
+        )
         lines += run_lines(record)
     return lines

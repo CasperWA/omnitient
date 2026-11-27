@@ -146,6 +146,86 @@ def read_runs(path: Path, key_id: str) -> list[Record]:
         os.close(dir_fd)
 
 
+def _why(exc: BaseException) -> str:
+    """A reason for a record that could not be read, in one line of plain text."""
+    # ValueError covers a record the parser did not expect to fail on.
+    if isinstance(exc, OmnitientError):
+        return "; ".join(d.message for d in exc.diagnostics)
+    return (exc.strerror if isinstance(exc, OSError) else None) or str(exc)
+
+
+def _try_record(
+    dir_fd: int, name: str, key_id: str, run: int
+) -> tuple[Record | None, str | None]:
+    """One record by its name: the record, or the problem with it, never a raise."""
+    try:
+        record = dispatch.parse_record(_read(dir_fd, name))
+    except (OmnitientError, OSError, ValueError) as exc:
+        return None, f"{name}: {_why(exc)}"
+    if record.key_id != key_id or record.run != run:
+        return None, f"{name}: holds another key or run than its name says"
+    return record, None
+
+
+def _exact(dir_fd: int, key_id: str, run: int) -> Record:
+    """Exactly one run, read and checked alone.
+
+    Nothing else of the ledger is read, so a damaged record of another run, or a
+    gap beside it, cannot keep a healthy run from being shown or finished. Only
+    this run's own damage is refused.
+    """
+    name = run_name(key_id, run)
+    try:
+        raw = _read(dir_fd, name)
+    except FileNotFoundError as exc:
+        raise refusal(
+            "dispatch.run_missing",
+            f"no run {run} is recorded for that key in the ledger",
+        ) from exc
+    record = dispatch.parse_record(raw)
+    if record.key_id != key_id or record.run != run:
+        raise refusal(
+            "dispatch.record_invalid",
+            f"{name} holds another key or run than its name says",
+        )
+    return record
+
+
+def _siblings(
+    dir_fd: int, key_id: str, run: int | None
+) -> tuple[list[Record], list[str]]:
+    """The runs of a key other than ``run`` that can be read, and the problems.
+
+    A record that cannot be read, and a gap in the numbering, are returned as
+    problems and never dropped, so the damage stays visible without ending the
+    command that asked. Used where a healthy run is shown or finished; a command
+    that launches reads the whole key and refuses on any of them instead.
+    """
+    pattern = re.compile(rf"^{re.escape(key_id)}\.run-(\d\d)\.json$")
+    found: list[Record] = []
+    problems: list[str] = []
+    numbers: list[int] = []
+    for name in sorted(os.listdir(dir_fd)):
+        match = pattern.fullmatch(name)
+        if match is None:
+            continue
+        number = int(match.group(1))
+        numbers.append(number)
+        if number == run:
+            continue
+        record, problem = _try_record(dir_fd, name, key_id, number)
+        if record is not None:
+            found.append(record)
+        if problem is not None:
+            problems.append(problem)
+    if numbers != list(range(1, len(numbers) + 1)):
+        problems.append(
+            f"the runs recorded for {key_id} are not numbered 1 to {len(numbers)} "
+            "without a gap, so the ledger was changed by hand"
+        )
+    return found, problems
+
+
 def _all_runs(dir_fd: int) -> tuple[list[Record], list[str]]:
     """Every record of the ledger that can be read, and what could not be.
 
@@ -158,23 +238,47 @@ def _all_runs(dir_fd: int) -> tuple[list[Record], list[str]]:
         match = _RECORD_NAME.fullmatch(name)
         if match is None:
             continue
-        try:
-            record = dispatch.parse_record(_read(dir_fd, name))
-        except (OmnitientError, OSError, ValueError) as exc:
-            # ValueError covers a record the parser did not expect to fail on: one
-            # damaged record is listed as a problem and never ends the listing.
-            why = (
-                "; ".join(d.message for d in exc.diagnostics)
-                if isinstance(exc, OmnitientError)
-                else (exc.strerror if isinstance(exc, OSError) else None) or str(exc)
-            )
-            problems.append(f"{name}: {why}")
-            continue
-        if record.key_id != match.group(1) or record.run != int(match.group(2)):
-            problems.append(f"{name}: holds another key or run than its name says")
-            continue
-        found.append(record)
+        # One damaged record is listed as a problem and never ends the listing.
+        record, problem = _try_record(dir_fd, name, match.group(1), int(match.group(2)))
+        if record is not None:
+            found.append(record)
+        if problem is not None:
+            problems.append(problem)
     return found, problems
+
+
+def read_run(path: Path, key_id: str, run: int) -> tuple[Record, list[str]]:
+    """One run by its exact key and number, and the problems of its siblings.
+
+    Takes no lock and changes nothing. A damaged sibling is returned as a problem
+    beside the run, and does not keep a healthy run from being read.
+    """
+    dir_fd = _open_directory(path, create=False)
+    if dir_fd is None:
+        raise refusal(
+            "dispatch.run_missing",
+            f"no run {run} is recorded for that key in the ledger",
+        )
+    try:
+        return _exact(dir_fd, key_id, run), _siblings(dir_fd, key_id, run)[1]
+    finally:
+        os.close(dir_fd)
+
+
+def read_key(path: Path, key_id: str) -> tuple[list[Record], list[str]]:
+    """The runs of a key that can be read, oldest first, and what could not be.
+
+    Takes no lock and changes nothing; for showing, where damage stays visible
+    and does not hide a healthy run. Not for deciding that a new run may start.
+    """
+    dir_fd = _open_directory(path, create=False)
+    if dir_fd is None:
+        return [], []
+    try:
+        records, problems = _siblings(dir_fd, key_id, None)
+        return sorted(records, key=lambda r: r.run), problems
+    finally:
+        os.close(dir_fd)
 
 
 def read_all(path: Path) -> tuple[list[Record], list[str]]:
@@ -230,6 +334,14 @@ class Ledger:
 
     def runs(self, key_id: str) -> list[Record]:
         return [record for record, _ in _runs(self._fd, key_id)]
+
+    def run(self, key_id: str, run: int) -> Record:
+        """Exactly this run, read alone (see :func:`_exact`)."""
+        return _exact(self._fd, key_id, run)
+
+    def siblings(self, key_id: str, run: int) -> tuple[list[Record], list[str]]:
+        """The other runs of the key that can be read, and the problems."""
+        return _siblings(self._fd, key_id, run)
 
     def everything(self) -> tuple[list[Record], list[str]]:
         """Every readable record of every key, and what could not be read."""

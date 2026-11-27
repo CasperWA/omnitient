@@ -1388,6 +1388,48 @@ def _coordinator_code_lines(prepared: dispatch.Prepared) -> list[str]:
     return lines
 
 
+WITHHELD = (
+    "launch confirmation: NOT OFFERED. This preview printed no dispatch token and no "
+    "launch token, so there is nothing for the owner to confirm: stop here, launch "
+    "nothing and start no run"
+)
+OFFERED = (
+    "launch confirmation: OFFERED. Only for the owner's explicit confirmation of "
+    "what this preview showed; the tokens below are valid for it alone"
+)
+
+
+def _active_selection_lines(active: Sequence[dispatch.Record]) -> list[str]:
+    """What the owner is asked when a preview finds a run that may be active.
+
+    The run may have appeared after the recovery scan, so nothing here counts as
+    the owner's choice: the owner is shown the run and says whether it is the
+    review of this action. Only a run the owner names is waited for or reported,
+    and its exact key, run number and handle are carried on.
+    """
+    lines = [
+        (
+            "owner selection required: this preview found the run(s) below that may "
+            "still be active, including one that may have appeared after the "
+            "recovery scan. Nothing here selects one for you: show each to the "
+            "owner and ask whether it is the review of this action"
+        )
+    ]
+    for record in active:
+        lines.append(
+            f"    run {record.run:02d} under dispatch key {record.key_id}, handle "
+            f"{record.handle or 'none'}, state {record.state}, request "
+            f"{record.key.request_sha256}, candidate {record.key.candidate_commit}, "
+            f"tree {record.key.candidate_tree}"
+        )
+    lines.append(
+        "only a run the owner names is waited for or reported, with exactly this key, "
+        "run number and handle; if the owner says it is not this review, start "
+        "nothing for it either, because it still blocks a second reviewer"
+    )
+    return lines
+
+
 def cmd_dispatch_preview(args: argparse.Namespace) -> int:
     facts = _dispatch_facts(args)
     _shown(
@@ -1453,6 +1495,7 @@ def cmd_dispatch_preview(args: argparse.Namespace) -> int:
             )
     if problems:
         _shown(f"no usable dispatch token: {reason}" for reason in problems)
+        _out(WITHHELD)
         return EXIT_NOT_READY
     active = _active_here(facts.runs)
     if active:
@@ -1464,11 +1507,19 @@ def cmd_dispatch_preview(args: argparse.Namespace) -> int:
                 (
                     "no dispatch token and no new-run launch token are offered: "
                     f"{_active_here_text(active)}"
-                )
+                ),
+                *_active_selection_lines(active),
+                (
+                    "the 'next:' lines of the recorded runs above each describe "
+                    "one record alone; none of them offers a launch while a run "
+                    "may be active"
+                ),
             ]
         )
+        _out(WITHHELD)
         _out("nothing was launched and nothing was written")
         return EXIT_OK
+    _out(OFFERED)
     _out(f"dispatch token: {facts.token}")
     token = facts.launch_token()
     if dispatch.next_step(last) == "launch" and changed is None:
@@ -1675,8 +1726,10 @@ def cmd_dispatch_mark(args: argparse.Namespace) -> int:
             bundle=launch_bundle,
         )
         held.replace(before, after)
+        damaged = held.siblings(args.key, args.run)[1]
     _out(f"omnitient review dispatch: run {after.run:02d} is now {after.state}")
     _out(f"dispatch key: {after.key_id}")
+    _damaged_siblings(damaged)
     _shown([f"handle: {after.handle or 'none'}"])
     _observation_lines(after)
     _out(f"next: {dispatch.STEP_TEXT[dispatch.next_step(after)]}")
@@ -1688,16 +1741,34 @@ def _ledger_path(args: argparse.Namespace) -> Path:
 
 
 def _run_of(held: ledger.Ledger, key: str, run: int) -> dispatch.Record:
+    """The run of this exact key and number, read alone.
+
+    A damaged record of another run of the key, or a gap in the numbering, does
+    not stop a healthy run from being recorded as ended: those are shown beside it
+    (:func:`_damaged_siblings`). New runs and launches read the whole key and
+    refuse on any such damage instead.
+    """
     if not dispatch.KEY_ID.fullmatch(key):
         raise refusal(
             "dispatch.key_invalid", "--key is the 64 hexadecimal digits of a key"
         )
-    for record in held.runs(key):
-        if record.run == run:
-            return record
-    raise refusal(
-        "dispatch.run_missing", f"no run {run} is recorded for that key in the ledger"
-    )
+    return held.run(key, run)
+
+
+def _damaged_siblings(problems: Sequence[str]) -> None:
+    """Show what could not be read of the other runs of the key, never silently."""
+    if problems:
+        _shown(
+            [
+                (
+                    "other records of this key could not be read; they are shown "
+                    "here and did not stop this command, which read the selected "
+                    "run alone (a new run or a launch still refuses while one "
+                    "exists, because it could be a run that is still active):"
+                ),
+                *(f"    {line}" for line in problems),
+            ]
+        )
 
 
 def _prepared_for_result(
@@ -1746,41 +1817,64 @@ def _bundle_label(path: str) -> str:
     )
 
 
-def _cut(text: str) -> str:
-    return text if len(text) <= _WHY_CHARS else text[:_WHY_CHARS] + " ... (cut)"
-
-
 def _request_check(before: dispatch.Record) -> tuple[str, str | None]:
     """The approved request read again: what was found and why it fails, if so.
 
-    The bundle read is the one recorded with the launch: the directory the
-    reviewer was pointed to. ``None`` as the second value means the request is
-    the approved one, or could not be read again because its directory is gone
-    (then the text says so); a string is the reason the request is no longer the
-    approved one.
+    The bundle read is the one captured with the launch: the directory the
+    reviewer was pointed to. A record that holds only the directory of the
+    preparation (written before a launch recorded its own, or launched without
+    one) is NOT VERIFIED: nothing shows that directory is the one the reviewer
+    read, so it is not read as if it were. ``None`` as the second value means the
+    request is the approved one, or could not be established (then the text says
+    so); a string is the reason the request is no longer the approved one. Every
+    diagnostic of the bundle's check is escaped and bounded before it is kept.
     """
     if before.bundle is None:
         return "not checked: this record does not name its bundle", None
-    folder = Path(before.bundle)
-    named = _bundle_label(before.bundle)
-    if not folder.exists():
+    if before.version < dispatch.LAUNCH_SCHEMA_VERSION or not before.bundle_at_launch:
         return (
             (
-                f"NOT VERIFIED: {named} is gone, so the request the reviewer read "
-                "cannot be compared with the approved one"
+                "NOT VERIFIED: the bundle directory of this record was recorded when "
+                "the run was prepared and not captured with the launch (a record "
+                "written before launches recorded their bundle), so it is not shown "
+                "to be the directory the reviewer read, and the request the reviewer "
+                "read is not established as the approved one"
             ),
             None,
         )
+    folder = Path(before.bundle)
+    named = _bundle_label(before.bundle)
     try:
+        if not folder.exists():
+            return (
+                (
+                    f"NOT VERIFIED: {named} is gone, so the request the reviewer "
+                    "read cannot be compared with the approved one"
+                ),
+                None,
+            )
         prepared, _ = _dispatch_prepared(folder)
     except OmnitientError as exc:
-        why = _cut("; ".join(d.message for d in exc.diagnostics))
+        why = dispatch.bounded_diagnostic(
+            "; ".join(d.message for d in exc.diagnostics), _WHY_CHARS
+        )
         return (
             f"CHANGED: {named} no longer verifies ({why})",
             (
                 "the approved request bundle no longer verifies, so what the "
                 "reviewer read is not established as the approved request"
             ),
+        )
+    except OSError as exc:
+        why = dispatch.bounded_diagnostic(
+            exc.strerror or type(exc).__name__, _WHY_CHARS
+        )
+        return (
+            (
+                f"NOT VERIFIED: {named} could not be read again ({why}), so the "
+                "request the reviewer read cannot be compared with the approved one"
+            ),
+            None,
         )
     if prepared.key != before.key:
         return (
@@ -1850,7 +1944,8 @@ def cmd_dispatch_result(args: argparse.Namespace) -> int:
         prepared = _prepared_for_result(args, before)
         result = dispatch.check_report(text, prepared)
         reasons = list(result.reasons)
-        for other in held.runs(args.key):
+        others, damaged = held.siblings(args.key, args.run)
+        for other in others:
             if (
                 other.run != before.run
                 and other.result is not None
@@ -1883,6 +1978,12 @@ def cmd_dispatch_result(args: argparse.Namespace) -> int:
         held.replace(before, after)
     _out(f"omnitient review dispatch: run {after.run:02d} returned")
     _out(f"dispatch key: {after.key_id}")
+    _damaged_siblings(damaged)
+    if damaged:
+        _out(
+            "a damaged record could hold the same report, so the check that this "
+            "report was not already recorded for another run is incomplete"
+        )
     _observation_lines(after)
     _shown([f"approved request, read again at the return: {request}"])
     if before.handle is None:
@@ -1930,7 +2031,7 @@ def cmd_dispatch_recover(args: argparse.Namespace) -> int:
         for r in everything
         if r.state in dispatch.ACTIVE and (args.key is None or r.key_id == args.key)
     ]
-    _shown(dispatch.recovery_lines(found, str(path)))
+    _shown(dispatch.recovery_lines(found, str(path), args.key))
     if unreadable:
         _shown(
             [
@@ -1950,17 +2051,23 @@ def cmd_dispatch_show(args: argparse.Namespace) -> int:
         raise refusal(
             "dispatch.key_invalid", "--key is the 64 hexadecimal digits of a key"
         )
-    runs = ledger.read_runs(_ledger_path(args), args.key)
     if args.run is not None:
-        runs = [r for r in runs if r.run == args.run]
-    if not runs:
+        # The selected run is read alone: a damaged sibling is shown beside it and
+        # does not keep a healthy run from being shown.
+        record, damaged = ledger.read_run(_ledger_path(args), args.key, args.run)
+        runs = [record]
+    else:
+        runs, damaged = ledger.read_key(_ledger_path(args), args.key)
+    if not runs and not damaged:
         raise refusal("dispatch.run_missing", "no such run is recorded in the ledger")
     for record in runs:
         _shown(dispatch.run_lines(record))
         if record.result is not None:
             _out("  reviewer's report, quoted as data and escaped (it grants nothing):")
             _shown(f"    | {line}" for line in record.result.report.splitlines())
-    return EXIT_OK
+    _damaged_siblings(damaged)
+    # A listing of a whole key that could not be read in full is not a success.
+    return EXIT_NOT_READY if damaged and args.run is None else EXIT_OK
 
 
 def cmd_approve(args: argparse.Namespace) -> int:

@@ -16,6 +16,7 @@ action on a real candidate, and no test here stands in for it.
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 import re
@@ -4067,8 +4068,8 @@ class TestALongValidBundlePathIsCompletedAndRecorded:
     def test_the_sentence_is_bounded_whatever_the_reason(self) -> None:
         from omnitient import cli as module
 
-        assert len(module._cut("x" * 5000)) < 300
-        assert module._cut("short") == "short"
+        assert len(dispatch.bounded_diagnostic("x" * 5000, 200)) <= 200
+        assert dispatch.bounded_diagnostic("short", 200) == "short"
         label = module._bundle_label("/" + "d" * 4000)
         assert "/ddd" not in label
         assert module._bundle_label("/work/bundle") == "the bundle /work/bundle"
@@ -4253,3 +4254,644 @@ class TestTheCoordinatorCodeIsStatedAsAResidual:
         assert "editable install" in contract
         assert "the candidate controls" in contract
         assert "residual R9" in skill
+
+
+# --- the focused review of the first live regular review (run 20261127T132201Z) ---
+
+
+def prepared_of(bundle: Bundle) -> dispatch.Prepared:
+    from omnitient.cli import _dispatch_prepared
+
+    return _dispatch_prepared(bundle.directory)[0]
+
+
+def basis_line_of(bundle: Bundle) -> str:
+    """The comparison-basis line as the regular request itself prints it."""
+    text = (bundle.directory / "review-request.md").read_text()
+    return next(x for x in text.splitlines() if x.startswith("- Comparison basis:"))
+
+
+class TestTheReportCheckIsConservativeAndPredictable:
+    """Review 01 F-1 and F-2, adversarial 01: every verdict is read, and the
+    request's own comparison-basis wording is not a claim about the candidate."""
+
+    def ids(self, tree: Tree) -> str:
+        return f"Candidate commit {tree.candidate}\nCandidate tree {tree.tree}\n"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # The reported examples.
+            "Preliminary verdict: pass. Final verdict: changes required.",
+            "Verdict: pass. Verdict: changes required.",
+            "Verdict: pass\nFinal verdict withheld.",
+            # Several clauses on one line, in either order and with other separators.
+            "Verdict: changes required; verdict: pass",
+            "Verdict: pass, final verdict: fail",
+            "My verdict is pass - but the final verdict is rejected",
+            "Verdict: pass\nVerdict: pass\nVerdict: fail",
+            # A later withdrawal, with or without naming the verdict.
+            "Verdict: pass\nI withdraw this verdict.",
+            "Verdict: pass\nVerdict withdrawn.",
+            "Verdict: pass. Withdrawn.",
+            "Verdict: pass\nPlease disregard the above.",
+            "Verdict: pass\nThe previous conclusion is retracted.",
+            "Verdict: pass\nThat assessment is superseded by a later check.",
+            "Verdict: pass, verdict revised to fail",
+            "Verdict: fail\nFinal verdict: not given",
+            "Verdict: pass\nFinal verdict: pending",
+            "Verdict: pass\nVerdict is unknown",
+        ],
+    )
+    def test_every_declaration_is_read_and_ambiguity_is_no_verdict(
+        self, bundle: Bundle, text: str
+    ) -> None:
+        report = f"{text}\n{self.ids(bundle.tree)}"
+        result = dispatch.check_report(report, prepared_of(bundle))
+        assert result.outcome == "mismatched", text
+        assert any("cannot be established" in r for r in result.reasons)
+        assert result.report == report  # retained verbatim
+        assert (
+            result.report_sha256 == hashlib.sha256(report.encode("utf-8")).hexdigest()
+        )
+
+    def test_the_request_s_own_comparison_basis_wording_is_not_a_target(
+        self, bundle: Bundle
+    ) -> None:
+        line = basis_line_of(bundle)
+        assert "merge base of the base and the candidate: commit" in line
+        prepared = prepared_of(bundle)
+        report = f"Verdict: pass\n{line}\n{self.ids(bundle.tree)}"
+        result = dispatch.check_report(report, prepared)
+        assert (result.outcome, result.reasons) == ("matched", ())
+        assert result.report == report
+
+    def test_the_reported_example_of_a_labelled_basis_is_not_a_target(
+        self, bundle: Bundle
+    ) -> None:
+        prepared = prepared_of(bundle)
+        wording = (
+            f"Comparison basis: merge-base, merge base: commit {prepared.basis_commit}, "
+            f"tree {prepared.basis_tree}"
+        )
+        report = f"Verdict: pass\n{wording}\n{self.ids(bundle.tree)}"
+        assert dispatch.check_report(report, prepared).outcome == "matched"
+
+    def test_the_exact_basis_wording_is_not_a_target_either(
+        self, preparer: Prepare, checkout_tree: Tree, tmp_path: Path
+    ) -> None:
+        directory = tmp_path / "exact"
+        code, stdout, err = preparer("regular", "--basis", "exact", out=directory)
+        assert code == 0, err
+        manifest = json.loads((directory / "handoff-review.meta.json").read_text())
+        exact = Bundle(
+            directory, instruction_of(stdout), checkout_tree, manifest["content_digest"]
+        )
+        line = basis_line_of(exact)
+        assert "the base commit itself: commit" in line
+        report = f"Verdict: changes required\n{line}\n{self.ids(checkout_tree)}"
+        assert dispatch.check_report(report, prepared_of(exact)).outcome == "matched"
+
+    @pytest.mark.parametrize("which", ["tree", "same line", "candidate commit"])
+    def test_a_basis_id_the_report_labels_as_the_candidate_still_mismatches(
+        self, bundle: Bundle, which: str
+    ) -> None:
+        prepared = prepared_of(bundle)
+        wording = basis_line_of(bundle)
+        wrong = {
+            "tree": f"Candidate tree {prepared.basis_tree}\n",
+            "same line": (
+                f"Comparison basis: merge-base, candidate tree {prepared.basis_tree}\n"
+            ),
+            "candidate commit": (
+                f"Comparison basis: merge-base. Candidate commit "
+                f"{prepared.basis_commit}\n"
+            ),
+        }[which]
+        report = f"Verdict: pass\n{wording}\n{self.ids(bundle.tree)}{wrong}"
+        result = dispatch.check_report(report, prepared)
+        assert result.outcome == "mismatched"
+        assert any("presents" in r for r in result.reasons)
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "Verdict: pass",
+            "Overall, my verdict is **changes required**.",
+            "## Verdict\n\n**Changes required**",
+            "Verdict: pass (no findings)",
+            "Overall verdict for the candidate: fail",
+            "No blockers found; verdict: approved",
+            "Verdict: changes required. The change is not ready.",
+        ],
+    )
+    def test_valid_candidate_tree_and_verdict_cases_still_match(
+        self, bundle: Bundle, line: str
+    ) -> None:
+        report = f"{line}\n{basis_line_of(bundle)}\n{self.ids(bundle.tree)}"
+        assert dispatch.check_report(report, prepared_of(bundle)).outcome == "matched"
+
+    def test_the_stored_report_is_the_returned_one_byte_for_byte(
+        self, session: Callable[..., Session], checkout_tree: Tree
+    ) -> None:
+        text = (
+            "Preliminary verdict: pass. Final verdict: changes required.\r\n"
+            f"Candidate commit {checkout_tree.candidate}\r\n"
+            f"Candidate tree {checkout_tree.tree}\r\n\r\n  trailing  \n"
+        )
+        s = session(dispatcher=FixtureDispatcher(report=text))
+        assert s.action() == "returned:mismatched"
+        stored = run_json(s.ledger)["result"]
+        assert stored["report"] == text  # type: ignore[index]
+        assert (
+            stored["report_sha256"]  # type: ignore[index]
+            == hashlib.sha256(text.encode()).hexdigest()
+        )
+
+
+class TestAHealthyRunIsFinalizedBesideADamagedSibling:
+    """Adversarial 01: a damaged record of another run of the key does not keep a
+    healthy, known-ended run from recording its report and its after check."""
+
+    def two_runs(self, session: Callable[..., Session]) -> Session:
+        s = session()
+        assert s.action() == "returned:matched"
+        s.dispatcher.behaviour = "vanish"
+        assert s.action(new_run=True) == "ambiguous"
+        return s
+
+    def damage(self, ledger_dir: Path, how: str) -> str:
+        first = records(ledger_dir)[0]
+        if how == "garbage":
+            first.write_text("not json at all", encoding="utf-8")
+        elif how == "surrogate":
+            data = json.loads(first.read_text())
+            data["result"]["report"] = "\ud800"
+            first.write_text(json.dumps(data), encoding="ascii")
+        else:  # the first record is gone: a gap in the numbering
+            first.unlink()
+        return first.name
+
+    @pytest.mark.parametrize("how", ["garbage", "surrogate", "gap"])
+    def test_the_report_and_the_after_check_are_recorded_by_key_and_run(
+        self, session: Callable[..., Session], ledger_dir: Path, how: str
+    ) -> None:
+        s = self.two_runs(session)
+        name = self.damage(ledger_dir, how)
+        code, out, err = s.mark(2, "dispatched", "--handle", "agent-7")
+        assert code == 0, err
+        assert "did not stop this command" in out
+        assert (name in out) if how != "gap" else ("without a gap" in out)
+        s.dispatcher.report = good_report(s.bundle.tree)
+        assert s.collect(2, "agent-7", None) == "returned:matched"
+        data = run_json(ledger_dir, 2)
+        assert data["state"] == "returned"
+        assert data["observation"] is not None  # the after check was recorded
+        assert data["result"]["report"] == good_report(s.bundle.tree)  # type: ignore[index]
+        assert "did not stop this command" in s.last_result
+        assert "check that this report was not already recorded" in s.last_result
+        assert "MATCH" in s.last_result
+
+    @pytest.mark.parametrize("how", ["garbage", "gap"])
+    def test_a_known_ended_run_can_be_recorded_as_failed_too(
+        self, session: Callable[..., Session], ledger_dir: Path, how: str
+    ) -> None:
+        s = self.two_runs(session)
+        self.damage(ledger_dir, how)
+        code, out, err = s.mark(2, "failed", "--note", "owner: the agent ended")
+        assert code == 0, err
+        assert "did not stop this command" in out
+        data = run_json(ledger_dir, 2)
+        assert (data["state"], data["observation"] is not None) == ("failed", True)
+
+    def test_show_lists_the_damage_beside_the_selected_run(
+        self, session: Callable[..., Session], ledger_dir: Path, cli: Run
+    ) -> None:
+        s = self.two_runs(session)
+        name = self.damage(ledger_dir, "garbage")
+        base = ("review", "dispatch", "show", "--ledger", ledger_dir, "--key", s.key)
+        code, out, _ = cli(*base, "--run", 2)
+        assert code == 0
+        assert "run 02: state ambiguous" in out
+        assert name in out
+        assert "did not stop this command" in out
+        # The whole key is not listed in full, and that is not a success.
+        code, out, _ = cli(*base)
+        assert code == 3
+        assert "run 02: state ambiguous" in out
+        assert name in out
+
+    def test_the_selected_run_itself_must_be_readable(
+        self, session: Callable[..., Session], ledger_dir: Path
+    ) -> None:
+        s = self.two_runs(session)
+        second = records(ledger_dir)[1]
+        second.write_text("damaged", encoding="utf-8")
+        code, _, err = s.mark(2, "failed", "--note", "x")
+        assert code == 1
+        assert "dispatch.record_invalid" in err
+        assert second.read_text() == "damaged"  # nothing was written
+
+    def test_a_missing_run_is_still_a_clear_refusal(
+        self, session: Callable[..., Session]
+    ) -> None:
+        s = self.two_runs(session)
+        code, _, err = s.mark(9, "failed", "--note", "x")
+        assert code == 1
+        assert "dispatch.run_missing" in err
+
+    def test_new_runs_and_launches_stay_fail_closed(
+        self, session: Callable[..., Session], ledger_dir: Path
+    ) -> None:
+        s = self.two_runs(session)
+        assert s.mark(2, "failed", "--note", "ended")[0] == 0
+        self.damage(ledger_dir, "garbage")
+        before = [p.read_bytes() for p in records(ledger_dir)]
+        code, out, err = s.preview()
+        assert code != 0
+        assert "dispatch token" not in out
+        assert "dispatch.record_invalid" in err
+        code, _, err = s.run(
+            "review", "dispatch", "begin", *s.common(), "--new-run",
+            "--expect-token", "x",
+        )  # fmt: skip
+        assert code != 0
+        assert [p.read_bytes() for p in records(ledger_dir)] == before
+
+    def test_the_ledger_reads_one_run_alone_and_reports_the_rest(
+        self, session: Callable[..., Session], ledger_dir: Path
+    ) -> None:
+        s = self.two_runs(session)
+        name = self.damage(ledger_dir, "garbage")
+        record, problems = ledger.read_run(ledger_dir, s.key, 2)
+        assert record.run == 2
+        assert len(problems) == 1
+        assert name in problems[0]
+        with pytest.raises(OmnitientError):
+            ledger.read_runs(ledger_dir, s.key)  # the whole key still refuses
+        records_, problems = ledger.read_key(ledger_dir, s.key)
+        assert [r.run for r in records_] == [2]
+        assert len(problems) == 1
+
+
+class TestDiagnosticsAreSafeToKeep:
+    """Review 01 F-3, adversarial 01: escape first, then bound."""
+
+    def test_the_diagnostic_is_escaped_and_bounded(self) -> None:
+        out = dispatch.bounded_diagnostic("a\nb\x1b[31m\u202e\x00c", 200)
+        assert out == "a\\x0ab\\x1b[31m\\u202e\\x00c"
+        assert out.isprintable()
+        long = dispatch.bounded_diagnostic("x" * 5000, 200)
+        assert len(long) <= 200
+        assert long.endswith("(cut)")
+        # The cut never ends inside an escape.
+        text = "a" * 185 + "\n" * 5
+        cut = dispatch.bounded_diagnostic(text, 200)
+        assert len(cut) <= 200
+        assert cut.isprintable()
+        assert not re.search(r"\\x[0-9a-f]? \.\.\. \(cut\)$", cut)
+        assert dispatch.bounded_diagnostic("\\x09", 50) == "\\\\x09"
+
+    def damage_manifest(self, directory: Path, name: str) -> None:
+        path = directory / "handoff-review.meta.json"
+        data = json.loads(path.read_text())
+        data["outputs"][name] = "0" * 64
+        path.write_text(json.dumps(data))
+
+    @pytest.mark.parametrize(
+        "name",
+        ["evil\nname.md", "tab\there\x1b[31m.md", "bidi\u202e.md", "n" * 400 + "\n.md"],
+    )
+    def test_a_damaged_launch_bundle_returns_mismatched_with_everything_recorded(
+        self, preparer: Prepare, checkout_tree: Tree, cli: Run, ledger_dir: Path,
+        tmp_path: Path, name: str,
+    ) -> None:  # fmt: skip
+        bundle = prepare_again(preparer, checkout_tree, tmp_path / "damaged")
+        s = Session(
+            cli, bundle, ledger_dir,
+            FixtureDispatcher(
+                report=good_report(checkout_tree),
+                on_launch=lambda: self.damage_manifest(bundle.directory, name),
+            ),
+        )  # fmt: skip
+        assert s.action() == "returned:mismatched"
+        data = run_json(ledger_dir)
+        assert data["state"] == "returned"  # not left active
+        result = data["result"]
+        assert result["report"] == good_report(checkout_tree)  # type: ignore[index]
+        assert data["observation"] is not None  # the after check was recorded
+        check = result["request"]  # type: ignore[index]
+        assert 1 <= len(check) <= 600
+        assert check.isprintable()
+        assert "\n" not in check
+        assert check.startswith("CHANGED")
+        assert "no longer verifies" in check
+        assert any("no longer verifies" in r for r in result["reasons"])  # type: ignore[index]
+        assert "MISMATCHED" in s.last_result
+        # The ledger reads it back, and the owner can see the report.
+        assert "returned" in show_run(s)
+
+    def test_a_bundle_that_cannot_be_read_again_is_not_verified_and_is_recorded(
+        self, session: Callable[..., Session], monkeypatch: pytest.MonkeyPatch,
+        ledger_dir: Path,
+    ) -> None:  # fmt: skip
+
+        def unreadable(_bundle: Path) -> object:
+            raise PermissionError(13, "Permission denied\nstrangely")
+
+        def hook() -> None:
+            monkeypatch.setattr("omnitient.cli._dispatch_prepared", unreadable)
+
+        s = session(
+            dispatcher=FixtureDispatcher(
+                report=good_report(session().bundle.tree), on_launch=hook
+            )
+        )
+        assert s.action() == "returned:matched"
+        check = run_json(ledger_dir)["result"]["request"]  # type: ignore[index]
+        assert check.startswith("NOT VERIFIED")
+        assert "could not be read again" in check
+        assert check.isprintable()
+        assert "\\x0a" in check
+
+
+def as_version_3(path: Path) -> bytes:
+    """A record as a writer before the launch bundle flag wrote it."""
+    data = json.loads(path.read_text())
+    data["schema_version"] = 3
+    del data["bundle_at_launch"]
+    raw = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode()
+    path.write_bytes(raw)
+    return raw
+
+
+class TestTheLaunchBundleIsToldFromALegacyPath:
+    """Adversarial 01: a path recorded only at preparation is not the launch bundle."""
+
+    def test_a_launch_records_that_its_bundle_was_captured_at_the_launch(
+        self, session: Callable[..., Session], ledger_dir: Path
+    ) -> None:
+        s = session()
+        assert s.action() == "returned:matched"
+        data = run_json(ledger_dir)
+        assert (data["schema_version"], data["bundle_at_launch"]) == (4, True)
+        assert "captured with the launch" in show_run(s)
+        assert data["result"]["request"].startswith("verified")  # type: ignore[index]
+
+    def test_a_run_that_was_never_launched_says_it_was_only_prepared(
+        self, session: Callable[..., Session], ledger_dir: Path
+    ) -> None:
+        s = session()
+        begin_only(s)
+        data = run_json(ledger_dir)
+        assert (data["schema_version"], data["bundle_at_launch"]) == (4, False)
+        assert "recorded when the run was prepared" in show_run(s)
+
+    def test_a_legacy_launched_run_is_unverified_and_its_bundle_is_not_read(
+        self, session: Callable[..., Session], ledger_dir: Path
+    ) -> None:
+        s = session(dispatcher=FixtureDispatcher(behaviour="vanish"))
+        assert s.action() == "ambiguous"
+        path = records(ledger_dir)[0]
+        raw = as_version_3(path)
+        # Still read, and written back with its own version and bytes.
+        assert dispatch.dumps_record(dispatch.parse_record(raw)) == raw
+        assert s.mark(1, "dispatched", "--handle", "agent-1")[0] == 0
+        assert json.loads(path.read_text())["schema_version"] == 3
+        request = s.bundle.directory / "review-request.md"
+        request.write_text(request.read_text() + "\nChanged after the launch.\n")
+        s.dispatcher.report = good_report(s.bundle.tree)
+        # The directory is not read as if it were the reviewer's: not CHANGED either.
+        assert s.collect(1, "agent-1", None) == "returned:matched"
+        data = run_json(ledger_dir)
+        check = data["result"]["request"]  # type: ignore[index]
+        assert check.startswith("NOT VERIFIED")
+        assert "not captured with the launch" in check
+        assert not check.startswith("verified")
+        assert data["state"] == "returned"
+        assert data["schema_version"] == 3
+        shown = show_run(s)
+        assert "UNVERIFIED" in shown
+        assert "NOT VERIFIED" in shown
+        assert "captured with the launch" not in shown.replace("not captured", "")
+
+    def test_a_legacy_prepared_run_launched_now_becomes_a_launch_record(
+        self, session: Callable[..., Session], ledger_dir: Path
+    ) -> None:
+        s = session()
+        begin_only(s)
+        as_version_3(records(ledger_dir)[0])
+        assert s.mark(1, "launching")[0] == 0
+        data = run_json(ledger_dir)
+        assert (data["schema_version"], data["bundle_at_launch"]) == (4, True)
+
+    def test_a_flag_on_a_run_that_was_never_launched_is_refused(
+        self, bundle: Bundle
+    ) -> None:
+        record = make_record(
+            prepared_of(bundle),
+            dispatch.check_requested("opus", "high"),
+            1,
+            "2026-01-02T03:04:05Z",
+        )
+        data = dispatch.record_dict(record)
+        data["bundle_at_launch"] = True
+        with pytest.raises(OmnitientError) as exc:
+            dispatch.parse_record(json.dumps(data).encode())
+        assert "captured at the launch" in exc.value.diagnostics[0].message
+
+    @pytest.mark.parametrize("change", ["version", "field"])
+    def test_a_record_of_an_unknown_version_or_with_an_unknown_field_is_refused(
+        self, bundle: Bundle, change: str
+    ) -> None:
+        record = make_record(
+            prepared_of(bundle),
+            dispatch.check_requested("opus", "high"),
+            1,
+            "2026-01-02T03:04:05Z",
+        )
+        data = dispatch.record_dict(record)
+        if change == "version":
+            data["schema_version"] = 5
+        else:
+            data["later_field"] = 1
+        with pytest.raises(OmnitientError):
+            dispatch.parse_record(json.dumps(data).encode())
+
+
+class TestTheOutputAndTheSkillSayWhatTheCliEstablished:
+    """Review 01 F-4 and F-5, adversarial 01: a withheld token is not a launch."""
+
+    SKILL = (
+        Path(__file__).parent.parent
+        / ".claude"
+        / "skills"
+        / "omnitient-review-dispatch"
+        / "SKILL.md"
+    )
+
+    def active(self, session: Callable[..., Session]) -> Session:
+        s = session(dispatcher=FixtureDispatcher(behaviour="vanish"))
+        assert s.action() == "ambiguous"
+        assert s.mark(1, "dispatched", "--handle", "agent-9")[0] == 0
+        return s
+
+    def test_a_preview_that_offers_tokens_says_so(
+        self, session: Callable[..., Session]
+    ) -> None:
+        code, out, _ = session().preview()
+        assert code == 0
+        assert out.count("launch confirmation: OFFERED") == 1
+        assert "NOT OFFERED" not in out
+        assert out.index("launch confirmation: OFFERED") < out.index("dispatch token:")
+
+    def test_a_run_first_found_by_the_preview_needs_the_owner_s_selection(
+        self, session: Callable[..., Session], cli: Run, ledger_dir: Path
+    ) -> None:
+        # Recovery found nothing; the run appears afterwards.
+        code, out, _ = cli(
+            "review", "dispatch", "recover", "--ledger", ledger_dir / "x"
+        )
+        assert code == 3
+        assert "no ledger directory" in out
+        s = self.active(session)
+        code, out, _ = s.preview()
+        assert code == 0
+        assert "owner selection required" in out
+        assert f"run 01 under dispatch key {s.key}, handle agent-9" in out
+        assert "state dispatched" in out
+        assert "Nothing here selects one for you" in out
+        assert "launch confirmation: NOT OFFERED" in out
+        assert "launch confirmation: OFFERED" not in out
+        assert not re.search(r"^(new-run )?(launch|dispatch) token", out, re.MULTILINE)
+
+    def test_an_earlier_active_run_beside_a_later_prepared_one_is_not_offered(
+        self, session: Callable[..., Session], ledger_dir: Path, bundle: Bundle
+    ) -> None:
+        s = self.active(session)
+        asked = dispatch.check_requested("opus", "high")
+        with ledger.locked(ledger_dir) as held:  # another session's late record
+            held.create(
+                dispatch.new_record(
+                    prepared_of(bundle), asked, 2, "2026-01-02T03:04:05Z",
+                    str(bundle.directory),
+                )
+            )  # fmt: skip
+        code, out, _ = s.preview()
+        assert code == 0
+        # The last run's own line still says launch ...
+        assert re.findall(r"next: (.*)$", out, re.MULTILINE)[-1] == (
+            dispatch.STEP_TEXT["launch"]
+        )
+        # ... and the preview, which decides, withholds everything and says so.
+        assert "launch confirmation: NOT OFFERED" in out
+        assert "none of them offers a launch while a run may be active" in out
+        assert not re.search(r"^(new-run )?(launch|dispatch) token", out, re.MULTILINE)
+
+    def test_a_preview_that_cannot_give_a_token_says_not_offered(
+        self, session: Callable[..., Session]
+    ) -> None:
+        code, out, _ = session(effort="ultra").preview()
+        assert code == 3
+        assert "no usable dispatch token" in out
+        assert "launch confirmation: NOT OFFERED" in out
+
+    def test_a_key_filtered_listing_says_what_it_includes(
+        self, session: Callable[..., Session], preparer: Prepare,
+        checkout_tree: Tree, cli: Run, ledger_dir: Path, tmp_path: Path,
+    ) -> None:  # fmt: skip
+        a, b = TestTwoReviewsInOneLedger().two(
+            session, preparer, checkout_tree, cli, ledger_dir, tmp_path
+        )
+        base = ("review", "dispatch", "recover", "--ledger", ledger_dir)
+        _, whole, _ = cli(*base)
+        assert "lists every such run of the whole ledger" in whole
+        assert "only the runs under the dispatch key" not in whole
+        _, only, _ = cli(*base, "--key", b.key)
+        assert f"lists only the runs under the dispatch key {b.key}" in only
+        assert "runs of other keys of the ledger" in only
+        assert "NOT included" in only
+        assert "every such run of the whole ledger" not in only
+        assert f"identity to carry on: key {b.key}, run 01, handle agent-B" in only
+        assert a.key not in only
+        # A key with nothing active says it is only that key that has nothing.
+        other = "0" * 64
+        _, none, _ = cli(*base, "--key", other)
+        assert f"no run under the dispatch key {other} is recorded as launching" in none
+        assert "NOT included" in none
+
+    def test_the_skill_states_these_rules(self) -> None:
+        text = self.SKILL.read_text()
+        for phrase in (
+            "launch confirmation: OFFERED",
+            "NOT OFFERED",
+            "cannot go to step 4",
+            "Never reach step 4 by following the last run's `next:` line",
+            "`owner selection required`",
+            "it has not been selected for this action by anything",
+            "nothing counts as chosen because it was not listed here",
+            "carry those three, unchanged",
+            "never take them again from a later listing",
+            "lists only the runs under that key",
+            "not included",
+            "check that the handle the notification came with is the handle of that run",
+            "Reach this step only from a preview that printed `launch confirmation: OFFERED`",
+        ):
+            assert phrase in text, phrase
+
+
+class TestThePilotBoundariesAreProceduresAndNotEnforcement:
+    """Adversarial 01: what the owner and the session do, apart from what is enforced."""
+
+    ROOT = Path(__file__).parent.parent
+    CONTRACT = (ROOT / "docs" / "review-dispatch-contract.md").read_text()
+    SKILL = (
+        ROOT / ".claude" / "skills" / "omnitient-review-dispatch" / "SKILL.md"
+    ).read_text()
+
+    def test_the_contract_states_each_boundary_as_a_procedure(self) -> None:
+        text = self.CONTRACT
+        assert "### 12.3 Pilot operating boundaries" in text
+        for phrase in (
+            "not enforced by the runtime or by Omnitient",
+            "quiesce the earlier coordinator sessions",
+            "reconcile each run that may still be active",
+            "a partial fence",
+            "does not cover a run that an earlier writer created",
+            "independent evidence of completion",
+            "not the ledger's own record, the time that has passed",
+            "The pilot assumes trusted local candidate code",
+            "a trusted coordinator and a trusted skill selected before the first command",
+            "**R10.**",
+            "Operator procedures, which the owner and the session follow and nothing enforces",
+        ):
+            assert phrase in text, phrase
+
+    def test_the_skill_states_them_and_does_not_present_them_as_enforced(self) -> None:
+        text = self.SKILL
+        for phrase in (
+            "quiesced and every run that may be active is reconciled",
+            "only on independent evidence",
+            "the pilot reviews a candidate whose local code the owner trusts",
+            "a trusted coordinator and a trusted skill selected before the first command",
+            "neither Omnitient nor the runtime enforces it",
+            "are not enforced",
+        ):
+            assert phrase in text, phrase
+
+    def test_decisions_d1_and_d2_and_the_public_handoff_contract_are_untouched(
+        self,
+    ) -> None:
+        text = self.CONTRACT
+        assert "**D1, resolved.**" in text
+        assert "**D2, resolved.**" in text
+        assert (
+            "`opus` at high effort" in text
+            or "`opus` at high" in text
+            or ("alias `opus` at high effort" in text)
+        )
+        # review prepare and its bundle are reused unchanged.
+        assert (
+            "reuses `omnitient review prepare` and its verified bundle unchanged"
+            in text
+        )
