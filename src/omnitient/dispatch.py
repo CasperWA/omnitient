@@ -27,6 +27,7 @@ data, the comparison and the wording; :mod:`omnitient.gitref` takes the snapshot
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import re
@@ -858,6 +859,7 @@ def advance(
     baseline: Snapshot | None = None,
     observation: Observation | None = None,
     bundle: str | None = None,
+    basis_tree: str | None = None,
 ) -> Record:
     """The record after one allowed transition other than ``returned``.
 
@@ -882,6 +884,7 @@ def advance(
         baseline=baseline,
         observation=observation,
         bundle=bundle,
+        basis_tree=basis_tree,
     )
 
 
@@ -897,6 +900,7 @@ def _advance(
     baseline: Snapshot | None = None,
     observation: Observation | None = None,
     bundle: str | None = None,
+    basis_tree: str | None = None,
 ) -> Record:
     """The record after one allowed transition; the earlier values are kept.
 
@@ -912,8 +916,15 @@ def _advance(
     because a resumed run may be launched from a bundle prepared again (same key,
     another directory): the request read again at the return must be the one the
     reviewer was pointed to, not another copy.
+
+    A record of version 1 or 2 holds neither a bundle nor the tree of the basis.
+    When such a run is still ``prepared`` and is launched now, ``basis_tree`` is
+    the tree of the bundle that the launch verified against the record's key, and
+    the record becomes a launch record of version 4 with that tree and the launch
+    bundle, so it is fenced from writers that predate version 4 like every run
+    this version launches (docs/review-dispatch-contract.md section 12.3).
     """
-    if bundle is not None and state != "launching":
+    if (bundle is not None or basis_tree is not None) and state != "launching":
         raise refusal(
             "dispatch.bundle_misplaced",
             "the bundle a reviewer is directed to is recorded only together with "
@@ -946,18 +957,33 @@ def _advance(
     effort = _fixed("reported effort", record.reported.effort, reported_effort)
     launch_bundle = record.bundle
     captured = record.bundle_at_launch
-    if state == "launching" and bundle is not None and record.bundle is not None:
-        # A record of an older schema holds no bundle and keeps none. One that
-        # holds the directory of its preparation takes the one the reviewer is
-        # directed to, and from then on says that it was captured at the launch.
-        launch_bundle = bundle
-        captured = True
-        version = max(version, LAUNCH_SCHEMA_VERSION)
+    kept_tree = record.basis_tree
+    if state == "launching" and bundle is not None:
+        if record.bundle is None:
+            # A record of version 1 or 2: it is promoted only with the tree of the
+            # verified bundle; without it, it keeps its version and no bundle.
+            if basis_tree is not None:
+                if not _HEX_ID.fullmatch(basis_tree):
+                    raise refusal(
+                        "dispatch.value_invalid", "the basis tree is malformed"
+                    )
+                kept_tree = basis_tree
+                launch_bundle = bundle
+                captured = True
+                version = max(version, LAUNCH_SCHEMA_VERSION)
+        else:
+            # One that holds the directory of its preparation takes the one the
+            # reviewer is directed to, and from then on says that it was captured
+            # at the launch.
+            launch_bundle = bundle
+            captured = True
+            version = max(version, LAUNCH_SCHEMA_VERSION)
     return replace(
         record,
         state=state,
         bundle=launch_bundle,
         bundle_at_launch=captured,
+        basis_tree=kept_tree,
         handle=kept,
         reported=Reported(model, effort),
         history=(*record.history, Event(state, at, _check_note(note))),
@@ -1128,9 +1154,45 @@ _NOT_PERFORMED = re.compile(
     re.IGNORECASE,
 )
 
+# How many reasons of one kind a result lists. A permitted report can repeat a
+# statement thousands of times, and every reason is kept in the record: the
+# reasons stay bounded, so a completed run always fits its record, and the count
+# of the reasons left out is stated.
+MAX_LISTED_REASONS = 20
 
+
+class _Capped:
+    """Distinct reasons in the order found, at most :data:`MAX_LISTED_REASONS`."""
+
+    def __init__(self, more: str) -> None:
+        self._more = more
+        self._seen: set[str] = set()
+        self._listed: list[str] = []
+
+    def add(self, reason: str) -> None:
+        if reason not in self._seen:
+            self._seen.add(reason)
+            if len(self._listed) < MAX_LISTED_REASONS:
+                self._listed.append(reason)
+
+    def __bool__(self) -> bool:
+        return bool(self._seen)
+
+    def items(self) -> list[str]:
+        left = len(self._seen) - len(self._listed)
+        if left:
+            return [*self._listed, f"... and {left} {self._more}, not listed"]
+        return list(self._listed)
+
+
+# What may stand between the word candidate or tree and the id it names: labels,
+# punctuation and the few words of a statement of what was reviewed ("the
+# reviewed tree was ID", "tree under review: ID", "candidate actually checked:
+# ID"). Words and separators share no character, so a long run is matched in one
+# pass.
 _DIRECTLY_NAMED = re.compile(
-    r"(?:[\s:*_`'\"()=-]|\b(?:commit|object|id|sha|sha-?1|hash|revision|is|was)\b)*"
+    r"(?:[\s:*_`'\"()=-]|\b(?:commit|object|id|sha|sha-?1|hash|revision|is|was|"
+    r"reviewed|inspected|examined|checked|actually|used|under|review)\b)*"
     r"(?<![0-9A-Za-z])(?P<id>[0-9a-f]{12,64})(?![0-9A-Za-z])",
     re.IGNORECASE,
 )
@@ -1146,37 +1208,33 @@ def _labelled(report: str, word: re.Pattern[str], full_id: str) -> bool:
     return False
 
 
-# The comparison's own wording ("Comparison basis: merge-base, merge base of the
-# base and the candidate: commit ID, tree ID", which the regular request prints
-# and a reviewer may repeat) names the basis commit and tree, and says candidate
-# only as the other end of the comparison. An id so named is the basis, not the
-# thing the report presents as the candidate.
-_BASIS_LABEL = re.compile(
-    r"\b(?:comparison[\s_-]+basis|basis|merge[\s_-]?base)\b", re.IGNORECASE
+# The comparison's own wording, as the regular request prints it and a reviewer
+# may repeat it: "Comparison basis: merge-base, merge base of the base and the
+# candidate: commit ID, tree ID", or "exact, the base commit itself" in its
+# place. It names the basis commit and tree, and says candidate only as the other
+# end of the comparison. Only that clause, word for word up to the tree's id, is
+# the basis wording: a statement of what was reviewed is never part of it, even
+# after a basis label on the same line ("Comparison basis: merge-base, reviewed
+# tree: ID", "using the comparison basis, the reviewed tree was ID").
+_GAP = r"[\s:*_`,]*"
+_BASIS_CLAUSE = re.compile(
+    rf"\b(?:comparison[\s_-]+)?basis{_GAP}"
+    rf"(?:(?:merge[\s_-]?base|exact)\b{_GAP})?"
+    r"(?:(?:merge\s+base\s+of\s+the\s+base\s+and\s+the\s+candidate|"
+    rf"the\s+base\s+commit\s+itself|merge[\s_-]?base)\b{_GAP})?"
+    r"commit\s*[:`]*\s*(?<![0-9A-Za-z])[0-9a-f]{12,64}(?![0-9A-Za-z])`?\s*,\s*"
+    r"tree\s*[:`]*\s*(?<![0-9A-Za-z])[0-9a-f]{12,64}(?![0-9A-Za-z])",
+    re.IGNORECASE,
 )
-_PHRASE_OBJECT = re.compile(
-    r"\b(?:and|with|to|from|of|between|against)\s+(?:the\s+)?$", re.IGNORECASE
-)
-_LABELLED_CANDIDATE = re.compile(r"\bcandidate\W*$", re.IGNORECASE)
-_SENTENCE_END = re.compile(r"[.;!?|]")
 
 
-def _names_the_basis(line: str, occurrence: re.Match[str], role: str) -> bool:
-    """Whether ``occurrence`` is part of the comparison-basis wording of its line.
-
-    The text before the word, back to the last sentence end, must carry a basis
-    label. For the word candidate it must also be the object of that phrase ("the
-    base and the candidate"), not a label of its own ("candidate commit ID"); for
-    the word tree it must not itself be labelled candidate ("candidate tree ID").
-    """
-    before = line[: occurrence.start()]
-    ends = list(_SENTENCE_END.finditer(before))
-    segment = before[ends[-1].end() :] if ends else before
-    if _BASIS_LABEL.search(segment) is None:
-        return False
-    if role == "candidate":
-        return _PHRASE_OBJECT.search(segment) is not None
-    return _LABELLED_CANDIDATE.search(segment) is None
+def _in_basis_clause(
+    spans: Sequence[tuple[int, int]], occurrence: re.Match[str]
+) -> bool:
+    """Whether ``occurrence`` lies inside the comparison-basis clause of its line."""
+    return any(
+        start <= occurrence.start() and occurrence.end() <= end for start, end in spans
+    )
 
 
 def _wrong_target(
@@ -1194,12 +1252,13 @@ def _wrong_target(
     basis, and not the prepared candidate, the report is about another commit,
     and the right id standing on another line does not change that. A line that
     names the base beside the candidate ("the candidate differs from ID") is not
-    this, and neither is the comparison-basis wording of the request itself
-    (:func:`_names_the_basis`), where the word only belongs to the phrase that
-    names the basis.
+    this, and neither is the comparison-basis clause the request itself prints
+    (:data:`_BASIS_CLAUSE`), where the word only belongs to the phrase that names
+    the basis. Each line is read once, and the clause is found once per line.
     """
-    found: list[str] = []
+    found = _Capped(f"further statements that present another id as the {what}")
     for line in report.splitlines():
+        spans: list[tuple[int, int]] | None = None
         for occurrence in word.finditer(line):
             named = _DIRECTLY_NAMED.match(line, occurrence.end())
             if named is None:
@@ -1208,29 +1267,35 @@ def _wrong_target(
             if right.startswith(token):
                 continue
             if any(w.startswith(token) for w in wrong):
-                if _names_the_basis(line, occurrence, what):
+                if spans is None:
+                    spans = [m.span() for m in _BASIS_CLAUSE.finditer(line)]
+                if _in_basis_clause(spans, occurrence):
                     continue
-                found.append(
+                found.add(
                     f"the report presents {token[:12]}, which is {wrong_is}, as the "
                     f"{what}, and not the prepared {what}: it may be about another "
                     "commit, and ids elsewhere in it do not change that"
                 )
-    return list(dict.fromkeys(found))
+    return found.items()
 
 
 def _verdict_lines(report: str) -> list[str]:
-    """The lines to read for verdict statements, a bare heading joined to its text."""
+    """The lines to read for verdict statements, a bare heading joined to its text.
+
+    The next line that is not blank is found by one pass from the end, so a
+    report of many bare headings is read in time proportional to its length.
+    """
     lines = report.splitlines()
-    joined: list[str] = []
-    for index, line in enumerate(lines):
-        if _HEADING_ONLY.match(line):
-            following = next(
-                (later.strip() for later in lines[index + 1 :] if later.strip()), ""
-            )
-            joined.append(f"verdict: {following}")
-        else:
-            joined.append(line)
-    return joined
+    following = [""] * len(lines)
+    after = ""
+    for index in range(len(lines) - 1, -1, -1):
+        following[index] = after
+        if lines[index].strip():
+            after = lines[index].strip()
+    return [
+        f"verdict: {following[index]}" if _HEADING_ONLY.match(line) else line
+        for index, line in enumerate(lines)
+    ]
 
 
 # What takes a statement back or puts another in its place. The narrow set is read
@@ -1265,11 +1330,75 @@ _NO_VERDICT_AFTER = re.compile(
 )
 
 
-def _clause(line: str, start: int, end: int) -> str:
-    """The clause of ``line`` that holds the span ``start`` to ``end``."""
-    left = max((m.end() for m in _CLAUSE_END.finditer(line[:start])), default=0)
-    stop = _CLAUSE_END.search(line, end)
-    return line[left : stop.start() if stop else len(line)]
+# What says, after the word verdict and in its clause, that there is none yet
+# ("the final verdict is still pending", "verdict: to be determined"). Read only
+# where the word is not followed by an outcome.
+_UNRESOLVED = re.compile(
+    r"\b(?:pending|withh[eo]ld(?:ing|s)?|withheld|open|deferred|postponed|"
+    r"undetermined|unknown|unclear|unresolved|inconclusive|tbd|outstanding|"
+    r"await(?:ed|ing|s)?|not\s+(?:yet\s+)?(?:given|reached|final|decided|"
+    r"determined|established|available|stated|made)|to\s+be\s+(?:determined|"
+    r"decided|confirmed|given))\b",
+    re.IGNORECASE,
+)
+
+
+class _Clauses:
+    """The clause boundaries of one line, found once, and what each clause holds.
+
+    Every question about a clause is answered from positions found by one scan of
+    the line, so a line with many occurrences of the word verdict is read in time
+    proportional to its length, not to its length times the occurrences.
+    """
+
+    def __init__(self, line: str) -> None:
+        self.line = line
+        cuts = list(_CLAUSE_END.finditer(line))
+        self._ends = [m.end() for m in cuts]
+        self._starts = [m.start() for m in cuts]
+        self._positive = [m.span() for m in _POSITIVE.finditer(line)]
+        self._negative = [m.span() for m in _NEGATIVE.finditer(line)]
+        outcomes = [m.start() for m in _ANY_OUTCOME.finditer(line)]
+        self._last_outcome = outcomes[-1] if outcomes else -1
+        self._facts: dict[tuple[int, int], tuple[bool, int, int]] = {}
+
+    def around(self, start: int, end: int) -> tuple[int, int]:
+        """The clause that holds the span ``start`` to ``end``."""
+        index = bisect.bisect_right(self._ends, start)
+        left = self._ends[index - 1] if index else 0
+        return left, self.stop_after(end)
+
+    def stop_after(self, position: int) -> int:
+        """Where the clause that goes on from ``position`` ends."""
+        index = bisect.bisect_left(self._starts, position)
+        return self._starts[index] if index < len(self._starts) else len(self.line)
+
+    def facts(self, clause: tuple[int, int]) -> tuple[bool, int, int]:
+        """Whether the clause revises a verdict, where its first negation ends and
+        where its last word of an unresolved verdict starts (-1 for none)."""
+        found = self._facts.get(clause)
+        if found is None:
+            left, stop = clause
+            negation = _NEGATION.search(self.line, left, stop)
+            unresolved = -1
+            for match in _UNRESOLVED.finditer(self.line, left, stop):
+                unresolved = match.start()
+            found = (
+                _WITHDRAWAL_WIDE.search(self.line, left, stop) is not None,
+                negation.end() if negation else len(self.line) + 1,
+                unresolved,
+            )
+            self._facts[clause] = found
+        return found
+
+    def outcome_after(self, position: int) -> bool:
+        return self._last_outcome >= position
+
+    def opposite_between(self, negative: bool, start: int, stop: int) -> bool:
+        """Whether an outcome opposite to the stated one lies in ``start``..``stop``."""
+        spans = self._positive if negative else self._negative
+        index = bisect.bisect_left(spans, (start, -1))
+        return index < len(spans) and spans[index][1] <= stop
 
 
 def _verdict_reasons(report: str) -> list[str]:
@@ -1277,78 +1406,85 @@ def _verdict_reasons(report: str) -> list[str]:
 
     A textual check, made on every occurrence of the word verdict in the report,
     several in one line included. A verdict is stated when the word is followed by
-    an outcome (pass, fail, approved, rejected, changes required and the like) in
-    the same clause, with no negation before the word and nothing that takes the
-    outcome back after it. An outcome word elsewhere in the line is not a
-    statement, and these are not one either: a negated or withheld verdict
-    (``verdict withheld``, ``no verdict``), a verdict withdrawn, retracted or
-    superseded by a later statement (in its own clause or in another), and
-    statements that contradict each other. In each of these cases, and whenever
-    the text is ambiguous, no verdict is established: the check says so, and the
-    report is kept and shown exactly as it was returned for the owner to read.
+    an outcome (pass, fail, approved, rejected, changes required, not ready and
+    the like) in the same clause, with no negation before the word and nothing
+    that takes the outcome back after it. A complete outcome is read before the
+    words that withhold a verdict, so ``Verdict: not ready`` is a negative verdict
+    and ``Verdict: not given`` is none. An outcome word elsewhere in the line is
+    not a statement, and these are not one either: a negated or withheld verdict
+    (``verdict withheld``, ``no verdict``, ``the final verdict is still pending``),
+    a verdict withdrawn, retracted or superseded by a later statement (in its own
+    clause or in another), and statements that contradict each other. In each of
+    these cases, and whenever the text is ambiguous, no verdict is established:
+    the check says so, and the report is kept and shown exactly as it was
+    returned for the owner to read. Each line is scanned once (:class:`_Clauses`)
+    and the reasons are bounded (:class:`_Capped`).
     """
-    stated: list[str] = []
-    problems: list[str] = []
+    stated: set[str] = set()
+    problems = _Capped("further statements about the verdict")
     for line in _verdict_lines(report):
-        shown = " ".join(line.split())[:80]
-        for word in _WORD_VERDICT.finditer(line):
-            clause_start = max(
-                (m.end() for m in _CLAUSE_END.finditer(line[: word.start()])),
-                default=0,
-            )
-            if _NEGATION.search(line[clause_start : word.start()]):
-                problems.append(
+        words = list(_WORD_VERDICT.finditer(line))
+        if not words:
+            continue
+        shown = " ".join(line[:400].split())[:80]
+        clauses = _Clauses(line)
+        for word in words:
+            clause = clauses.around(word.start(), word.end())
+            revised, negation_end, unresolved = clauses.facts(clause)
+            if negation_end <= word.start():
+                problems.add(
                     f"a line about the verdict negates or withholds it ('{shown}'), "
                     "so no verdict is established"
                 )
                 continue
-            if _WITHDRAWAL_WIDE.search(_clause(line, word.start(), word.end())):
-                problems.append(
+            if revised:
+                problems.add(
                     f"a line about the verdict withdraws, revises or replaces it "
                     f"('{shown}'), so no verdict is established"
                 )
                 continue
-            if _NO_VERDICT_AFTER.match(line, word.end()):
-                problems.append(
-                    f"a line about the verdict says it is withheld, open or not "
-                    f"given ('{shown}'), so no verdict is established"
-                )
-                continue
             statement = _STATEMENT.match(line, word.end())
             if statement is None:
-                if _ANY_OUTCOME.search(line[word.end() :]):
-                    problems.append(
+                if _NO_VERDICT_AFTER.match(line, word.end()) or (
+                    unresolved >= word.end()
+                ):
+                    problems.add(
+                        f"a line about the verdict says it is withheld, open, "
+                        f"pending or not given ('{shown}'), so no verdict is "
+                        "established"
+                    )
+                elif clauses.outcome_after(word.end()):
+                    problems.add(
                         f"a line about the verdict names an outcome only after "
                         f"other words ('{shown}'), so it is not read as a "
                         "statement of one"
                     )
                 continue
-            tail_end = _CLAUSE_END.search(line, statement.end())
-            tail = line[statement.end() : tail_end.start() if tail_end else len(line)]
+            stop = clauses.stop_after(statement.end())
             negative = _NEGATIVE.fullmatch(statement.group("outcome")) is not None
-            opposite = _POSITIVE if negative else _NEGATIVE
-            if _TAKEN_BACK.match(tail):
-                problems.append(
+            if _TAKEN_BACK.match(line, statement.end(), stop):
+                problems.add(
                     f"a line takes the outcome of its verdict back ('{shown}'), so "
                     "no verdict is established"
                 )
-            elif opposite.search(tail):
-                problems.append(
+            elif clauses.opposite_between(negative, statement.end(), stop):
+                problems.add(
                     f"a line about the verdict names opposite outcomes ('{shown}'), "
                     "so no verdict is established"
                 )
             else:
-                stated.append("negative" if negative else "positive")
-    if "positive" in stated and "negative" in stated:
-        problems.append(
+                stated.add("negative" if negative else "positive")
+    if {"positive", "negative"} <= stated:
+        problems.add(
             "the report states opposite verdicts (on different lines or in "
             "different clauses of one line), so no verdict is established"
         )
     if stated:
-        problems += _later_withdrawals(report)
+        for withdrawal in _later_withdrawals(report):
+            problems.add(withdrawal)
     if problems:
         return [
-            *dict.fromkeys(problems),
+            *problems.items(),
             (
                 "the verdict cannot be established from the text; the report is "
                 "kept exactly as returned, and what it concludes is for the owner "
@@ -1378,7 +1514,7 @@ def _later_withdrawals(report: str) -> list[str]:
             if _WITHDRAWAL.search(clause) is None:
                 continue
             if _REFERS_BACK.search(clause) or len(clause.split()) <= 3:
-                shown = " ".join(clause.split())[:80]
+                shown = " ".join(clause[:400].split())[:80]
                 found.append(
                     f"a clause withdraws, retracts or supersedes an earlier "
                     f"statement ('{shown}'), so no verdict is established"
@@ -1430,18 +1566,17 @@ def check_report(report: str, prepared: Prepared) -> Result:
         reasons.append(
             "no line of the report that says tree names the prepared candidate tree"
         )
-    other: list[str] = []
+    other = _Capped("further ids on lines about the candidate or tree")
     for line in report.splitlines():
         if not _ABOUT.search(line):
             continue
         for token in _TOKEN.findall(line):
             if not any(known.startswith(token) for known in prepared.known_ids):
-                other.append(token[:12])
-    for short in dict.fromkeys(other):
-        reasons.append(
-            f"a line about the candidate or tree names {short}, which is not an "
-            "id of the prepared comparison"
-        )
+                other.add(
+                    f"a line about the candidate or tree names {token[:12]}, which "
+                    "is not an id of the prepared comparison"
+                )
+    reasons += other.items()
     if _NOT_PERFORMED.search(report):
         reasons.append(
             "the report says that the review or a check it depends on could not "

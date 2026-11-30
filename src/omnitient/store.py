@@ -473,11 +473,19 @@ def remove_directory(parent_fd: int, name: str, ident: _FileId) -> None:
 
 
 class IncompleteBundleError(Exception):
-    """The bundle does not satisfy the reader rule; ``problems`` says why."""
+    """The bundle does not satisfy the reader rule; ``problems`` says why.
 
-    def __init__(self, problems: list[str]) -> None:
+    ``unreadable`` holds the problems that are a failure to read a file that is
+    there (a permission denied or an input/output error), as opposed to content
+    that is missing, invalid or different from the manifest. A caller that must
+    tell "could not be read" from "changed" uses it; the reader rule itself
+    treats both alike.
+    """
+
+    def __init__(self, problems: list[str], unreadable: tuple[str, ...] = ()) -> None:
         super().__init__("; ".join(problems))
         self.problems = problems
+        self.unreadable = unreadable
 
 
 @dataclass(frozen=True)
@@ -555,8 +563,9 @@ def _verify_bundle(read: Callable[[str], bytes], manifest_name: str) -> Verified
             ]
         ) from exc
     except (OSError, NotRegularFileError) as exc:
+        problem = f"the completion manifest {manifest_name} cannot be read: {exc}"
         raise IncompleteBundleError(
-            [f"the completion manifest {manifest_name} cannot be read: {exc}"]
+            [problem], (problem,) if _access_failure(exc) else ()
         ) from exc
     try:
         if len(raw) > MAX_OUTPUT_BYTES:
@@ -586,9 +595,15 @@ def _verify_bundle(read: Callable[[str], bytes], manifest_name: str) -> Verified
             ]
         )
     problems: list[str] = []
+    unreadable: list[str] = []
     files: dict[str, bytes] = {}
     for name, expected in outputs.items():
-        if name in {"", ".", ".."} or "\0" in name or name != Path(name).name:
+        if (
+            name in {"", ".", ".."}
+            or "\0" in name
+            or name != Path(name).name
+            or not _encodable(name)
+        ):
             problems.append(f"{name!r} is not a plain file name")
             continue
         if not isinstance(expected, str) or not _SHA256.fullmatch(expected):
@@ -599,16 +614,42 @@ def _verify_bundle(read: Callable[[str], bytes], manifest_name: str) -> Verified
         except FileNotFoundError:
             problems.append(f"{name} is missing")
             continue
-        except (OSError, NotRegularFileError):
-            problems.append(f"{name} cannot be read as a regular file")
+        except (OSError, NotRegularFileError) as exc:
+            if _access_failure(exc):
+                why = exc.strerror if isinstance(exc, OSError) else None
+                problem = f"{name} cannot be read as a regular file: {why or 'error'}"
+                unreadable.append(problem)
+            else:
+                problem = f"{name} cannot be read as a regular file"
+            problems.append(problem)
             continue
         if len(actual) > MAX_OUTPUT_BYTES or sha256_hex(actual) != expected:
             problems.append(f"{name} differs from the manifest")
             continue
         files[name] = actual
     if problems:
-        raise IncompleteBundleError(problems)
+        raise IncompleteBundleError(problems, tuple(unreadable))
     return VerifiedBundle(data, files)
+
+
+# Failures to read a file that is there, as opposed to a name that is a link, a
+# directory or too long, which is content the reader rule refuses.
+_ACCESS_ERRNOS = frozenset(
+    {errno.EACCES, errno.EPERM, errno.EIO, errno.EMFILE, errno.ENFILE, errno.ENOMEM}
+)
+
+
+def _access_failure(exc: BaseException) -> bool:
+    return isinstance(exc, OSError) and exc.errno in _ACCESS_ERRNOS
+
+
+def _encodable(name: str) -> bool:
+    """Whether the file system can be given ``name`` (a lone surrogate cannot)."""
+    try:
+        os.fsencode(name)
+    except UnicodeError:
+        return False
+    return True
 
 
 def check_bundle(directory: Path, manifest_name: str) -> list[str]:

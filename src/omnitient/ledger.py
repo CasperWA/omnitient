@@ -122,13 +122,9 @@ def _runs(dir_fd: int, key_id: str) -> list[tuple[Record, bytes]]:
                 f"{name} holds another key or run than its name says",
             )
         found.append((record, raw))
-    numbers = [r.run for r, _ in found]
-    if numbers != list(range(1, len(numbers) + 1)):
-        raise refusal(
-            "dispatch.record_invalid",
-            f"the runs recorded for {key_id} are not numbered 1 to {len(numbers)} "
-            "without a gap, so the ledger was changed by hand",
-        )
+    gap = _gap(key_id, [r.run for r, _ in found])
+    if gap is not None:
+        raise refusal("dispatch.record_invalid", gap)
     return found
 
 
@@ -218,32 +214,50 @@ def _siblings(
             found.append(record)
         if problem is not None:
             problems.append(problem)
-    if numbers != list(range(1, len(numbers) + 1)):
-        problems.append(
-            f"the runs recorded for {key_id} are not numbered 1 to {len(numbers)} "
-            "without a gap, so the ledger was changed by hand"
-        )
+    gap = _gap(key_id, numbers)
+    if gap is not None:
+        problems.append(gap)
     return found, problems
+
+
+def _gap(key_id: str, numbers: list[int]) -> str | None:
+    """The problem of a key whose runs are not numbered 1 to N, if they are not."""
+    if numbers == list(range(1, len(numbers) + 1)):
+        return None
+    return (
+        f"the runs recorded for {key_id} are not numbered 1 to {len(numbers)} "
+        "without a gap, so the ledger was changed by hand and a missing run "
+        "could be one that is still active"
+    )
 
 
 def _all_runs(dir_fd: int) -> tuple[list[Record], list[str]]:
     """Every record of the ledger that can be read, and what could not be.
 
     One unreadable record must not hide the others, because a run that may still
-    be active is found through this: the problems are returned, never dropped.
+    be active is found through this: the problems are returned, never dropped. A
+    gap in the numbering of any key the ledger holds is a problem too, because the
+    missing record could be a run that is still active, under a request key that
+    is no longer the one a new preparation gives (the checkout moved).
     """
     found: list[Record] = []
     problems: list[str] = []
+    numbers: dict[str, list[int]] = {}
     for name in sorted(os.listdir(dir_fd)):
         match = _RECORD_NAME.fullmatch(name)
         if match is None:
             continue
+        numbers.setdefault(match.group(1), []).append(int(match.group(2)))
         # One damaged record is listed as a problem and never ends the listing.
         record, problem = _try_record(dir_fd, name, match.group(1), int(match.group(2)))
         if record is not None:
             found.append(record)
         if problem is not None:
             problems.append(problem)
+    for key_id, runs in numbers.items():
+        gap = _gap(key_id, runs)
+        if gap is not None:
+            problems.append(gap)
     return found, problems
 
 

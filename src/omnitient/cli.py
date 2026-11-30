@@ -1221,15 +1221,38 @@ def _prepare_regular(
     return EXIT_OK
 
 
+BUNDLE_UNREADABLE = "dispatch.bundle_unreadable"
+
+
 def _dispatch_prepared(bundle: Path) -> tuple[dispatch.Prepared, Path]:
-    """The identity of a verified regular bundle and the request file's path."""
+    """The identity of a verified regular bundle and the request file's path.
+
+    Two refusals are told apart: ``dispatch.bundle_unreadable`` when every
+    problem was a failure to read a file that is there (a permission denied),
+    so what the bundle holds is not known, and ``dispatch.bundle_incomplete``
+    when content is missing, invalid or different from the manifest. A value the
+    reader cannot use at all (a name that is not text the file system accepts)
+    is invalid content and never an exception that escapes.
+    """
     try:
         verified = read_bundle(bundle, review.MANIFEST_FILE)
     except IncompleteBundleError as exc:
+        if exc.unreadable and len(exc.unreadable) == len(exc.problems):
+            raise refusal(
+                BUNDLE_UNREADABLE,
+                f"the bundle in {bundle} could not be read: {exc}",
+            ) from exc
         raise refusal(
             "dispatch.bundle_incomplete",
             f"the bundle in {bundle} does not verify under the reader rule: {exc}. "
             "Prepare again with a new directory.",
+        ) from exc
+    except ValueError as exc:  # UnicodeError included: a name no file can have
+        raise refusal(
+            "dispatch.bundle_incomplete",
+            f"the bundle in {bundle} does not verify under the reader rule: it "
+            f"names a file that cannot exist ({type(exc).__name__}). Prepare again "
+            "with a new directory.",
         ) from exc
     prepared = dispatch.prepared_from_bundle(verified.manifest, verified.files)
     request_file = bundle.resolve() / review.REQUEST_FILE
@@ -1621,9 +1644,9 @@ def cmd_dispatch_begin(args: argparse.Namespace) -> int:
 
 def _baseline_for(
     args: argparse.Namespace, held: ledger.Ledger, before: dispatch.Record
-) -> tuple[dispatch.Snapshot, str]:
-    """The baseline to record with the transition to launching, observed now, and
-    the bundle directory the reviewer is directed to.
+) -> tuple[dispatch.Snapshot, str, str]:
+    """The baseline to record with the transition to launching, observed now, the
+    bundle directory the reviewer is directed to and the tree of its basis.
 
     The bundle is the one named here: the launch token binds the instruction, and
     with it the request file's path, so it is the bundle the owner was shown. It
@@ -1649,7 +1672,12 @@ def _baseline_for(
             "was changed",
         )
     prepared, request_file = _dispatch_prepared(args.bundle)
-    if prepared.key.key_id != args.key:
+    if (
+        prepared.key.key_id != args.key
+        or (prepared.basis, prepared.basis_commit)
+        != (before.basis, before.basis_commit)
+        or before.basis_tree not in (None, prepared.basis_tree)
+    ):
         raise refusal(
             "dispatch.key_mismatch",
             "the bundle is not the one this run was recorded for",
@@ -1695,7 +1723,7 @@ def _baseline_for(
             "launched; nothing was launched and the record is unchanged. Show a "
             "new preview.",
         )
-    return _observe_checkout(prepared), str(request_file.parent)
+    return _observe_checkout(prepared), str(request_file.parent), prepared.basis_tree
 
 
 def _observation_lines(record: dispatch.Record) -> None:
@@ -1705,10 +1733,10 @@ def _observation_lines(record: dispatch.Record) -> None:
 def cmd_dispatch_mark(args: argparse.Namespace) -> int:
     with ledger.locked(_ledger_path(args)) as held:
         before = _run_of(held, args.key, args.run)
-        baseline, launch_bundle = (
+        baseline, launch_bundle, basis_tree = (
             _baseline_for(args, held, before)
             if args.to == "launching" and before.state == "prepared"
-            else (None, None)
+            else (None, None, None)
         )
         # The comparison is made before the run is recorded as ended, so it
         # comes before anything is reported.
@@ -1724,6 +1752,7 @@ def cmd_dispatch_mark(args: argparse.Namespace) -> int:
             baseline=baseline,
             observation=observation,
             bundle=launch_bundle,
+            basis_tree=basis_tree,
         )
         held.replace(before, after)
         damaged = held.siblings(args.key, args.run)[1]
@@ -1858,6 +1887,16 @@ def _request_check(before: dispatch.Record) -> tuple[str, str | None]:
         why = dispatch.bounded_diagnostic(
             "; ".join(d.message for d in exc.diagnostics), _WHY_CHARS
         )
+        if any(d.code == BUNDLE_UNREADABLE for d in exc.diagnostics):
+            # Nothing shows what the bundle holds now: not a change, not verified.
+            return (
+                (
+                    f"NOT VERIFIED: {named} could not be read again ({why}), so the "
+                    "request the reviewer read cannot be compared with the approved "
+                    "one"
+                ),
+                None,
+            )
         return (
             f"CHANGED: {named} no longer verifies ({why})",
             (
@@ -1894,6 +1933,20 @@ def _request_check(before: dispatch.Record) -> tuple[str, str | None]:
             "returned; the reviewer's own reading is not observed)"
         ),
         None,
+    )
+
+
+def _duplicate_check_incomplete(damaged: Sequence[str]) -> str:
+    """The reason a report is not taken as a verdict when the duplicate-report
+    check could not read every other run of the key. Bounded, so it always fits
+    the one record that keeps it."""
+    listed = dispatch.bounded_diagnostic("; ".join(damaged), _WHY_CHARS)
+    return (
+        "INCONCLUSIVE duplicate-report check: other records of this key could not "
+        f"be read when this report was recorded ({listed}), and one of them could "
+        "hold the same report, so it is not established that this report was not "
+        "already recorded for another run; a later repair of those records does "
+        "not change what was checked here"
     )
 
 
@@ -1955,6 +2008,10 @@ def cmd_dispatch_result(args: argparse.Namespace) -> int:
                     f"the same report was already recorded for run {other.run:02d}, "
                     "so it may be stale and is not taken as this run's"
                 )
+        if damaged:
+            # Kept with the result, so a reconnect, a later 'show' and a repair of
+            # the damaged record afterwards all still say it.
+            reasons.append(_duplicate_check_incomplete(damaged))
         request, changed = _request_check(before)
         if changed is not None:
             reasons.append(changed)
@@ -1982,7 +2039,8 @@ def cmd_dispatch_result(args: argparse.Namespace) -> int:
     if damaged:
         _out(
             "a damaged record could hold the same report, so the check that this "
-            "report was not already recorded for another run is incomplete"
+            "report was not already recorded for another run is INCONCLUSIVE; that "
+            "is recorded with the result and shown by every later 'show'"
         )
     _observation_lines(after)
     _shown([f"approved request, read again at the return: {request}"])
@@ -2025,19 +2083,22 @@ def cmd_dispatch_recover(args: argparse.Namespace) -> int:
         raise refusal(
             "dispatch.key_invalid", "--key is the 64 hexadecimal digits of a key"
         )
-    everything, unreadable = ledger.read_all(path)
-    found = [
-        r
-        for r in everything
-        if r.state in dispatch.ACTIVE and (args.key is None or r.key_id == args.key)
-    ]
+    # With --key only that key's records are read, and only its problems are
+    # shown: a key-filtered recovery does not print what other reviews hold. The
+    # launch checks still read the whole ledger.
+    everything, unreadable = (
+        ledger.read_all(path) if args.key is None else ledger.read_key(path, args.key)
+    )
+    found = [r for r in everything if r.state in dispatch.ACTIVE]
     _shown(dispatch.recovery_lines(found, str(path), args.key))
     if unreadable:
+        scope = "the ledger" if args.key is None else "this key"
         _shown(
             [
                 (
-                    "records that could not be read (one of them could be a run that "
-                    "is still active), so the listing above may be incomplete:"
+                    f"records of {scope} that could not be read, or are missing from "
+                    "its numbering (one of them could be a run that is still "
+                    "active), so the listing above may be incomplete:"
                 ),
                 *(f"    {line}" for line in unreadable),
             ]
