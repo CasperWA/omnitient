@@ -124,7 +124,7 @@ def _runs(dir_fd: int, key_id: str) -> list[tuple[Record, bytes]]:
         found.append((record, raw))
     gap = _gap(key_id, [r.run for r, _ in found])
     if gap is not None:
-        raise refusal("dispatch.record_invalid", gap)
+        raise refusal("dispatch.record_invalid", f"{gap}. {RESTORE_ADVICE}")
     return found
 
 
@@ -220,14 +220,69 @@ def _siblings(
     return found, problems
 
 
+# Every problem of a numbering gap starts with this, so a gap (a record that was
+# written and is missing) is told apart from a record that is there and cannot be
+# read, and each is given its own advice (review F-5).
+GAP_PREFIX = "numbering gap: "
+
+# What the ledger cannot see (adversarial T-2). A run is numbered from 1 with no
+# gap, so a missing record is seen only while a later run of the same key is
+# still recorded; the ledger keeps no count or reservation of its own.
+UNDETECTED_LOSSES = (
+    "what this listing cannot detect: the loss of a key's newest record (or of "
+    "several newest records), the loss of every record of a key, an emptied or "
+    "replaced ledger directory, and a record replaced by an earlier copy of "
+    "itself. Each leaves a numbering without a gap, so a run that may still be "
+    "active is then not listed; only independent evidence (the runtime's own "
+    "record of its agents) shows it"
+)
+
+
+RESTORE_ADVICE = (
+    "Restore each missing record from a copy, as its owner; never remove or "
+    "renumber other records to close the gap, and if a record cannot be restored, "
+    "follow docs/review-dispatch-contract.md section 4.5"
+)
+
+
+def is_gap(problem: str) -> bool:
+    """Whether a problem of a ledger scan is a numbering gap."""
+    return problem.startswith(GAP_PREFIX)
+
+
+def _runs_text(numbers: list[int]) -> str:
+    return ", ".join(f"{n:02d}" for n in numbers)
+
+
 def _gap(key_id: str, numbers: list[int]) -> str | None:
-    """The problem of a key whose runs are not numbered 1 to N, if they are not."""
+    """The problem of a key whose runs are not numbered 1 to N, if they are not.
+
+    It names the run numbers that are missing (and any number outside 1 to
+    :data:`dispatch.MAX_RUNS`), and the records that are there.
+    """
     if numbers == list(range(1, len(numbers) + 1)):
         return None
+    present = sorted(set(numbers))
+    missing = [n for n in range(1, max(present) + 1) if n not in present]
+    outside = [n for n in present if not 1 <= n <= dispatch.MAX_RUNS]
+    parts = []
+    if missing:
+        parts.append(
+            f"run {_runs_text(missing)} is missing"
+            if len(missing) == 1
+            else f"runs {_runs_text(missing)} are missing"
+        )
+    if outside:
+        parts.append(f"run {_runs_text(outside)} is outside the numbering 01 to 99")
+    there = (
+        f"the record of run {_runs_text(present)} is there"
+        if len(present) == 1
+        else f"the records of runs {_runs_text(present)} are there"
+    )
     return (
-        f"the runs recorded for {key_id} are not numbered 1 to {len(numbers)} "
-        "without a gap, so the ledger was changed by hand and a missing run "
-        "could be one that is still active"
+        f"{GAP_PREFIX}under {key_id}, {' and '.join(parts)}, while {there}; a "
+        "missing record was written and then lost, and it could be a run that is "
+        "still active"
     )
 
 

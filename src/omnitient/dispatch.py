@@ -40,6 +40,7 @@ from typing import Any, Literal, cast
 from omnitient import review
 from omnitient.errors import OmnitientError, refusal
 from omnitient.overview_render import escape_text
+from omnitient.render import code_span
 from omnitient.rules import ENGINE_ID, PACKAGE_ID, SHA256, TIMESTAMP
 from omnitient.safeio import loads_strict
 
@@ -668,6 +669,16 @@ class Prepared:
     known_ids: frozenset[str]
 
 
+def repository_line(repository: str) -> str:
+    """The line of a regular request that names its repository.
+
+    Exactly as ``review prepare`` writes it (section A of the request); the
+    request itself is not changed, and a test reads this line from a real
+    bundle, so the two cannot drift apart unseen.
+    """
+    return f"- Repository: {code_span(escape_text(repository))} (escaped)"
+
+
 def prepared_from_bundle(
     manifest: Mapping[str, Any], files: Mapping[str, bytes]
 ) -> Prepared:
@@ -741,6 +752,17 @@ def prepared_from_bundle(
             "the request file does not name the package, the candidate commit and "
             "its tree, or does not end with the candidate's end marker, as the "
             "manifest says it should",
+        )
+    if repository_line(repository) not in lines:
+        # The checkout observed before and after the run is the manifest's
+        # repository, and the reviewer is directed by the request, whose digest
+        # is in the key: the two must name the same checkout (adversarial T-1).
+        raise refusal(
+            "dispatch.bundle_repository",
+            "the manifest's repository is not the repository the request file "
+            "names, so the checkout the coordinator would observe is not shown to "
+            "be the one the reviewer is directed to; prepare again with a new "
+            "directory",
         )
     key = RunKey(
         revision,
@@ -1037,6 +1059,54 @@ def _baseline_step(
     return record.version, record.baseline
 
 
+HANDLE_RECOVERY_NOTE = (
+    "recorded as dispatched without a handle; a recovered handle follows"
+)
+
+
+def attach_handle(
+    record: Record,
+    handle: str,
+    *,
+    at: str,
+    note: str = "",
+    reported_model: str | None = None,
+    reported_effort: str | None = None,
+) -> Record:
+    """A run recorded as ``dispatched`` without a handle, with the handle found.
+
+    The documented recovery (``mark --to dispatched --handle ID``) is recorded
+    as two allowed transitions in one write: to ``ambiguous``, with a note that
+    says why, and back to ``dispatched`` with the handle. No new transition is
+    added, so every reader of version 4 reads the record (review F-4). The run
+    stays active, its baseline is never replaced, and it still blocks a second
+    reviewer. A run that already has a handle never gets another one.
+    """
+    if record.state != "dispatched" or record.handle is not None:
+        raise refusal(
+            "dispatch.transition",
+            "a handle is attached this way only to a run recorded as dispatched "
+            "without one; nothing was changed",
+        )
+    if len(record.history) + 2 > OPEN_EVENTS:
+        raise refusal(
+            "dispatch.history_full",
+            f"this run holds {len(record.history)} events, and attaching a "
+            "handle takes two; record its end instead (failed, or returned by "
+            "'result'); nothing was changed",
+        )
+    unknown = _advance(record, "ambiguous", at=at, note=HANDLE_RECOVERY_NOTE)
+    return _advance(
+        unknown,
+        "dispatched",
+        at=at,
+        handle=handle,
+        note=note,
+        reported_model=reported_model,
+        reported_effort=reported_effort,
+    )
+
+
 def returned(
     record: Record,
     result: Result,
@@ -1117,12 +1187,35 @@ _SEPARATORS = r"[\s:*_`>=-]*"
 # The verdict word must be followed directly by its outcome ("Verdict: pass",
 # "my verdict is **changes required**", "verdict for the candidate: fail"), so an
 # outcome word that merely occurs later in the same line is not a statement.
-_STATEMENT = re.compile(
-    rf"{_SEPARATORS}"
+_ABOUT_WHAT = (
     r"(?:(?:of|for|on)\s+(?:the\s+|this\s+)?"
     rf"(?:review|candidate|change|commit|tree|work|diff|package)\b{_SEPARATORS})?"
-    rf"(?:(?:is|was)\b{_SEPARATORS})?"
+)
+_STATEMENT = re.compile(
+    rf"{_SEPARATORS}{_ABOUT_WHAT}"
+    rf"(?:(?P<copula>is|was)\b{_SEPARATORS})?"
     rf"(?P<outcome>{_OUTCOME})\b",
+    re.IGNORECASE,
+)
+# "The verdict is (not) ready" can say that the verdict itself is (not) finished
+# rather than that the candidate is (not) ready, so with the copula these two
+# outcomes are not read as a verdict; "Verdict: not ready" is (review F-3).
+_READINESS = re.compile(r"(?:not[ _-])?ready", re.IGNORECASE)
+# What makes a positive outcome provisional or conditional (review T-5): a
+# qualifier before the word verdict in its clause ("Preliminary verdict: pass")
+# or after the outcome in its clause ("Verdict: pass, pending verification",
+# "pass, conditional on the remaining check succeeding"). A negative outcome so
+# qualified still says that the candidate is not ready now ("Verdict: not ready
+# until F-1 is fixed", "changes required, pending fixes"), so it stays a verdict.
+_PROVISIONAL = re.compile(
+    r"\b(?:preliminary|provisional(?:ly)?|tentative(?:ly)?|interim|initial|draft|"
+    r"partial|conditional(?:ly)?)\b",
+    re.IGNORECASE,
+)
+_CONDITIONAL = re.compile(
+    r"\b(?:pending|conditional(?:ly)?|conditioned|contingent|provided|providing|"
+    r"subject\s+to|assuming|if|once|until|unless|await(?:ed|ing|s)?|"
+    r"provisional(?:ly)?|tentative(?:ly)?|preliminary|(?:so|as)\s+long\s+as)\b",
     re.IGNORECASE,
 )
 _NEGATION = re.compile(
@@ -1212,70 +1305,134 @@ def _labelled(report: str, word: re.Pattern[str], full_id: str) -> bool:
 # may repeat it: "Comparison basis: merge-base, merge base of the base and the
 # candidate: commit ID, tree ID", or "exact, the base commit itself" in its
 # place. It names the basis commit and tree, and says candidate only as the other
-# end of the comparison. Only that clause, word for word up to the tree's id, is
-# the basis wording: a statement of what was reviewed is never part of it, even
-# after a basis label on the same line ("Comparison basis: merge-base, reviewed
-# tree: ID", "using the comparison basis, the reviewed tree was ID").
+# end of the comparison, so inside it the ids are read in the roles of the basis.
+# Only that clause, word for word up to the tree's id, is the basis wording: a
+# statement of what was reviewed is never part of it, even after a basis label on
+# the same line ("Comparison basis: merge-base, reviewed tree: ID", "using the
+# comparison basis, the reviewed tree was ID").
+#
+# No two neighbouring parts of the pattern can match the same characters: each
+# separator is one character class, and a word or a comma stands between two of
+# them. A long run of separators that is not followed by the rest of the clause
+# is therefore given up in time proportional to its length, and not to its
+# square (review F-1, adversarial T-6).
 _GAP = r"[\s:*_`,]*"
+_ID = r"(?<![0-9A-Za-z])[0-9a-f]{12,64}(?![0-9A-Za-z])"
 _BASIS_CLAUSE = re.compile(
     rf"\b(?:comparison[\s_-]+)?basis{_GAP}"
     rf"(?:(?:merge[\s_-]?base|exact)\b{_GAP})?"
     r"(?:(?:merge\s+base\s+of\s+the\s+base\s+and\s+the\s+candidate|"
     rf"the\s+base\s+commit\s+itself|merge[\s_-]?base)\b{_GAP})?"
-    r"commit\s*[:`]*\s*(?<![0-9A-Za-z])[0-9a-f]{12,64}(?![0-9A-Za-z])`?\s*,\s*"
-    r"tree\s*[:`]*\s*(?<![0-9A-Za-z])[0-9a-f]{12,64}(?![0-9A-Za-z])",
+    rf"commit[\s:`]*{_ID}`?\s*,\s*tree[\s:`]*{_ID}",
     re.IGNORECASE,
 )
+# A label that says the id after the word tree is the tree of the comparison's
+# basis, not the tree that was reviewed: "Basis tree: ID", "Merge base tree: ID",
+# "Comparison basis tree ID". It is read in the few characters directly before
+# the word, so it never reaches back to an earlier statement on the line.
+_BASIS_LABEL = re.compile(r"\b(?:basis|merge[\s_-]?base)[\s*_`-]*\Z", re.IGNORECASE)
+# "Base tree: ID" is the basis tree only when the basis is the base itself.
+_BASE_LABEL = re.compile(r"\bbase[\s*_`-]*\Z", re.IGNORECASE)
+_LABEL_WINDOW = 40
 
 
-def _in_basis_clause(
-    spans: Sequence[tuple[int, int]], occurrence: re.Match[str]
-) -> bool:
-    """Whether ``occurrence`` lies inside the comparison-basis clause of its line."""
-    return any(
-        start <= occurrence.start() and occurrence.end() <= end for start, end in spans
-    )
+class _Spans:
+    """The comparison-basis clauses of one line, found once, in order."""
+
+    def __init__(self, line: str) -> None:
+        spans = [m.span() for m in _BASIS_CLAUSE.finditer(line)]
+        self._starts = [start for start, _ in spans]
+        self._ends = [end for _, end in spans]
+
+    def holds(self, occurrence: re.Match[str]) -> bool:
+        """Whether ``occurrence`` lies inside one of the clauses.
+
+        The clauses do not overlap and are in order, so the one clause that can
+        hold it is found by bisection: a line with many clauses and many
+        mentions is read in time proportional to its length.
+        """
+        index = bisect.bisect_right(self._starts, occurrence.start()) - 1
+        return index >= 0 and occurrence.end() <= self._ends[index]
 
 
-def _wrong_target(
-    report: str,
-    word: re.Pattern[str],
-    wrong: set[str],
-    right: str,
-    what: str,
-    wrong_is: str,
-) -> list[str]:
-    """Where the report presents an id of the wrong thing as the ``what``.
+def _basis_labelled(line: str, start: int, basis: str) -> bool:
+    """Whether the word tree at ``start`` is labelled as the basis's tree."""
+    before = line[max(0, start - _LABEL_WINDOW) : start]
+    if _BASIS_LABEL.search(before):
+        return True
+    return basis == "exact" and _BASE_LABEL.search(before) is not None
 
-    The id that directly follows the word ("candidate commit: ID", "tree ID") is
-    the one the report says it is about. If that is the comparison's base or
-    basis, and not the prepared candidate, the report is about another commit,
-    and the right id standing on another line does not change that. A line that
-    names the base beside the candidate ("the candidate differs from ID") is not
-    this, and neither is the comparison-basis clause the request itself prints
-    (:data:`_BASIS_CLAUSE`), where the word only belongs to the phrase that names
-    the basis. Each line is read once, and the clause is found once per line.
+
+def _id_name(token: str, prepared: Prepared) -> str | None:
+    """What a known id of the comparison is, or ``None`` for an unknown one."""
+    key = prepared.key
+    for full, name in (
+        (key.candidate_commit, "the candidate commit"),
+        (key.candidate_tree, "the candidate tree"),
+        (key.base_commit, "the base commit"),
+        (prepared.basis_commit, "the basis commit"),
+        (prepared.basis_tree, "the tree of the comparison's basis"),
+        (key.package_revision, "the package revision"),
+        (key.request_sha256, "the request's digest"),
+    ):
+        if full.startswith(token):
+            return name
+    return None
+
+
+def _wrong_roles(report: str, prepared: Prepared) -> list[str]:
+    """Where the report names an id of the comparison in another id's role.
+
+    The id that directly follows the word candidate or tree ("candidate commit:
+    ID", "Reviewed tree: ID") is the one the report says it reviewed, so it must
+    be the prepared candidate commit or candidate tree, and the right ids
+    standing on another line, in a correct header, do not change that (review
+    T-3). Two statements are read in the roles of the basis instead: the
+    comparison-basis clause the request itself prints (:data:`_BASIS_CLAUSE`),
+    and the word tree directly after a basis label ("Basis tree: ID", "Merge base
+    tree: ID", review F-2); there the id must be the basis commit or basis tree.
+    A line that names the base beside the candidate ("the candidate differs from
+    ID") names nothing in a role, and an id that is not of the comparison is
+    listed by the scan of :func:`check_report`. Each line is read once, with its
+    clauses found once, and a label is read only for an id in the wrong role.
     """
-    found = _Capped(f"further statements that present another id as the {what}")
+    key = prepared.key
+    found = _Capped("further statements that name an id in another role")
     for line in report.splitlines():
-        spans: list[tuple[int, int]] | None = None
-        for occurrence in word.finditer(line):
+        spans: _Spans | None = None
+        for occurrence in _ABOUT.finditer(line):
             named = _DIRECTLY_NAMED.match(line, occurrence.end())
             if named is None:
                 continue
             token = named.group("id")
-            if right.startswith(token):
+            tree = occurrence.group().lower() == "tree"
+            role, expected = (
+                ("tree", key.candidate_tree)
+                if tree
+                else ("candidate", key.candidate_commit)
+            )
+            if expected.startswith(token):
                 continue
-            if any(w.startswith(token) for w in wrong):
-                if spans is None:
-                    spans = [m.span() for m in _BASIS_CLAUSE.finditer(line)]
-                if _in_basis_clause(spans, occurrence):
-                    continue
-                found.add(
-                    f"the report presents {token[:12]}, which is {wrong_is}, as the "
-                    f"{what}, and not the prepared {what}: it may be about another "
-                    "commit, and ids elsewhere in it do not change that"
+            name = _id_name(token, prepared)
+            if name is None:
+                continue
+            if spans is None:
+                spans = _Spans(line)
+            if spans.holds(occurrence):
+                role, expected = (
+                    ("basis tree", prepared.basis_tree)
+                    if tree
+                    else ("basis commit", prepared.basis_commit)
                 )
+            elif tree and _basis_labelled(line, occurrence.start(), prepared.basis):
+                role, expected = "basis tree", prepared.basis_tree
+            if expected.startswith(token):
+                continue
+            found.add(
+                f"the report presents {token[:12]}, which is {name}, as the {role}, "
+                f"and not the prepared {role}: it may be about another commit, and "
+                "ids elsewhere in it do not change that"
+            )
     return found.items()
 
 
@@ -1319,26 +1476,21 @@ _REFERS_BACK = re.compile(
     rf"assessment|decision|statement|{_OUTCOME[3:-1]})\b",
     re.IGNORECASE,
 )
-# What directly follows the word verdict and says there is none to give.
+# What directly follows the word verdict and says there is none to give, or none
+# yet: "verdict withheld", "the final verdict is still pending", "final verdict:
+# awaiting the second check", "verdict to be determined", "the verdict has yet to
+# be given". It is read as what is said of the verdict itself, directly after the
+# word, so words that describe something else later in the clause ("this verdict
+# leaves two issues open") do not withhold a verdict (review F-3).
 _NO_VERDICT_AFTER = re.compile(
-    rf"{_SEPARATORS}(?:(?:is|was|are|remains?|stays?|will\s+be|has\s+been)\b"
-    rf"{_SEPARATORS})?"
+    rf"{_SEPARATORS}{_ABOUT_WHAT}"
+    r"(?:(?:(?:has|have|is)\s+yet\s+to\s+be)\b"
+    rf"|(?:(?:is|was|are|remains?|stays?|will\s+be|has\s+been)\b{_SEPARATORS})?"
+    rf"(?:(?:still|yet|currently|as\s+yet|for\s+now)\b{_SEPARATORS})?"
     r"(?:withh[eo]ld|withheld|withdrawn|retracted|rescinded|revoked|superseded|"
     r"not|unknown|undetermined|unclear|pending|open|deferred|postponed|none|n/a|"
-    r"tbd|unavailable|unresolved|inconclusive|suspended)\b",
-    re.IGNORECASE,
-)
-
-
-# What says, after the word verdict and in its clause, that there is none yet
-# ("the final verdict is still pending", "verdict: to be determined"). Read only
-# where the word is not followed by an outcome.
-_UNRESOLVED = re.compile(
-    r"\b(?:pending|withh[eo]ld(?:ing|s)?|withheld|open|deferred|postponed|"
-    r"undetermined|unknown|unclear|unresolved|inconclusive|tbd|outstanding|"
-    r"await(?:ed|ing|s)?|not\s+(?:yet\s+)?(?:given|reached|final|decided|"
-    r"determined|established|available|stated|made)|to\s+be\s+(?:determined|"
-    r"decided|confirmed|given))\b",
+    r"tbd|unavailable|unresolved|inconclusive|suspended|outstanding|"
+    r"await(?:ed|ing|s)?|to\s+be\s+(?:determined|decided|confirmed|given))\b)",
     re.IGNORECASE,
 )
 
@@ -1360,7 +1512,9 @@ class _Clauses:
         self._negative = [m.span() for m in _NEGATIVE.finditer(line)]
         outcomes = [m.start() for m in _ANY_OUTCOME.finditer(line)]
         self._last_outcome = outcomes[-1] if outcomes else -1
-        self._facts: dict[tuple[int, int], tuple[bool, int, int]] = {}
+        self._provisional = [m.start() for m in _PROVISIONAL.finditer(line)]
+        self._conditional = [m.start() for m in _CONDITIONAL.finditer(line)]
+        self._facts: dict[tuple[int, int], tuple[bool, int]] = {}
 
     def around(self, start: int, end: int) -> tuple[int, int]:
         """The clause that holds the span ``start`` to ``end``."""
@@ -1373,26 +1527,33 @@ class _Clauses:
         index = bisect.bisect_left(self._starts, position)
         return self._starts[index] if index < len(self._starts) else len(self.line)
 
-    def facts(self, clause: tuple[int, int]) -> tuple[bool, int, int]:
-        """Whether the clause revises a verdict, where its first negation ends and
-        where its last word of an unresolved verdict starts (-1 for none)."""
+    def facts(self, clause: tuple[int, int]) -> tuple[bool, int]:
+        """Whether the clause revises a verdict, and where its first negation ends."""
         found = self._facts.get(clause)
         if found is None:
             left, stop = clause
             negation = _NEGATION.search(self.line, left, stop)
-            unresolved = -1
-            for match in _UNRESOLVED.finditer(self.line, left, stop):
-                unresolved = match.start()
             found = (
                 _WITHDRAWAL_WIDE.search(self.line, left, stop) is not None,
                 negation.end() if negation else len(self.line) + 1,
-                unresolved,
             )
             self._facts[clause] = found
         return found
 
     def outcome_after(self, position: int) -> bool:
         return self._last_outcome >= position
+
+    @staticmethod
+    def _any(positions: list[int], start: int, stop: int) -> bool:
+        index = bisect.bisect_left(positions, start)
+        return index < len(positions) and positions[index] < stop
+
+    def qualified(self, left: int, word: int, outcome_end: int, stop: int) -> bool:
+        """Whether a provisional word stands before the verdict word in its clause
+        (``left`` to ``word``), or a condition after the outcome (to ``stop``)."""
+        return self._any(self._provisional, left, word) or self._any(
+            self._conditional, outcome_end, stop
+        )
 
     def opposite_between(self, negative: bool, start: int, stop: int) -> bool:
         """Whether an outcome opposite to the stated one lies in ``start``..``stop``."""
@@ -1412,9 +1573,14 @@ def _verdict_reasons(report: str) -> list[str]:
     words that withhold a verdict, so ``Verdict: not ready`` is a negative verdict
     and ``Verdict: not given`` is none. An outcome word elsewhere in the line is
     not a statement, and these are not one either: a negated or withheld verdict
-    (``verdict withheld``, ``no verdict``, ``the final verdict is still pending``),
-    a verdict withdrawn, retracted or superseded by a later statement (in its own
-    clause or in another), and statements that contradict each other. In each of
+    (``verdict withheld``, ``no verdict``, ``the final verdict is still pending``,
+    read directly after the word, so ``this verdict leaves two issues open`` does
+    not withhold one), ``the verdict is (not) ready`` (which can say that the
+    verdict itself is or is not finished), a positive outcome that is provisional
+    or conditional (``Preliminary verdict: pass``, ``Verdict: pass, pending
+    verification``; a negative one so qualified stays a verdict), a verdict
+    withdrawn, retracted or superseded by a later statement (in its own clause or
+    in another), and statements that contradict each other. In each of
     these cases, and whenever the text is ambiguous, no verdict is established:
     the check says so, and the report is kept and shown exactly as it was
     returned for the owner to read. Each line is scanned once (:class:`_Clauses`)
@@ -1430,7 +1596,7 @@ def _verdict_reasons(report: str) -> list[str]:
         clauses = _Clauses(line)
         for word in words:
             clause = clauses.around(word.start(), word.end())
-            revised, negation_end, unresolved = clauses.facts(clause)
+            revised, negation_end = clauses.facts(clause)
             if negation_end <= word.start():
                 problems.add(
                     f"a line about the verdict negates or withholds it ('{shown}'), "
@@ -1445,9 +1611,7 @@ def _verdict_reasons(report: str) -> list[str]:
                 continue
             statement = _STATEMENT.match(line, word.end())
             if statement is None:
-                if _NO_VERDICT_AFTER.match(line, word.end()) or (
-                    unresolved >= word.end()
-                ):
+                if _NO_VERDICT_AFTER.match(line, word.end()):
                     problems.add(
                         f"a line about the verdict says it is withheld, open, "
                         f"pending or not given ('{shown}'), so no verdict is "
@@ -1461,8 +1625,23 @@ def _verdict_reasons(report: str) -> list[str]:
                     )
                 continue
             stop = clauses.stop_after(statement.end())
-            negative = _NEGATIVE.fullmatch(statement.group("outcome")) is not None
-            if _TAKEN_BACK.match(line, statement.end(), stop):
+            outcome = statement.group("outcome")
+            negative = _NEGATIVE.fullmatch(outcome) is not None
+            if statement.group("copula") and _READINESS.fullmatch(outcome):
+                problems.add(
+                    f"a line says that the verdict is ready or not ready ('{shown}'), "
+                    "which can say that the verdict itself is or is not finished, "
+                    "so no verdict is established"
+                )
+            elif not negative and clauses.qualified(
+                clause[0], word.start(), statement.end(), stop
+            ):
+                problems.add(
+                    f"a line states a positive verdict as provisional or on a "
+                    f"condition ('{shown}'), so it is not a final verdict and no "
+                    "verdict is established"
+                )
+            elif _TAKEN_BACK.match(line, statement.end(), stop):
                 problems.add(
                     f"a line takes the outcome of its verdict back ('{shown}'), so "
                     "no verdict is established"
@@ -1531,8 +1710,9 @@ def check_report(report: str, prepared: Prepared) -> Result:
     by a prefix of 12 or more hexadecimal digits), no line about the candidate or
     the tree names a different id (ids of the comparison itself, such as the
     base, the basis, the package revision and the request's digest, are not
-    different), the report states a verdict, and it does not say that the review
-    could not be performed. A report that names the right ids only to say that
+    different), no id of the comparison is named in the role of the reviewed
+    candidate or tree (:func:`_wrong_roles`), the report states a verdict, and it
+    does not say that the review could not be performed. A report that names the right ids only to say that
     the check failed is therefore not a verdict. The check cannot show that the
     report is complete, that it is the report of this run, or that the review
     concerns the change; the CLI adds the checks it can make (the runtime's
@@ -1540,23 +1720,7 @@ def check_report(report: str, prepared: Prepared) -> Result:
     and what remains is the owner's judgement.
     """
     key = prepared.key
-    reasons: list[str] = []
-    reasons += _wrong_target(
-        report,
-        _CANDIDATE_WORD,
-        {prepared.basis_commit, key.base_commit} - {key.candidate_commit},
-        key.candidate_commit,
-        "candidate",
-        "the base or the basis of the comparison",
-    )
-    reasons += _wrong_target(
-        report,
-        _TREE_WORD,
-        {prepared.basis_tree} - {key.candidate_tree},
-        key.candidate_tree,
-        "tree",
-        "the tree of the comparison's basis",
-    )
+    reasons: list[str] = _wrong_roles(report, prepared)
     if not _labelled(report, _CANDIDATE_WORD, key.candidate_commit):
         reasons.append(
             "no line of the report that says candidate names the prepared "

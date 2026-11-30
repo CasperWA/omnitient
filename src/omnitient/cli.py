@@ -1355,6 +1355,46 @@ def _shown(lines: Iterable[str]) -> None:
         _out(escape_text(line))
 
 
+# What the owner does about a record that cannot be read or is missing. Never
+# removal: the records are the history that keeps a second reviewer from
+# starting, and deleting one clears a blocker by hiding a run, not by settling it.
+RESTORE_DAMAGED = (
+    "Restore it from a copy, or repair it, as its owner, using independent "
+    "evidence of that run (the runtime's own record of its launch and its end), "
+    "and then ask again. Do not delete or move it to clear this: the records are "
+    "the history that keeps a second reviewer from starting. If it cannot be "
+    "restored, follow docs/review-dispatch-contract.md section 4.5"
+)
+RESTORE_MISSING = (
+    "Restore each missing record from a copy, as its owner, and then ask again. "
+    "Never remove or renumber other records to close the gap: a numbering without "
+    "a gap would then hide the missing run instead of settling it. If a record "
+    "cannot be restored, follow docs/review-dispatch-contract.md section 4.5, "
+    "which settles the missing run on independent evidence"
+)
+
+
+def _ledger_problem_lines(problems: Sequence[str]) -> list[str]:
+    """The problems of a ledger scan, missing records apart from damaged ones."""
+    gaps = [p for p in problems if ledger.is_gap(p)]
+    damaged = [p for p in problems if not ledger.is_gap(p)]
+    found = []
+    if damaged:
+        found.append(
+            "the ledger holds a record that cannot be read, which could be a run "
+            "that is still active: " + "; ".join(damaged) + ". " + RESTORE_DAMAGED
+        )
+    if gaps:
+        found.append(
+            "the ledger is missing a record that its numbering shows was written, "
+            "which could be a run that is still active: "
+            + "; ".join(gaps)
+            + ". "
+            + RESTORE_MISSING
+        )
+    return found
+
+
 def _ledger_blockers(
     others: Sequence[dispatch.Record], unreadable: Sequence[str]
 ) -> list[str]:
@@ -1369,13 +1409,7 @@ def _ledger_blockers(
             + ". Recover it with 'omnitient review dispatch recover'; no second "
             "reviewer is offered while it may be active"
         )
-    if unreadable:
-        found.append(
-            "the ledger holds a record that cannot be read, which could be a run "
-            "that is still active: "
-            + "; ".join(unreadable)
-            + ". Repair or remove it by hand, as its owner, and then ask again"
-        )
+    found += _ledger_problem_lines(unreadable)
     return found
 
 
@@ -1730,9 +1764,36 @@ def _observation_lines(record: dispatch.Record) -> None:
     _shown(dispatch.observation_lines(record))
 
 
+def _handle_elsewhere(
+    held: ledger.Ledger, handle: str, key: str, run: int
+) -> list[str]:
+    """The other runs of the whole ledger that hold ``handle``.
+
+    A handle names one agent, which runs one launch: it is never attached to a
+    second run, under this key or another (adversarial T-4). Only records that
+    can be read are known; damage is shown by the commands that list it.
+    """
+    everything, _ = held.everything()
+    return [
+        f"run {r.run:02d} under dispatch key {r.key_id} ({r.state})"
+        for r in everything
+        if r.handle == handle and (r.key_id, r.run) != (key, run)
+    ]
+
+
 def cmd_dispatch_mark(args: argparse.Namespace) -> int:
     with ledger.locked(_ledger_path(args)) as held:
         before = _run_of(held, args.key, args.run)
+        if args.handle is not None:
+            elsewhere = _handle_elsewhere(held, args.handle, args.key, args.run)
+            if elsewhere:
+                raise refusal(
+                    "dispatch.handle_in_use",
+                    f"the handle {args.handle} is already recorded for "
+                    + "; ".join(elsewhere)
+                    + ", so it is the agent of another launch and is not attached "
+                    "to this run; nothing was changed",
+                )
         baseline, launch_bundle, basis_tree = (
             _baseline_for(args, held, before)
             if args.to == "launching" and before.state == "prepared"
@@ -1741,19 +1802,36 @@ def cmd_dispatch_mark(args: argparse.Namespace) -> int:
         # The comparison is made before the run is recorded as ended, so it
         # comes before anything is reported.
         observation = _observation_after(before) if args.to == "failed" else None
-        after = dispatch.advance(
-            before,
-            args.to,
-            at=ops.timestamp(_now()),
-            handle=args.handle,
-            reported_model=args.reported_model,
-            reported_effort=args.reported_effort,
-            note=args.note or "",
-            baseline=baseline,
-            observation=observation,
-            bundle=launch_bundle,
-            basis_tree=basis_tree,
-        )
+        at = ops.timestamp(_now())
+        if (
+            args.to == "dispatched"
+            and before.state == "dispatched"
+            and before.handle is None
+            and args.handle is not None
+        ):
+            # The documented recovery of a run dispatched without a handle.
+            after = dispatch.attach_handle(
+                before,
+                args.handle,
+                at=at,
+                note=args.note or "",
+                reported_model=args.reported_model,
+                reported_effort=args.reported_effort,
+            )
+        else:
+            after = dispatch.advance(
+                before,
+                args.to,
+                at=at,
+                handle=args.handle,
+                reported_model=args.reported_model,
+                reported_effort=args.reported_effort,
+                note=args.note or "",
+                baseline=baseline,
+                observation=observation,
+                bundle=launch_bundle,
+                basis_tree=basis_tree,
+            )
         held.replace(before, after)
         damaged = held.siblings(args.key, args.run)[1]
     _out(f"omnitient review dispatch: run {after.run:02d} is now {after.state}")
@@ -1790,12 +1868,13 @@ def _damaged_siblings(problems: Sequence[str]) -> None:
         _shown(
             [
                 (
-                    "other records of this key could not be read; they are shown "
-                    "here and did not stop this command, which read the selected "
-                    "run alone (a new run or a launch still refuses while one "
-                    "exists, because it could be a run that is still active):"
+                    "other records of this key could not be read, or are missing "
+                    "from its numbering; they are shown here and did not stop this "
+                    "command, which read the selected run alone (a new run or a "
+                    "launch still refuses while one exists, because it could be a "
+                    "run that is still active):"
                 ),
-                *(f"    {line}" for line in problems),
+                *(f"    {line}" for line in _ledger_problem_lines(problems)),
             ]
         )
 
@@ -1966,6 +2045,7 @@ def cmd_dispatch_result(args: argparse.Namespace) -> int:
             "run completed"
         )
         return EXIT_NOT_READY
+    raw = b""
     try:
         raw = read_regular(args.report_file, dispatch.MAX_REPORT_BYTES)
         if len(raw) > dispatch.MAX_REPORT_BYTES:
@@ -1974,9 +2054,22 @@ def cmd_dispatch_result(args: argparse.Namespace) -> int:
         if "\0" in text:
             raise ValueError("it holds a NUL character")
     except (OSError, ValueError, NotRegularFileError) as exc:
+        held_bytes = (
+            f" The file's first {len(raw)} bytes have SHA-256 {sha256_hex(raw)}."
+            if raw
+            else ""
+        )
         raise refusal(
             "dispatch.report_unreadable",
-            f"the report file cannot be used: {exc}. Nothing was truncated.",
+            f"the report file cannot be used: {exc}. Nothing was truncated and "
+            f"nothing was recorded; the run is kept as it is.{held_bytes} If the "
+            "runtime reported that the run completed, it has ended without a "
+            "report this ledger can keep: record that with 'omnitient review "
+            "dispatch mark --to failed --note', naming the runtime's report of "
+            "the end and why the report was not recorded. That compares the "
+            "checkout with the baseline before the run is recorded as ended. The "
+            "report itself is then kept only where the runtime or the "
+            "coordinator stored it, not in the ledger",
         ) from exc
     with ledger.locked(_ledger_path(args)) as held:
         before = _run_of(held, args.key, args.run)
@@ -2055,6 +2148,13 @@ def cmd_dispatch_result(args: argparse.Namespace) -> int:
             "states a verdict (a textual check; it cannot show that the report is "
             "complete)"
         )
+        if not request.startswith("verified"):
+            _out(
+                "the request the reviewer read is NOT established as the approved "
+                "one (see the approved request line above): present the verdict "
+                "as one on the candidate and tree the report names, with that "
+                "limit, and not as resting on the approved request"
+            )
     else:
         _out(
             "report check: MISMATCHED. This is not a verdict on the prepared "
@@ -2100,11 +2200,11 @@ def cmd_dispatch_recover(args: argparse.Namespace) -> int:
                     "its numbering (one of them could be a run that is still "
                     "active), so the listing above may be incomplete:"
                 ),
-                *(f"    {line}" for line in unreadable),
+                *(f"    {line}" for line in _ledger_problem_lines(unreadable)),
             ]
         )
-        return EXIT_NOT_READY
-    return EXIT_OK
+    _shown([ledger.UNDETECTED_LOSSES])
+    return EXIT_NOT_READY if unreadable else EXIT_OK
 
 
 def cmd_dispatch_show(args: argparse.Namespace) -> int:
