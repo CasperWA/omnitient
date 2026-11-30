@@ -1772,7 +1772,8 @@ class TestRecordsFromBeforeTheBaseline:
         write_untracked(checkout_tree)
         s = session()
         s.legacy_result = True
-        assert s.action() == "returned:matched"
+        # Its bundle is not known, so its request check is inconclusive (R12).
+        assert s.action() == "returned:mismatched"
         assert s.dispatcher.launches == []
         out = show_run(s)
         assert "predates the baseline" in out
@@ -2985,11 +2986,13 @@ class TestTheReturnedResultBelongsToItsRun:
                 on_launch=lambda: shutil.rmtree(bundle.directory),
             )
         )
-        assert s.action() == "returned:matched"
+        assert s.action() == "returned:mismatched"
+        assert "request check INCONCLUSIVE" in s.last_result
         _, shown, _ = s.run(
             "review", "dispatch", "show", "--ledger", s.ledger, "--key", s.key
         )
         assert "NOT VERIFIED" in shown
+        assert "request check INCONCLUSIVE" in shown
         assert "the reviewer read cannot be compared" in shown
         assert f"approved request bundle: {bundle.directory}" in shown
 
@@ -4063,7 +4066,8 @@ class TestALongValidBundlePathIsCompletedAndRecorded:
             cli, bundle, ledger_dir,
             FixtureDispatcher(report=good_report(checkout_tree), on_launch=after),
         )  # fmt: skip
-        expected = "returned:mismatched" if what == "changed" else "returned:matched"
+        # A gone bundle is not verified, so the result is inconclusive (R12).
+        expected = "returned:matched" if what == "verified" else "returned:mismatched"
         assert s.action() == expected
         data = run_json(ledger_dir)
         assert data["state"] == "returned"  # the completed run is not left pending
@@ -4627,7 +4631,7 @@ class TestDiagnosticsAreSafeToKeep:
                 report=good_report(session().bundle.tree), on_launch=hook
             )
         )
-        assert s.action() == "returned:matched"
+        assert s.action() == "returned:mismatched"
         check = run_json(ledger_dir)["result"]["request"]  # type: ignore[index]
         assert check.startswith("NOT VERIFIED")
         assert "could not be read again" in check
@@ -4681,13 +4685,19 @@ class TestTheLaunchBundleIsToldFromALegacyPath:
         request = s.bundle.directory / "review-request.md"
         request.write_text(request.read_text() + "\nChanged after the launch.\n")
         s.dispatcher.report = good_report(s.bundle.tree)
-        # The directory is not read as if it were the reviewer's: not CHANGED either.
-        assert s.collect(1, "agent-1", None) == "returned:matched"
+        # The directory is not read as if it were the reviewer's: not CHANGED
+        # either, and not verified, so the request check is inconclusive (R12).
+        assert s.collect(1, "agent-1", None) == "returned:mismatched"
         data = run_json(ledger_dir)
         check = data["result"]["request"]  # type: ignore[index]
         assert check.startswith("NOT VERIFIED")
         assert "not captured with the launch" in check
         assert not check.startswith("verified")
+        assert not any(r.startswith("CHANGED") for r in data["result"]["reasons"])  # type: ignore[index]
+        assert [
+            r for r in data["result"]["reasons"]  # type: ignore[index]
+            if r.startswith(dispatch.INCONCLUSIVE_REQUEST)
+        ] == [dispatch.inconclusive_request_reason(check)]  # fmt: skip
         assert data["state"] == "returned"
         assert data["schema_version"] == 3
         shown = show_run(s)
@@ -5204,12 +5214,16 @@ class TestRound4ABundleThatCannotBeReadIsToldFromOneThatChanged:
         s, data = self.returned(
             cli, preparer, checkout_tree, ledger_dir, tmp_path, damage
         )
-        assert s.outcome == "returned:matched"  # type: ignore[attr-defined]
+        # Not a change, and not verified: inconclusive (R12), never CHANGED.
+        assert s.outcome == "returned:mismatched"  # type: ignore[attr-defined]
         check = data["result"]["request"]  # type: ignore[index]
         assert check.startswith("NOT VERIFIED"), check
         assert "could not be read again" in check
         assert "Permission" in check
-        assert not any("verif" in r for r in data["result"]["reasons"])  # type: ignore[index]
+        assert data["result"]["reasons"] == [  # type: ignore[index]
+            dispatch.inconclusive_request_reason(check)
+        ]
+        assert "no longer verifies" not in " ".join(data["result"]["reasons"])  # type: ignore[index]
 
     @NOT_ROOT
     def test_changed_content_beside_a_denied_file_is_a_change(
@@ -6238,7 +6252,7 @@ class TestRound5ReturnsThatCannotBeVerifiedOrRecorded:
     owner sees, through the CLI."""
 
     @NOT_ROOT
-    def test_an_unverifiable_request_keeps_everything_and_states_the_limit(
+    def test_an_unverifiable_request_keeps_everything_and_is_inconclusive(
         self, cli: Run, preparer: Prepare, checkout_tree: Tree, ledger_dir: Path,
         tmp_path: Path, restore_modes: Callable[[Path], None],
     ) -> None:  # fmt: skip
@@ -6247,14 +6261,18 @@ class TestRound5ReturnsThatCannotBeVerifiedOrRecorded:
             lambda d: restore_modes(d / "review-request.md"),
         )  # fmt: skip
         # Retained: the report, its digest, the after check and the request check.
-        assert data["result"]["outcome"] == "matched"  # type: ignore[index]
-        assert data["result"]["request"].startswith("NOT VERIFIED")  # type: ignore[index]
-        assert data["observation"]["after"] is not None  # type: ignore[index]
-        # What the owner sees, right after the report check and on every show.
-        assert "the request the reviewer read is NOT established as the approved" in (
-            " ".join(s.last_result.split())
+        result = data["result"]
+        assert result["outcome"] == "mismatched"  # type: ignore[index]
+        assert result["request"].startswith("NOT VERIFIED")  # type: ignore[index]
+        assert dispatch.inconclusive_request_reason(result["request"]) in (  # type: ignore[index]
+            result["reasons"]  # type: ignore[index]
         )
-        assert "NOT VERIFIED" in show_run(s)
+        assert data["observation"]["after"] is not None  # type: ignore[index]
+        # What the owner sees, right after the return and on every show (R12).
+        assert "request check INCONCLUSIVE" in s.last_result
+        shown = show_run(s)
+        assert "request check INCONCLUSIVE" in shown
+        assert "NOT VERIFIED" in shown
 
     def test_a_completion_with_an_unusable_report_is_ended_with_its_after_check(
         self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree,
@@ -6366,3 +6384,263 @@ class TestRound5TheLibraryGuardsOfHandleRecovery:
         _, result = report_with(bundle, "The verdict, after much thought, is pass")
         assert result.outcome == "mismatched"
         assert any("only after other words" in r for r in result.reasons)
+
+
+# The last writer before owner decision R12, whose results could match while the
+# request check was NOT VERIFIED. A shallow clone does not hold it.
+R12_BASE = "973a4e7891686077aea998bf049a8bb879f57318"
+
+
+class TestR12AnUnverifiableRequestIsInconclusive:
+    """Owner decision R12: when the approved request cannot be verified at the
+    return, the report is inconclusive. Through the normal result and display
+    paths, the completed run is recorded as returned and ``mismatched`` with an
+    explicit INCONCLUSIVE reason, and the immediate result, every later ``show``
+    and a reconnect say the same. A verified match and the CHANGED diagnosis are
+    kept, and historical records are read as written."""
+
+    @staticmethod
+    def keep_baseline(ledger_dir: Path, kept: list[object]) -> Callable[[], None]:
+        """Run at the launch: the baseline as recorded before the reviewer ran."""
+
+        def hook() -> None:
+            kept.append(run_json(ledger_dir)["baseline"])
+
+        return hook
+
+    @staticmethod
+    def inconclusive(
+        s: Session, ledger_dir: Path, report: str, baseline: object, why: str
+    ) -> dispatch.Result:
+        """What the return recorded and showed, checked alike for every case."""
+        data = run_json(ledger_dir)
+        assert data["state"] == "returned"  # completed, not left active
+        assert data["baseline"] == baseline  # the original, not replaced
+        assert data["observation"]["after"] is not None  # type: ignore[index]
+        result = data["result"]
+        assert result["outcome"] == "mismatched"  # type: ignore[index]
+        assert result["report"] == report  # verbatim  # type: ignore[index]
+        assert (
+            result["report_sha256"]
+            == hashlib.sha256(report.encode("utf-8")).hexdigest()  # type: ignore[index]
+        )
+        check = result["request"]  # type: ignore[index]
+        assert check.startswith("NOT VERIFIED"), check
+        assert why in check, check
+        assert dispatch.inconclusive_request_reason(check) in result["reasons"]  # type: ignore[index]
+        assert not any(r.startswith("CHANGED") for r in result["reasons"])  # type: ignore[index]
+        record = dispatch.parse_record(records(ledger_dir)[0].read_bytes())
+        assert record.result is not None
+        line = dispatch.report_check_line(record.result)
+        assert "request check INCONCLUSIVE" in line
+        # The immediate result and a later show state the same outcome.
+        assert line in s.last_result
+        assert "show it as inconclusive, not as a verdict" in s.last_result
+        assert line in show_run(s)
+        return record.result
+
+    def test_a_missing_launch_bundle_is_inconclusive(
+        self, session: Callable[..., Session], bundle: Bundle, ledger_dir: Path,
+        checkout_tree: Tree, cli: Run,
+    ) -> None:  # fmt: skip
+        import shutil
+
+        kept: list[object] = []
+        hook = self.keep_baseline(ledger_dir, kept)
+        report = good_report(checkout_tree)
+
+        def remove() -> None:
+            hook()
+            shutil.rmtree(bundle.directory)
+
+        s = session(dispatcher=FixtureDispatcher(report=report, on_launch=remove))
+        assert s.action() == "returned:mismatched"
+        self.inconclusive(s, ledger_dir, report, kept[0], "is gone")
+        raw = records(ledger_dir)[0].read_bytes()
+        # A reconnect without the bundle: nothing is active, nothing is launched,
+        # and the record is as the return wrote it.
+        code, out, _ = cli("review", "dispatch", "recover", "--ledger", ledger_dir)
+        assert code == 0
+        assert "no run is recorded as launching, dispatched or ambiguous" in out
+        assert "request check INCONCLUSIVE" in show_run(s)
+        assert records(ledger_dir)[0].read_bytes() == raw
+        assert len(s.dispatcher.launches) == 1
+
+    @NOT_ROOT
+    def test_an_unreadable_launch_bundle_is_inconclusive_and_a_reconnect_agrees(
+        self, session: Callable[..., Session], bundle: Bundle, ledger_dir: Path,
+        checkout_tree: Tree, restore_modes: Callable[[Path], None],
+    ) -> None:  # fmt: skip
+        kept: list[object] = []
+        hook = self.keep_baseline(ledger_dir, kept)
+        request = bundle.directory / "review-request.md"
+        report = good_report(checkout_tree)
+
+        def deny_request() -> None:
+            hook()
+            restore_modes(request)
+
+        s = session(dispatcher=FixtureDispatcher(report=report, on_launch=deny_request))
+        assert s.action() == "returned:mismatched"
+        self.inconclusive(s, ledger_dir, report, kept[0], "could not be read again")
+        raw = records(ledger_dir)[0].read_bytes()
+        # Readable again later: a reconnect reports the recorded run as it was
+        # recorded, launches nothing, and does not verify it after the fact.
+        request.chmod(0o644)
+        assert s.action() == "reported"
+        assert len(s.dispatcher.launches) == 1
+        assert records(ledger_dir)[0].read_bytes() == raw
+        assert "request check INCONCLUSIVE" in show_run(s)
+
+    def test_a_new_return_of_a_legacy_launch_is_inconclusive_with_its_reason(
+        self, session: Callable[..., Session], bundle: Bundle, ledger_dir: Path,
+        checkout_tree: Tree,
+    ) -> None:  # fmt: skip
+        # Version 1 names no bundle and keeps no request check of its own, so the
+        # reason carries why on every later reading.
+        TestRecordsFromBeforeTheBaseline().legacy(
+            bundle, ledger_dir, "launching", "dispatched", handle="agent-1"
+        )
+        s = session()
+        s.legacy_result = True
+        assert s.action() == "returned:mismatched"
+        assert s.dispatcher.launches == []
+        data = run_json(ledger_dir)
+        assert data["schema_version"] == 1  # written back in its own format
+        assert "request" not in data["result"]  # type: ignore[operator]
+        (reason,) = (
+            r for r in data["result"]["reasons"]  # type: ignore[index]
+            if r.startswith(dispatch.INCONCLUSIVE_REQUEST)
+        )  # fmt: skip
+        assert "written before records named their bundle" in reason
+        assert data["result"]["report"] == good_report(checkout_tree)  # type: ignore[index]
+        record = dispatch.parse_record(records(ledger_dir)[0].read_bytes())
+        assert record.result is not None
+        line = dispatch.report_check_line(record.result)
+        shown = show_run(s)
+        for text in (s.last_result, shown):
+            assert line in text
+            assert "written before records named their bundle" in text
+
+    def test_a_verified_match_still_matches(
+        self, session: Callable[..., Session], ledger_dir: Path
+    ) -> None:
+        s = session()
+        assert s.action() == "returned:matched"
+        result = dispatch.parse_record(records(ledger_dir)[0].read_bytes()).result
+        assert result is not None
+        assert dispatch.request_verified(result)
+        assert result.reasons == ()
+        line = dispatch.report_check_line(result)
+        assert "the approved request was verified at the return" in line
+        shown = show_run(s)
+        for text in (s.last_result, shown):
+            assert line in text
+            assert "INCONCLUSIVE" not in text
+
+    def test_a_changed_request_keeps_its_own_diagnosis(
+        self, session: Callable[..., Session], bundle: Bundle, ledger_dir: Path,
+        checkout_tree: Tree,
+    ) -> None:  # fmt: skip
+
+        def tamper() -> None:
+            request = bundle.directory / "review-request.md"
+            request.write_text(request.read_text() + "\nChanged after the launch.\n")
+
+        s = session(
+            dispatcher=FixtureDispatcher(
+                report=good_report(checkout_tree), on_launch=tamper
+            )
+        )
+        assert s.action() == "returned:mismatched"
+        result = dispatch.parse_record(records(ledger_dir)[0].read_bytes()).result
+        assert result is not None
+        assert result.request.startswith("CHANGED")
+        assert not dispatch.request_inconclusive(result)
+        line = dispatch.report_check_line(result)
+        assert line.startswith("report check: MISMATCHED, so this is not presented")
+        for text in (s.last_result, show_run(s)):
+            assert line in text
+            assert "INCONCLUSIVE" not in text
+
+    def test_a_stored_match_with_an_unverified_request_is_read_as_written(
+        self, session: Callable[..., Session], ledger_dir: Path, checkout_tree: Tree,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        s = session()
+        run_no, code, out = follow_skill(s)
+        assert code == 0, out
+        handle = s.dispatcher.launch(s.bundle.instruction, s.model, s.effort)
+        assert s.mark(run_no, "dispatched", "--handle", handle)[0] == 0
+        # The return as the last writer before R12 recorded it: matched while the
+        # request check was NOT VERIFIED, written by that writer's own library.
+        old, _ = earlier(R12_BASE, monkeypatch)
+        path = record_of(ledger_dir, s.key, run_no)
+        before = old.parse_record(path.read_bytes())
+        report = good_report(checkout_tree)
+        checked = old.check_report(report, old.prepared_from_record(before))
+        assert checked.outcome == "matched"
+        at = before.history[-1].at  # returned no earlier than it was dispatched
+        historical = old.returned(
+            before,
+            replace(
+                checked,
+                request=f"NOT VERIFIED: the bundle {s.bundle.directory} is gone, so "
+                "the request the reviewer read cannot be compared with the approved "
+                "one",
+            ),
+            at=at,
+            observation=old.observed(at, before.baseline),
+        )
+        raw = old.dumps_record(historical)
+        path.write_bytes(raw)
+        # This version reads it as written: the stored outcome is kept, and what
+        # was established is stated, without a rewrite.
+        record = dispatch.parse_record(raw)
+        assert record.result is not None
+        assert (record.result.outcome, record.result.reasons) == ("matched", ())
+        assert dispatch.dumps_record(record) == raw
+        line = dispatch.report_check_line(record.result)
+        shown = show_run(s)
+        assert line in shown
+        flat = " ".join(shown.split())
+        assert "recorded as matched under the rule before owner decision R12" in flat
+        assert "NOT established that the reviewer read the approved request" in flat
+        assert "MISMATCHED with an INCONCLUSIVE request check" in flat
+        assert "not rewritten" in flat
+        assert "NOT VERIFIED" in flat
+        assert "verified at the return (a textual check" not in flat
+        # A reconnect reports it, launches nothing and leaves its bytes alone.
+        assert s.action() == "reported"
+        assert len(s.dispatcher.launches) == 1
+        assert path.read_bytes() == raw
+
+    def test_an_older_stored_match_without_a_request_check_is_not_a_verified_one(
+        self,
+    ) -> None:
+        report = "Verdict: pass\n"
+        older = dispatch.Result(
+            "matched", (), hashlib.sha256(report.encode()).hexdigest(), report
+        )
+        assert older.request == dispatch.NO_REQUEST_CHECK
+        assert not dispatch.request_verified(older)
+        line = dispatch.report_check_line(older)
+        assert "recorded as matched under the rule before owner decision R12" in line
+        assert "for an older record, not recorded" in line
+
+    def test_the_contract_and_the_skill_state_the_pilot_choices(self) -> None:
+        contract = " ".join(
+            (ROOT / "docs" / "review-dispatch-contract.md").read_text().split()
+        )
+        skill = " ".join(
+            (ROOT / ".claude" / "skills" / "omnitient-review-dispatch" / "SKILL.md")
+            .read_text()
+            .split()
+        )
+        for text in (contract, skill):
+            assert "INCONCLUSIVE request check" in text
+            assert "not rewritten" in text
+        assert "Owner decision for the pilot (R12)" in contract
+        assert "Owner decision for the pilot (R11)" in contract
+        assert "Owner decision for the pilot (R13)" in contract
+        assert "does not by itself mismatch the report" not in contract

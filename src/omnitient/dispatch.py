@@ -337,6 +337,74 @@ class Result:
     request: str = NO_REQUEST_CHECK
 
 
+# The request check's text when the approved request was read again and verified
+# at the return. Every other text (NOT VERIFIED, CHANGED, not recorded) is not.
+REQUEST_VERIFIED = "verified:"
+# The reason a report is not taken as a verdict when the approved request could
+# not be verified at the return (owner decision R12).
+INCONCLUSIVE_REQUEST = "INCONCLUSIVE request check"
+
+
+def request_verified(result: Result) -> bool:
+    """Whether the approved request was read again and verified at the return."""
+    return result.request.startswith(REQUEST_VERIFIED)
+
+
+def inconclusive_request_reason(check: str) -> str:
+    """The reason kept with a result whose request check was NOT VERIFIED.
+
+    It repeats the check, because a record of version 1 or 2 keeps the reasons
+    and not the check itself, so the reason must say why on every later reading.
+    """
+    return (
+        f"{INCONCLUSIVE_REQUEST}: the approved request could not be verified when "
+        "the run was recorded as returned, so it is not established that the "
+        "reviewer read the approved request, and the report is not taken as a "
+        f"verdict on the prepared candidate (the check found: {check})"
+    )
+
+
+def request_inconclusive(result: Result) -> bool:
+    return any(r.startswith(INCONCLUSIVE_REQUEST) for r in result.reasons)
+
+
+def report_check_line(result: Result) -> str:
+    """The outcome of the report check, stated alike by ``result`` and ``show``.
+
+    A stored ``matched`` result whose request check is not verified was written
+    under the rule before owner decision R12. It is shown as recorded, never
+    rewritten, and never as a verdict that rests on the approved request.
+    """
+    if result.outcome == "mismatched":
+        if request_inconclusive(result):
+            return (
+                "report check: MISMATCHED, request check INCONCLUSIVE: the approved "
+                "request could not be verified at the return, so this is not "
+                "presented as a verdict on the prepared candidate, neither as a "
+                "pass nor as a failure"
+            )
+        return (
+            "report check: MISMATCHED, so this is not presented as a verdict on the "
+            "prepared candidate"
+        )
+    if request_verified(result):
+        return (
+            "report check: the report names the prepared candidate and tree and "
+            "states a verdict, and the approved request was verified at the return "
+            "(a textual check; it cannot show that the report is complete)"
+        )
+    return (
+        "report check: recorded as matched under the rule before owner decision "
+        "R12, while the approved request was NOT VERIFIED at the return (or, for "
+        "an older record, not recorded): the report names the prepared candidate "
+        "and tree and states a verdict, but it is NOT established that the "
+        "reviewer read the approved request. This version records such a return "
+        "as MISMATCHED with an INCONCLUSIVE request check; this record is shown as "
+        "written and is not rewritten, so do not present it as a verdict resting "
+        "on the approved request"
+    )
+
+
 @dataclass(frozen=True)
 class Snapshot:
     """What the coordinator observed of one checkout at one moment.
@@ -2307,15 +2375,7 @@ def run_lines(record: Record) -> list[str]:
         lines.append(f"    {bundle_source_text(record)}")
     if record.result is not None:
         r = record.result
-        lines.append(
-            "  report check: "
-            + (
-                "the report names the prepared candidate and tree"
-                if r.outcome == "matched"
-                else "MISMATCHED, so this is not presented as a verdict on the "
-                "prepared candidate"
-            )
-        )
+        lines.append(f"  {report_check_line(r)}")
         lines += [f"    {reason}" for reason in r.reasons]
         lines.append(f"  report sha-256: {r.report_sha256}")
         lines.append(f"  approved request, read again at the return: {r.request}")

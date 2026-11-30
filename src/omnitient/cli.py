@@ -1925,6 +1925,15 @@ def _bundle_label(path: str) -> str:
     )
 
 
+def _not_verified(check: str) -> tuple[str, str]:
+    """A request check that could not be verified, with the reason it gives.
+
+    Owner decision R12: a report whose approved request cannot be verified at the
+    return is inconclusive, so the result is ``mismatched`` with that reason.
+    """
+    return check, dispatch.inconclusive_request_reason(check)
+
+
 def _request_check(before: dispatch.Record) -> tuple[str, str | None]:
     """The approved request read again: what was found and why it fails, if so.
 
@@ -1933,33 +1942,33 @@ def _request_check(before: dispatch.Record) -> tuple[str, str | None]:
     preparation (written before a launch recorded its own, or launched without
     one) is NOT VERIFIED: nothing shows that directory is the one the reviewer
     read, so it is not read as if it were. ``None`` as the second value means the
-    request is the approved one, or could not be established (then the text says
-    so); a string is the reason the request is no longer the approved one. Every
-    diagnostic of the bundle's check is escaped and bounded before it is kept.
+    request is the approved one; a string is the reason the report is not taken
+    as a verdict: the request is no longer the approved one (CHANGED), or it
+    could not be verified (NOT VERIFIED, which makes the request check
+    INCONCLUSIVE under owner decision R12). Every diagnostic of the bundle's
+    check is escaped and bounded before it is kept.
     """
     if before.bundle is None:
-        return "not checked: this record does not name its bundle", None
+        return _not_verified(
+            "NOT VERIFIED: this record was written before records named their "
+            "bundle, so the bundle the reviewer read is not known, and the request "
+            "the reviewer read is not established as the approved one"
+        )
     if before.version < dispatch.LAUNCH_SCHEMA_VERSION or not before.bundle_at_launch:
-        return (
-            (
-                "NOT VERIFIED: the bundle directory of this record was recorded when "
-                "the run was prepared and not captured with the launch (a record "
-                "written before launches recorded their bundle), so it is not shown "
-                "to be the directory the reviewer read, and the request the reviewer "
-                "read is not established as the approved one"
-            ),
-            None,
+        return _not_verified(
+            "NOT VERIFIED: the bundle directory of this record was recorded when "
+            "the run was prepared and not captured with the launch (a record "
+            "written before launches recorded their bundle), so it is not shown "
+            "to be the directory the reviewer read, and the request the reviewer "
+            "read is not established as the approved one"
         )
     folder = Path(before.bundle)
     named = _bundle_label(before.bundle)
     try:
         if not folder.exists():
-            return (
-                (
-                    f"NOT VERIFIED: {named} is gone, so the request the reviewer "
-                    "read cannot be compared with the approved one"
-                ),
-                None,
+            return _not_verified(
+                f"NOT VERIFIED: {named} is gone, so the request the reviewer "
+                "read cannot be compared with the approved one"
             )
         prepared, _ = _dispatch_prepared(folder)
     except OmnitientError as exc:
@@ -1968,13 +1977,10 @@ def _request_check(before: dispatch.Record) -> tuple[str, str | None]:
         )
         if any(d.code == BUNDLE_UNREADABLE for d in exc.diagnostics):
             # Nothing shows what the bundle holds now: not a change, not verified.
-            return (
-                (
-                    f"NOT VERIFIED: {named} could not be read again ({why}), so the "
-                    "request the reviewer read cannot be compared with the approved "
-                    "one"
-                ),
-                None,
+            return _not_verified(
+                f"NOT VERIFIED: {named} could not be read again ({why}), so the "
+                "request the reviewer read cannot be compared with the approved "
+                "one"
             )
         return (
             f"CHANGED: {named} no longer verifies ({why})",
@@ -1987,12 +1993,9 @@ def _request_check(before: dispatch.Record) -> tuple[str, str | None]:
         why = dispatch.bounded_diagnostic(
             exc.strerror or type(exc).__name__, _WHY_CHARS
         )
-        return (
-            (
-                f"NOT VERIFIED: {named} could not be read again ({why}), so the "
-                "request the reviewer read cannot be compared with the approved one"
-            ),
-            None,
+        return _not_verified(
+            f"NOT VERIFIED: {named} could not be read again ({why}), so the "
+            "request the reviewer read cannot be compared with the approved one"
         )
     if prepared.key != before.key:
         return (
@@ -2007,7 +2010,8 @@ def _request_check(before: dispatch.Record) -> tuple[str, str | None]:
         )
     return (
         (
-            f"verified: {named} still verifies and holds request sha-256 "
+            f"{dispatch.REQUEST_VERIFIED} {named} still verifies and holds request "
+            "sha-256 "
             f"{before.key.request_sha256} (read when the run was recorded as "
             "returned; the reviewer's own reading is not observed)"
         ),
@@ -2142,25 +2146,18 @@ def cmd_dispatch_result(args: argparse.Namespace) -> int:
             "the run has no recorded handle, so the report is tied to it only by the "
             "run number you named"
         )
-    if result.outcome == "matched":
-        _out(
-            "report check: the report names the prepared candidate and tree and "
-            "states a verdict (a textual check; it cannot show that the report is "
-            "complete)"
-        )
-        if not request.startswith("verified"):
-            _out(
-                "the request the reviewer read is NOT established as the approved "
-                "one (see the approved request line above): present the verdict "
-                "as one on the candidate and tree the report names, with that "
-                "limit, and not as resting on the approved request"
-            )
-    else:
-        _out(
-            "report check: MISMATCHED. This is not a verdict on the prepared "
-            "candidate; show it as a mismatch"
-        )
+    # The same statement 'show' prints for this run on every later reading.
+    _out(dispatch.report_check_line(result))
+    if result.outcome == "mismatched":
         _shown(f"    {reason}" for reason in result.reasons)
+        if dispatch.request_inconclusive(result):
+            _out(
+                "show it as inconclusive, not as a verdict: the run is recorded as "
+                "returned with the report exactly as returned and its SHA-256, the "
+                "original baseline, the after check and why the request could not "
+                "be verified, and 'review dispatch show' prints the same outcome "
+                "on every later reading"
+            )
         _out(
             "the check is textual and cannot establish what the report concludes; "
             "the report is kept exactly as returned, and 'review dispatch show' "
