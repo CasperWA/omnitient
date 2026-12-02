@@ -40,7 +40,6 @@ from typing import Any, Literal, cast
 from omnitient import review
 from omnitient.errors import OmnitientError, refusal
 from omnitient.overview_render import escape_text
-from omnitient.render import code_span
 from omnitient.rules import ENGINE_ID, PACKAGE_ID, SHA256, TIMESTAMP
 from omnitient.safeio import loads_strict
 
@@ -235,6 +234,19 @@ LEDGER_TRUST = (
 )
 
 # What two snapshots can and cannot establish, stated wherever one is shown.
+# What a ledger without a record cannot tell apart (owner decision R11, review
+# F-5, adversarial T-2): it is shown by recovery and by the preview whenever the
+# ledger directory is absent or holds no record at all.
+LEDGER_CONTINUITY = (
+    "ledger continuity is NOT established: a ledger that holds no record looks "
+    "the same at its first use and after it was lost, renamed, emptied or "
+    "replaced. It is a first use only when the owner confirms that this ledger "
+    "was never used for a review. If it was used before, or that is not known, "
+    "a reviewer of the review may still be active without being listed here: "
+    "before a new launch is offered, establish from independent evidence (the "
+    "runtime's own record of its agents) that no reviewer of the review may "
+    "still be active (docs/review-dispatch-contract.md section 4.5)"
+)
 OBSERVATION_LIMITS = (
     "two snapshots show only what differs between two moments",
     (
@@ -740,11 +752,10 @@ class Prepared:
 def repository_line(repository: str) -> str:
     """The line of a regular request that names its repository.
 
-    Exactly as ``review prepare`` writes it (section A of the request); the
-    request itself is not changed, and a test reads this line from a real
-    bundle, so the two cannot drift apart unseen.
+    The very function ``review prepare`` writes it with (section A of the
+    request); the request itself is not changed.
     """
-    return f"- Repository: {code_span(escape_text(repository))} (escaped)"
+    return review.repository_line(repository)
 
 
 def prepared_from_bundle(
@@ -806,30 +817,52 @@ def prepared_from_bundle(
     tree = cast(str, ids["candidate_tree"])
     text = request.decode("utf-8", "replace")
     lines = text.splitlines()
-    match = re.search(r"^- Package: `([^`\n]+)`$", text, re.MULTILINE)
+    package_id = review.header_package(text)
     if (
-        match is None
-        or not PACKAGE_ID.fullmatch(match.group(1))
-        or candidate not in text
-        or tree not in text
+        package_id is None
+        or not PACKAGE_ID.fullmatch(package_id)
         or not lines
         or lines[-1] != review.end_marker_for(candidate)
     ):
         raise refusal(
             "dispatch.bundle_request",
-            "the request file does not name the package, the candidate commit and "
-            "its tree, or does not end with the candidate's end marker, as the "
-            "manifest says it should",
+            "the request file does not begin with the generated comparison header "
+            "that 'review prepare' writes, or does not end with the candidate's end "
+            "marker, as the manifest says it should",
         )
-    if repository_line(repository) not in lines:
-        # The checkout observed before and after the run is the manifest's
-        # repository, and the reviewer is directed by the request, whose digest
-        # is in the key: the two must name the same checkout (adversarial T-1).
+    # The owner confirms what the manifest gives (the preview shows it), the
+    # coordinator observes the manifest's repository, and the reviewer is
+    # directed by the request's own header, whose digest is in the key. Each fact
+    # is therefore compared with the one line of the generated header that
+    # states it, and never with a line that merely looks like it further down,
+    # in the quoted package handoff (review F-2, adversarial T-1).
+    wrong = review.header_disagreements(
+        text,
+        review.HeaderFacts(
+            revision,
+            repository,
+            cast(str, ids["base_commit"]),
+            candidate,
+            tree,
+            cast(str, basis),
+            cast(str, ids["basis_commit"]),
+            cast(str, ids["basis_tree"]),
+        ),
+    )
+    if "repository" in wrong:
         raise refusal(
             "dispatch.bundle_repository",
-            "the manifest's repository is not the repository the request file "
-            "names, so the checkout the coordinator would observe is not shown to "
-            "be the one the reviewer is directed to; prepare again with a new "
+            "the manifest's repository is not the repository that the request's "
+            "generated comparison header names, so the checkout the coordinator "
+            "would observe is not shown to be the one the reviewer is directed to; "
+            "prepare again with a new directory",
+        )
+    if wrong:
+        raise refusal(
+            "dispatch.bundle_comparison",
+            "the manifest and the request's generated comparison header disagree "
+            f"about the {', '.join(wrong)}, so what the owner would confirm is not "
+            "shown to be what the reviewer is given; prepare again with a new "
             "directory",
         )
     key = RunKey(
@@ -843,7 +876,7 @@ def prepared_from_bundle(
     known = {cast(str, v) for v in ids.values()} | {revision, sha256}
     return Prepared(
         key,
-        match.group(1),
+        package_id,
         cast(str, basis),
         cast(str, ids["basis_commit"]),
         cast(str, ids["basis_tree"]),
@@ -1175,6 +1208,30 @@ def attach_handle(
     )
 
 
+def _under_r12(result: Result) -> Result:
+    """``result`` as a new return may record it under owner decision R12."""
+    reasons = result.reasons
+    if request_verified(result):
+        pass
+    elif result.request.startswith("CHANGED"):
+        if not reasons:
+            reasons = (
+                (
+                    "the approved request changed after the launch (the check "
+                    f"found: {result.request}), so what the reviewer read is not "
+                    "established as the approved request"
+                ),
+            )
+    elif not request_inconclusive(result):
+        reasons = (*reasons, inconclusive_request_reason(result.request))
+    outcome: Literal["matched", "mismatched"] = (
+        "mismatched" if reasons else result.outcome
+    )
+    if outcome == result.outcome and reasons == result.reasons:
+        return result
+    return replace(result, outcome=outcome, reasons=reasons)
+
+
 def returned(
     record: Record,
     result: Result,
@@ -1188,6 +1245,15 @@ def returned(
 
     What the runtime reported of the model and the effort is recorded only if it
     reported it; nothing is taken from the request.
+
+    Owner decision R12 is applied here, in the one writer of every new result,
+    and not only by the command that calls it (adversarial T-5): a result whose
+    request check is not ``verified`` (``NOT VERIFIED``, or not recorded at all)
+    and that does not already say why is given the ``INCONCLUSIVE request check``
+    reason, so a new result is never a plain ``matched`` without a verified
+    request. ``CHANGED`` keeps its own reason, which its caller gives, and is
+    given one if it has none. A result with any reason is ``mismatched``. Records already written are read as they
+    were written (:func:`parse_record`), never through here.
     """
     if record.state not in ("dispatched", "ambiguous"):
         raise refusal(
@@ -1195,6 +1261,7 @@ def returned(
             f"a report belongs to a run that was dispatched, not to one in the "
             f"state {record.state}; if it was launched, record that first",
         )
+    result = _under_r12(result)
     done = _advance(
         record,
         "returned",
@@ -1235,8 +1302,6 @@ STEP_TEXT: Mapping[Step, str] = {
 
 _TOKEN = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{12,64}(?![0-9A-Za-z])")
 _ABOUT = re.compile(r"\b(?:candidate|tree)\b", re.IGNORECASE)
-_CANDIDATE_WORD = re.compile(r"\bcandidate\b", re.IGNORECASE)
-_TREE_WORD = re.compile(r"\btree\b", re.IGNORECASE)
 _OUTCOME = (
     r"(?:approved?|accept(?:ed)?|changes[ _-](?:required|requested)|reject(?:ed)?|"
     r"pass(?:ed)?|fail(?:ed)?|blocked|ready|not[ _-]ready|no[ _-]findings|clean)"
@@ -1352,21 +1417,11 @@ class _Capped:
 # ID"). Words and separators share no character, so a long run is matched in one
 # pass.
 _DIRECTLY_NAMED = re.compile(
-    r"(?:[\s:*_`'\"()=-]|\b(?:commit|object|id|sha|sha-?1|hash|revision|is|was|"
+    r"(?:[\s:*_`'\"()=|-]|\b(?:commit|object|id|sha|sha-?1|hash|revision|is|was|"
     r"reviewed|inspected|examined|checked|actually|used|under|review)\b)*"
     r"(?<![0-9A-Za-z])(?P<id>[0-9a-f]{12,64})(?![0-9A-Za-z])",
     re.IGNORECASE,
 )
-
-
-def _labelled(report: str, word: re.Pattern[str], full_id: str) -> bool:
-    """Whether a line with ``word`` names ``full_id`` (or a prefix of 12 or more)."""
-    for line in report.splitlines():
-        if word.search(line) and any(
-            full_id.startswith(t) for t in _TOKEN.findall(line)
-        ):
-            return True
-    return False
 
 
 # The comparison's own wording, as the regular request prints it and a reviewer
@@ -1448,24 +1503,43 @@ def _id_name(token: str, prepared: Prepared) -> str | None:
     return None
 
 
-def _wrong_roles(report: str, prepared: Prepared) -> list[str]:
-    """Where the report names an id of the comparison in another id's role.
+@dataclass(frozen=True)
+class _Roles:
+    """What the report says it reviewed, read role by role (:func:`_roles`)."""
+
+    wrong: list[str]
+    candidate_named: bool
+    tree_named: bool
+
+
+def _roles(report: str, prepared: Prepared) -> _Roles:
+    """The ids the report names in a role, each read in its role first.
 
     The id that directly follows the word candidate or tree ("candidate commit:
-    ID", "Reviewed tree: ID") is the one the report says it reviewed, so it must
-    be the prepared candidate commit or candidate tree, and the right ids
-    standing on another line, in a correct header, do not change that (review
-    T-3). Two statements are read in the roles of the basis instead: the
+    ID", "Reviewed tree: ID", "| Candidate tree | ID |") is in the role of that
+    word, and the role is decided before the id is compared with anything (review
+    F-1). Two statements put it in a role of the basis instead: the
     comparison-basis clause the request itself prints (:data:`_BASIS_CLAUSE`),
     and the word tree directly after a basis label ("Basis tree: ID", "Merge base
-    tree: ID", review F-2); there the id must be the basis commit or basis tree.
-    A line that names the base beside the candidate ("the candidate differs from
-    ID") names nothing in a role, and an id that is not of the comparison is
-    listed by the scan of :func:`check_report`. Each line is read once, with its
-    clauses found once, and a label is read only for an id in the wrong role.
+    tree: ID", review F-2); there it must be the basis commit or basis tree.
+    Otherwise it is in the role of the reviewed candidate or tree, and must be
+    the prepared candidate commit or candidate tree, whatever the right ids
+    elsewhere say (review T-3).
+
+    The affirmative evidence the check needs is an id in the role of the
+    reviewed candidate that is the prepared candidate commit, and one in the
+    role of the reviewed tree that is the prepared candidate tree. The right id
+    on a line about the basis ("Basis tree: CANDIDATE-TREE"), or merely on a line
+    that says tree, is not that evidence (review F-1, adversarial T-4). A line
+    that names the base beside the candidate ("the candidate differs from ID")
+    names nothing in a role, and an id that is not of the comparison is listed by
+    the scan of :func:`check_report`. Each line is read once, with its clauses
+    found once and only for a line that names an id in a role, and the label
+    before a word is read in a window of fixed size.
     """
     key = prepared.key
     found = _Capped("further statements that name an id in another role")
+    candidate_named = tree_named = False
     for line in report.splitlines():
         spans: _Spans | None = None
         for occurrence in _ABOUT.finditer(line):
@@ -1474,16 +1548,6 @@ def _wrong_roles(report: str, prepared: Prepared) -> list[str]:
                 continue
             token = named.group("id")
             tree = occurrence.group().lower() == "tree"
-            role, expected = (
-                ("tree", key.candidate_tree)
-                if tree
-                else ("candidate", key.candidate_commit)
-            )
-            if expected.startswith(token):
-                continue
-            name = _id_name(token, prepared)
-            if name is None:
-                continue
             if spans is None:
                 spans = _Spans(line)
             if spans.holds(occurrence):
@@ -1494,14 +1558,25 @@ def _wrong_roles(report: str, prepared: Prepared) -> list[str]:
                 )
             elif tree and _basis_labelled(line, occurrence.start(), prepared.basis):
                 role, expected = "basis tree", prepared.basis_tree
+            elif tree:
+                role, expected = "tree", key.candidate_tree
+            else:
+                role, expected = "candidate", key.candidate_commit
             if expected.startswith(token):
+                if role == "tree":
+                    tree_named = True
+                elif role == "candidate":
+                    candidate_named = True
+                continue
+            name = _id_name(token, prepared)
+            if name is None:
                 continue
             found.add(
                 f"the report presents {token[:12]}, which is {name}, as the {role}, "
                 f"and not the prepared {role}: it may be about another commit, and "
                 "ids elsewhere in it do not change that"
             )
-    return found.items()
+    return _Roles(found.items(), candidate_named, tree_named)
 
 
 def _verdict_lines(report: str) -> list[str]:
@@ -1547,18 +1622,32 @@ _REFERS_BACK = re.compile(
 # What directly follows the word verdict and says there is none to give, or none
 # yet: "verdict withheld", "the final verdict is still pending", "final verdict:
 # awaiting the second check", "verdict to be determined", "the verdict has yet to
-# be given". It is read as what is said of the verdict itself, directly after the
-# word, so words that describe something else later in the clause ("this verdict
-# leaves two issues open") do not withhold a verdict (review F-3).
+# be given", and the same after the auxiliary verbs and sentence adverbs that
+# commonly stand between ("The final verdict is therefore withheld", "The final
+# verdict will remain pending", "the verdict must, for now, be deferred"). It is
+# read as what is said of the verdict itself, directly after the word and those
+# few words, so words that describe something else later in the clause ("this
+# verdict leaves two issues open") do not withhold a verdict (review F-3).
+# The words between are a closed list of at most six, and words and separators
+# share no character, so a long run is given up in time proportional to it.
+_BETWEEN = (
+    r"(?:is|was|are|were|be|been|being|will|would|shall|should|must|may|might|"
+    r"can|could|has|have|had|remains?|remained|stays?|stayed|left|kept|therefore|"
+    r"thus|hence|accordingly|consequently|so|still|yet|currently|now|hereby|also|"
+    r"again|effectively|necessarily|formally|explicitly|deliberately|temporarily|"
+    r"for\s+now|as\s+yet|at\s+(?:this|that)\s+(?:point|stage|time)|"
+    r"for\s+the\s+(?:time\s+being|moment))"
+)
 _NO_VERDICT_AFTER = re.compile(
     rf"{_SEPARATORS}{_ABOUT_WHAT}"
     r"(?:(?:(?:has|have|is)\s+yet\s+to\s+be)\b"
-    rf"|(?:(?:is|was|are|remains?|stays?|will\s+be|has\s+been)\b{_SEPARATORS})?"
-    rf"(?:(?:still|yet|currently|as\s+yet|for\s+now)\b{_SEPARATORS})?"
+    rf"|(?:{_BETWEEN}\b[\s:*_`>=,-]*){{0,6}}"
     r"(?:withh[eo]ld|withheld|withdrawn|retracted|rescinded|revoked|superseded|"
     r"not|unknown|undetermined|unclear|pending|open|deferred|postponed|none|n/a|"
-    r"tbd|unavailable|unresolved|inconclusive|suspended|outstanding|"
-    r"await(?:ed|ing|s)?|to\s+be\s+(?:determined|decided|confirmed|given))\b)",
+    r"tbd|unavailable|unresolved|inconclusive|suspended|outstanding|reserved|"
+    r"incomplete|provisional|preliminary|tentative|on\s+hold|held\s+back|"
+    r"await(?:ed|ing|s)?|"
+    r"to\s+be\s+(?:determined|decided|confirmed|given|reached|made|issued))\b)",
     re.IGNORECASE,
 )
 
@@ -1773,30 +1862,34 @@ def check_report(report: str, prepared: Prepared) -> Result:
     """Whether a report is a verdict on the prepared candidate and tree.
 
     A textual check, and no more than that. It matches only when all of these
-    hold: a line that says candidate names the prepared candidate commit, a line
-    that says tree names the prepared candidate tree (an id is named in full or
-    by a prefix of 12 or more hexadecimal digits), no line about the candidate or
-    the tree names a different id (ids of the comparison itself, such as the
-    base, the basis, the package revision and the request's digest, are not
-    different), no id of the comparison is named in the role of the reviewed
-    candidate or tree (:func:`_wrong_roles`), the report states a verdict, and it
-    does not say that the review could not be performed. A report that names the right ids only to say that
-    the check failed is therefore not a verdict. The check cannot show that the
+    hold: the report names the prepared candidate commit in the role of the
+    reviewed candidate and the prepared candidate tree in the role of the
+    reviewed tree, each role decided before the id is compared (:func:`_roles`;
+    an id is named in full or by a prefix of 12 or more hexadecimal digits), no
+    line about the candidate or the tree names a different id (ids of the
+    comparison itself, such as the base, the basis, the package revision and the
+    request's digest, are not different), no id of the comparison is named in
+    another id's role, the report states a verdict, and it does not say that the
+    review could not be performed. A report that names the right ids only to say
+    that the check failed is therefore not a verdict. The check cannot show that the
     report is complete, that it is the report of this run, or that the review
     concerns the change; the CLI adds the checks it can make (the runtime's
     status and handle of the run, and a report already recorded for another run),
     and what remains is the owner's judgement.
     """
-    key = prepared.key
-    reasons: list[str] = _wrong_roles(report, prepared)
-    if not _labelled(report, _CANDIDATE_WORD, key.candidate_commit):
+    roles = _roles(report, prepared)
+    reasons: list[str] = list(roles.wrong)
+    if not roles.candidate_named:
         reasons.append(
-            "no line of the report that says candidate names the prepared "
-            "candidate commit"
+            "the report does not name the prepared candidate commit in the role of "
+            "the reviewed candidate (directly after the word candidate, outside a "
+            "statement about the comparison's basis)"
         )
-    if not _labelled(report, _TREE_WORD, key.candidate_tree):
+    if not roles.tree_named:
         reasons.append(
-            "no line of the report that says tree names the prepared candidate tree"
+            "the report does not name the prepared candidate tree in the role of "
+            "the reviewed tree (directly after the word tree, outside a statement "
+            "about the comparison's basis, so a basis tree label is not it)"
         )
     other = _Capped("further ids on lines about the candidate or tree")
     for line in report.splitlines():
@@ -2288,6 +2381,40 @@ def siblings(everything: Sequence[Record], key: RunKey) -> list[Record]:
         and r.state in ACTIVE
         and review_identity(r.key) == review_identity(key)
     ]
+
+
+def ended_elsewhere(everything: Sequence[Record], key: RunKey) -> list[Record]:
+    """Runs of the same review under another request that have ended.
+
+    After a run returned or failed, ordinary checkout drift gives a new request,
+    and so a new key with no runs of its own. The review is the same one, so a
+    launch for the new key is a further run of it and not a first one: it is
+    offered only as the owner's explicit choice, with the earlier result shown
+    (adversarial T-8).
+    """
+    return [
+        r
+        for r in everything
+        if r.key_id != key.key_id
+        and r.state in ("returned", "failed")
+        and review_identity(r.key) == review_identity(key)
+    ]
+
+
+def ended_lines(found: Sequence[Record]) -> list[str]:
+    lines = []
+    for record in found:
+        outcome = (
+            f", report check {record.result.outcome}"
+            if record.result is not None
+            else ""
+        )
+        lines.append(
+            f"run {record.run:02d} under dispatch key {record.key_id} (request "
+            f"{record.key.request_sha256}) {record.state}{outcome}, handle "
+            f"{record.handle or 'none'}"
+        )
+    return lines
 
 
 def review_identity(key: RunKey) -> tuple[str, ...]:

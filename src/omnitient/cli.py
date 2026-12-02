@@ -1292,6 +1292,8 @@ class _DispatchFacts:
     runs: list[dispatch.Record]
     others: list[dispatch.Record]
     unreadable: list[str]
+    ended: list[dispatch.Record]
+    ledger_empty: bool
 
     @property
     def token(self) -> str:
@@ -1327,6 +1329,8 @@ def _dispatch_facts(args: argparse.Namespace) -> _DispatchFacts:
         ledger.read_runs(path, prepared.key.key_id),
         dispatch.siblings(everything, prepared.key),
         unreadable,
+        dispatch.ended_elsewhere(everything, prepared.key),
+        not everything and not unreadable,
     )
 
 
@@ -1487,6 +1491,22 @@ def _active_selection_lines(active: Sequence[dispatch.Record]) -> list[str]:
     return lines
 
 
+def _rerun_lines(ended: Sequence[dispatch.Record]) -> list[str]:
+    """What the owner is shown when the review already ended under another key."""
+    return [
+        (
+            "this review has already run under another request (the request names "
+            "the checkout's branch and HEAD, so a new preparation after the "
+            "checkout moved has another key): "
+            + "; ".join(dispatch.ended_lines(ended))
+            + ". Show that result with 'omnitient review dispatch show --key KEY'. "
+            "A launch now is a further run of the same review, not a first one, "
+            "so it is offered only as the owner's explicit choice of a new run "
+            "('begin --new-run' with the tokens below)"
+        )
+    ]
+
+
 def cmd_dispatch_preview(args: argparse.Namespace) -> int:
     facts = _dispatch_facts(args)
     _shown(
@@ -1501,6 +1521,8 @@ def cmd_dispatch_preview(args: argparse.Namespace) -> int:
     _out("the coordinator supplies exactly this one generated instruction:")
     _out(facts.instruction)
     _shown(_coordinator_code_lines(facts.prepared))
+    if facts.ledger_empty:
+        _shown([dispatch.LEDGER_CONTINUITY])
     problems = _ledger_blockers(facts.others, facts.unreadable)
     try:
         now = _observe_checkout(facts.prepared)
@@ -1576,10 +1598,13 @@ def cmd_dispatch_preview(args: argparse.Namespace) -> int:
         _out(WITHHELD)
         _out("nothing was launched and nothing was written")
         return EXIT_OK
+    rerun = not facts.runs and bool(facts.ended)
+    if rerun:
+        _shown(_rerun_lines(facts.ended))
     _out(OFFERED)
     _out(f"dispatch token: {facts.token}")
     token = facts.launch_token()
-    if dispatch.next_step(last) == "launch" and changed is None:
+    if dispatch.next_step(last) == "launch" and changed is None and not rerun:
         _out(f"launch token: {token}")
     else:
         # The owner may choose a new run. The run that 'begin --new-run' records
@@ -1651,7 +1676,16 @@ def cmd_dispatch_begin(args: argparse.Namespace) -> int:
                 "or pass --new-run only on the owner's explicit choice"
             )
             return EXIT_NOT_READY
-        if args.new_run and not runs:
+        ended = dispatch.ended_elsewhere(everything, key)
+        if ended and not runs and not args.new_run:
+            _shown(_rerun_lines(ended))
+            _err(
+                "omnitient review dispatch: this review already ran under another "
+                "request, so a launch is a further run; pass --new-run only on the "
+                "owner's explicit choice; nothing was written"
+            )
+            return EXIT_NOT_READY
+        if args.new_run and not runs and not ended:
             _err(
                 "omnitient review dispatch: error: --new-run asks for a run after "
                 "an earlier one, and none is recorded"
@@ -1770,10 +1804,24 @@ def _handle_elsewhere(
     """The other runs of the whole ledger that hold ``handle``.
 
     A handle names one agent, which runs one launch: it is never attached to a
-    second run, under this key or another (adversarial T-4). Only records that
-    can be read are known; damage is shown by the commands that list it.
+    second run, under this key or another (adversarial T-4). A record that cannot
+    be read, or a gap in a numbering, could hold it too, so then the handle is
+    refused rather than attached (adversarial T-7).
     """
-    everything, _ = held.everything()
+    everything, problems = held.everything()
+    if problems:
+        # A record that cannot be read, or a missing one, could hold this handle,
+        # so it is not established that the handle is this run's alone: it is not
+        # attached, and the run stays as it is, pending (adversarial T-7).
+        raise refusal(
+            "dispatch.handle_unverifiable",
+            f"the handle {handle} is not attached: the ledger holds records that "
+            "cannot be read or are missing from their numbering ("
+            + dispatch.bounded_diagnostic("; ".join(problems), _WHY_CHARS)
+            + "), and one of them could hold this handle for another run. The run "
+            "is kept as it is and stays pending; nothing was changed. "
+            + RESTORE_DAMAGED,
+        )
     return [
         f"run {r.run:02d} under dispatch key {r.key_id} ({r.state})"
         for r in everything
@@ -1784,7 +1832,7 @@ def _handle_elsewhere(
 def cmd_dispatch_mark(args: argparse.Namespace) -> int:
     with ledger.locked(_ledger_path(args)) as held:
         before = _run_of(held, args.key, args.run)
-        if args.handle is not None:
+        if args.handle is not None and args.handle != before.handle:
             elsewhere = _handle_elsewhere(held, args.handle, args.key, args.run)
             if elsewhere:
                 raise refusal(
@@ -1879,31 +1927,72 @@ def _damaged_siblings(problems: Sequence[str]) -> None:
         )
 
 
+INCONCLUSIVE_COMPARISON = "INCONCLUSIVE comparison check"
+
+
 def _prepared_for_result(
     args: argparse.Namespace, before: dispatch.Record
-) -> dispatch.Prepared:
+) -> tuple[dispatch.Prepared | None, str | None]:
     """What the report is checked against: the record's own comparison.
 
     A bundle named on the command line must verify and be the one the run was
     recorded for. Without one, the record carries the comparison itself (from
     schema version 3), so a run is reported without preparing again.
+
+    A record of version 1 or 2 does not hold the tree of the comparison basis,
+    so it needs the bundle for that. When the bundle is not named, is gone,
+    cannot be read or does not verify, the comparison is not available, and the
+    second value says which evidence was missing: the run, whose completion and
+    handle were already established, is then recorded as inconclusive with its
+    report, its digest and its after check, and is never left active for want of
+    it (owner decision R12, review F-4, adversarial T-6). A bundle that verifies
+    and belongs to another run is refused, and nothing is changed.
     """
+    legacy = dispatch.prepared_from_record(before) is None
     if args.bundle is not None:
-        prepared, _ = _dispatch_prepared(args.bundle)
+        named = _bundle_label(str(args.bundle))
+        try:
+            if legacy and not Path(args.bundle).exists():
+                return None, _comparison_unavailable(before, f"{named} is gone")
+            prepared, _ = _dispatch_prepared(args.bundle)
+        except OmnitientError as exc:
+            if not legacy:
+                raise
+            why = dispatch.bounded_diagnostic(
+                "; ".join(d.message for d in exc.diagnostics), _WHY_CHARS
+            )
+            unreadable = any(d.code == BUNDLE_UNREADABLE for d in exc.diagnostics)
+            state = "could not be read" if unreadable else "does not verify"
+            return None, _comparison_unavailable(before, f"{named} {state} ({why})")
+        except OSError as exc:
+            if not legacy:
+                raise
+            why = dispatch.bounded_diagnostic(
+                exc.strerror or type(exc).__name__, _WHY_CHARS
+            )
+            return None, _comparison_unavailable(
+                before, f"{named} could not be read ({why})"
+            )
         if prepared.key != before.key:
             raise refusal(
                 "dispatch.key_mismatch",
                 "the bundle is not the one this run was recorded for",
             )
-        return prepared
+        return prepared, None
     found = dispatch.prepared_from_record(before)
     if found is None:
-        raise refusal(
-            "dispatch.bundle_required",
-            "this record was written before it held the whole comparison, so "
-            "--bundle must name the bundle the run was prepared from",
-        )
-    return found
+        return None, _comparison_unavailable(before, "no bundle was named (--bundle)")
+    return found, None
+
+
+def _comparison_unavailable(before: dispatch.Record, why: str) -> str:
+    """The reason a legacy report is not checked against the comparison."""
+    return (
+        f"{INCONCLUSIVE_COMPARISON}: this record (schema version {before.version}) "
+        "was written before records held the tree of the comparison basis, and "
+        f"{why}, so the report was not checked against the prepared candidate and "
+        "tree; it is kept exactly as returned for the owner to read"
+    )
 
 
 _LONG_PATH = 120
@@ -2091,8 +2180,16 @@ def cmd_dispatch_result(args: argparse.Namespace) -> int:
                 f"run {before.run:02d} has no recorded handle, so the report cannot "
                 "be tied to it by one; omit --handle; nothing was changed",
             )
-        prepared = _prepared_for_result(args, before)
-        result = dispatch.check_report(text, prepared)
+        prepared, unavailable = _prepared_for_result(args, before)
+        if prepared is not None:
+            result = dispatch.check_report(text, prepared)
+        else:
+            result = dispatch.Result(
+                "mismatched",
+                (unavailable or "",),
+                sha256_hex(text.encode("utf-8")),
+                text,
+            )
         reasons = list(result.reasons)
         others, damaged = held.siblings(args.key, args.run)
         for other in others:
@@ -2173,8 +2270,19 @@ def cmd_dispatch_result(args: argparse.Namespace) -> int:
 def cmd_dispatch_recover(args: argparse.Namespace) -> int:
     path = _ledger_path(args)
     if not path.exists():
-        _out(f"omnitient review dispatch: there is no ledger directory {path}")
-        _out("no run is recorded there; name the ledger that holds the run")
+        # The limits are stated here too: an absent directory is what a lost or
+        # renamed ledger looks like (review F-5, adversarial T-2).
+        _shown(
+            [
+                f"omnitient review dispatch: there is no ledger directory {path}",
+                (
+                    "no run is recorded there; name the ledger that holds the run, "
+                    "if there is one"
+                ),
+                dispatch.LEDGER_CONTINUITY,
+                ledger.UNDETECTED_LOSSES,
+            ]
+        )
         return EXIT_NOT_READY
     if args.key is not None and not dispatch.KEY_ID.fullmatch(args.key):
         raise refusal(
@@ -2188,6 +2296,8 @@ def cmd_dispatch_recover(args: argparse.Namespace) -> int:
     )
     found = [r for r in everything if r.state in dispatch.ACTIVE]
     _shown(dispatch.recovery_lines(found, str(path), args.key))
+    if args.key is None and not everything and not unreadable:
+        _shown([dispatch.LEDGER_CONTINUITY])
     if unreadable:
         scope = "the ledger" if args.key is None else "this key"
         _shown(
