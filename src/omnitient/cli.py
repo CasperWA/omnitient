@@ -1225,7 +1225,14 @@ BUNDLE_UNREADABLE = "dispatch.bundle_unreadable"
 
 
 def _dispatch_prepared(bundle: Path) -> tuple[dispatch.Prepared, Path]:
-    """The identity of a verified regular bundle and the request file's path.
+    """The identity of a verified regular bundle and the request file's path."""
+    prepared, request_file, _ = _verified_bundle(bundle)
+    return prepared, request_file
+
+
+def _verified_bundle(bundle: Path) -> tuple[dispatch.Prepared, Path, str]:
+    """The identity of a verified regular bundle, the request file's path and the
+    request text that was verified with it.
 
     Two refusals are told apart: ``dispatch.bundle_unreadable`` when every
     problem was a failure to read a file that is there (a permission denied),
@@ -1262,7 +1269,10 @@ def _dispatch_prepared(bundle: Path) -> tuple[dispatch.Prepared, Path]:
             "the request file's path has characters that cannot be given to a "
             "reviewer as they are; prepare again in a directory with a plain path",
         )
-    return prepared, request_file
+    # prepared_from_bundle refused a bundle without the request, and the reader
+    # verified these bytes against the manifest.
+    text = verified.files[review.REQUEST_FILE].decode("utf-8", errors="replace")
+    return prepared, request_file, text
 
 
 def _dispatch_ledger(path: Path, prepared: dispatch.Prepared) -> Path:
@@ -1298,6 +1308,8 @@ class _DispatchFacts:
     # the identity of the ledger directory: both are bound by the confirmation.
     elsewhere: list[dispatch.Record]
     identity: str
+    # Where the approved package content holds review material (review F-3).
+    material: list[str]
 
     @property
     def token(self) -> str:
@@ -1324,8 +1336,27 @@ class _DispatchFacts:
         )
 
 
+def _check_protocol(args: argparse.Namespace) -> None:
+    """Refuse a skill that speaks another dispatch protocol, before anything.
+
+    The skill passes the protocol it was written for. An earlier command line
+    does not know the option and refuses it as a usage error; this one refuses
+    another value (adversarial T-8 of run 20261202T135009Z-262ab7c2).
+    """
+    if args.protocol != dispatch.PROTOCOL:
+        raise refusal(
+            "dispatch.protocol_mismatch",
+            f"this command line speaks dispatch protocol {dispatch.PROTOCOL}, and "
+            f"the caller asked for protocol {args.protocol}: the skill and the "
+            "command line are of different versions. Nothing was read for a "
+            "decision and nothing was written; use the skill of the same version "
+            "as this command line (docs/review-dispatch-contract.md section 12.3)",
+        )
+
+
 def _dispatch_facts(args: argparse.Namespace) -> _DispatchFacts:
-    prepared, request_file = _dispatch_prepared(args.bundle)
+    _check_protocol(args)
+    prepared, request_file, request_text = _verified_bundle(args.bundle)
     requested = dispatch.check_requested(args.model, args.effort)
     path = _dispatch_ledger(args.ledger, prepared)
     # The identity is read before the records, so a directory that replaced the
@@ -1345,6 +1376,7 @@ def _dispatch_facts(args: argparse.Namespace) -> _DispatchFacts:
         not everything and not unreadable,
         dispatch.history_elsewhere(everything, prepared),
         identity,
+        dispatch.review_material(request_text),
     )
 
 
@@ -1560,8 +1592,19 @@ def cmd_dispatch_preview(args: argparse.Namespace) -> int:
     )
     _out("the coordinator supplies exactly this one generated instruction:")
     _out(facts.instruction)
+    _shown(dispatch.eligibility_lines(facts.material, args.standing_context_eligible))
+    if args.standing_context_eligible:
+        _shown([dispatch.ELIGIBILITY_STATED])
     _shown(_coordinator_code_lines(facts.prepared))
-    _shown([f"ledger identity: {facts.identity}"])
+    _shown(
+        [
+            (
+                f"dispatch protocol: {dispatch.PROTOCOL} (the skill's, checked again "
+                "by 'begin'; a confirmation of another version is not accepted)"
+            ),
+            f"ledger identity: {facts.identity}",
+        ]
+    )
     if facts.ledger_empty:
         _shown([dispatch.LEDGER_CONTINUITY])
         if args.ledger_reconciled:
@@ -1576,6 +1619,10 @@ def cmd_dispatch_preview(args: argparse.Namespace) -> int:
                 ]
             )
     problems = _continuity_problems(args, facts)
+    if facts.material:
+        problems.append(dispatch.ineligible_reason(facts.material))
+    if not args.standing_context_eligible:
+        problems.append(dispatch.ELIGIBILITY_NOT_STATED)
     problems += _ledger_blockers(facts.others, facts.unreadable)
     try:
         now = _observe_checkout(facts.prepared)
@@ -1608,6 +1655,29 @@ def cmd_dispatch_preview(args: argparse.Namespace) -> int:
         )
     last = facts.runs[-1] if facts.runs else None
     changed = None
+    relocated = (
+        last is not None
+        and last.state == "prepared"
+        and dispatch.established_in(last) not in (None, facts.identity)
+    )
+    if relocated and last is not None:
+        # A copy of a prepared run in a directory that replaced the one 'begin'
+        # established it in: it is never launched here (review F-1).
+        _shown(
+            [
+                (
+                    f"run {last.run:02d} was established by 'begin' in the ledger "
+                    f"directory {dispatch.established_in(last)}, and this directory "
+                    f"is {facts.identity}: the ledger was moved, replaced or "
+                    "restored from a copy after it was prepared, so that run is not "
+                    "launched here, and a reviewer of this review may be active in "
+                    "the ledger it was copied from. Reconcile that from independent "
+                    "evidence (the runtime's own record of its agents) first; then "
+                    "only the owner's explicit new run ('begin --new-run') is "
+                    "offered, which keeps the copied record"
+                )
+            ]
+        )
     if last is not None and last.state == "prepared":
         # A resumed run keeps what it was recorded with; what is shown, confirmed
         # and then sent must be that. A different request is a new run, which is
@@ -1658,7 +1728,12 @@ def cmd_dispatch_preview(args: argparse.Namespace) -> int:
         _shown(_rerun_lines(facts.ended))
     _out(OFFERED)
     _out(f"dispatch token: {facts.token}")
-    if dispatch.next_step(last) == "launch" and changed is None and not rerun:
+    if (
+        dispatch.next_step(last) == "launch"
+        and changed is None
+        and not rerun
+        and not relocated
+    ):
         _out(f"launch token: {facts.launch_token(dispatch.launch_target(facts.runs))}")
     else:
         # The owner may choose a new run. The run that 'begin --new-run' records
@@ -1682,6 +1757,8 @@ def cmd_dispatch_begin(args: argparse.Namespace) -> int:
         )
         return EXIT_NOT_READY
     blockers = _ledger_blockers(facts.others, facts.unreadable)
+    if facts.material:
+        blockers.insert(0, dispatch.ineligible_reason(facts.material))
     if _active_here(facts.runs):
         blockers.append(_active_here_text(_active_here(facts.runs)))
     if blockers:
@@ -1764,18 +1841,32 @@ def cmd_dispatch_begin(args: argparse.Namespace) -> int:
                 "an earlier one, and none is recorded"
             )
             return EXIT_USAGE
+        # The run records the directory it is created in, so the launch is bound
+        # to the directory 'begin' established and not to whatever is at the
+        # path later: a confirmation that named the ledger absent is accepted
+        # only there (review F-1, adversarial T-1).
+        established = held.identity()
         record = dispatch.new_record(
             facts.prepared,
             facts.requested,
             len(runs) + 1,
             ops.timestamp(_now()),
             str(facts.request_file.parent),
+            established=established,
         )
         held.create(record)
     _out("omnitient review dispatch: run recorded before any launch")
     _out(f"dispatch key: {key.key_id}")
     _out(f"run: {record.run}")
     _out(f"state: {record.state}")
+    _shown(
+        [
+            (
+                f"ledger identity: {established} (the directory this run was "
+                "established in; 'mark --to launching' launches it only there)"
+            )
+        ]
+    )
     _out(
         "next: record 'launching' immediately before the runtime call, then "
         "'dispatched' with the handle once it is returned"
@@ -1816,7 +1907,14 @@ def _baseline_for(
             "--to launching, so that what is launched is what was shown; nothing "
             "was changed",
         )
-    prepared, request_file = _dispatch_prepared(args.bundle)
+    prepared, request_file, request_text = _verified_bundle(args.bundle)
+    material = dispatch.review_material(request_text)
+    if material:
+        raise refusal(
+            "dispatch.reviewer_input_ineligible",
+            dispatch.ineligible_reason(material)
+            + "; nothing was launched and the record is unchanged",
+        )
     if (
         prepared.key.key_id != args.key
         or (prepared.basis, prepared.basis_commit)
@@ -1862,8 +1960,22 @@ def _baseline_for(
     # Checked here, under the lock, at the last transition before the runtime
     # call: the runs of the same review under other requests and the ledger
     # directory are those the owner confirmed (review F-1, adversarial T-1, T-3).
-    # A preview of a ledger that did not exist yet named it absent: 'begin'
-    # created the directory that is locked now.
+    here = held.identity()
+    established = dispatch.established_in(before)
+    if established is not None and established != here:
+        # A copy of the run in another directory (one that replaced the ledger
+        # after 'begin', or a restored backup) is not the run 'begin' recorded
+        # (review F-1 and adversarial T-1 of run 20261202T135009Z-262ab7c2).
+        raise refusal(
+            "dispatch.changed",
+            f"run {before.run:02d} was established by 'begin' in the ledger "
+            f"directory {established}, and the directory at this path is now "
+            f"{here}: the ledger was moved, replaced or restored from a copy after "
+            "'begin', so a reviewer of this review may be active without being "
+            "listed here. Nothing was launched and the record is unchanged. Recover "
+            "the ledger, reconcile any run the runtime's own record shows, and show "
+            "the owner a new preview (docs/review-dispatch-contract.md section 4.5)",
+        )
     elsewhere = dispatch.history_elsewhere(everything, prepared)
     accepted = {
         dispatch.launch_token(
@@ -1873,11 +1985,26 @@ def _baseline_for(
             runs,
             ledger_path,
             elsewhere=elsewhere,
-            ledger_identity=identity,
+            ledger_identity=here,
             target=before.run,
         )
-        for identity in (held.identity(), ledger.ABSENT)
     }
+    if established == here:
+        # A preview of a ledger that did not exist yet named it absent: the
+        # confirmation is accepted for the run 'begin' established in the
+        # directory that is locked now, and for no copy of it elsewhere.
+        accepted.add(
+            dispatch.launch_token(
+                prepared,
+                sent,
+                instruction,
+                runs,
+                ledger_path,
+                elsewhere=elsewhere,
+                ledger_identity=ledger.ABSENT,
+                target=before.run,
+            )
+        )
     if args.expect_token not in accepted:
         ended = dispatch.ended_elsewhere(everything, prepared)
         rerun = (
@@ -2234,17 +2361,33 @@ def _duplicate_check_incomplete(damaged: Sequence[str]) -> str:
 
 
 def _duplicates(
-    everything: Sequence[dispatch.Record], before: dispatch.Record, digest: str
-) -> list[str]:
-    """The reasons a report is already recorded for another run of the ledger.
+    everything: Sequence[dispatch.Record],
+    before: dispatch.Record,
+    digest: str,
+    *,
+    tied: bool,
+) -> tuple[list[str], list[str]]:
+    """Where the same report bytes are already recorded, as reasons and as notes.
 
     Every run is compared, under this request's key or another: after ordinary
     checkout drift a rerun of the same review has another key, and the report
     stored for the earlier run must not be taken as the rerun's (review F-4).
     The relation is named with the comparison identity of
     :func:`dispatch.comparison_identity`.
+
+    The digest shows only that two reports are byte for byte the same. For a
+    run of the same review that is the replay this check exists for: the bytes
+    may be that run's report again, so they are a reason (the result is
+    mismatched). For another review it is supporting evidence only (adversarial
+    T-5 of run 20261202T135009Z-262ab7c2): when the run is tied to its launch by
+    its handle (``tied``), the identical bytes are a note and not a reason,
+    because the report was checked against this comparison's own ids; without a
+    handle the report is tied to the run by its number alone, and identical
+    bytes recorded for another review leave that tie insufficient, so they are a
+    reason.
     """
-    found = []
+    reasons: list[str] = []
+    notes: list[str] = []
     mine = dispatch.comparison_identity(before.key, before.basis_commit)
     for other in everything:
         if (other.key_id, other.run) == (before.key_id, before.run):
@@ -2263,11 +2406,60 @@ def _duplicates(
                 f"run {other.run:02d} under dispatch key {other.key_id} (another "
                 "review)"
             )
-        found.append(
+            if tied:
+                notes.append(
+                    f"the same report bytes are recorded for {where}: the digest "
+                    "shows only that the two reports are byte for byte the same. It "
+                    "is not taken as a replay, because that run reviewed another "
+                    "comparison, this report was checked against this comparison's "
+                    "own candidate and tree, and the run is tied to its launch by "
+                    "its handle; the report is kept verbatim. This note is not kept "
+                    "in the record"
+                )
+                continue
+            reasons.append(
+                f"the same report was already recorded for {where}, and this run "
+                "has no handle, so the report is tied to it only by the run number: "
+                "the digest shows only that the bytes are the same, and that tie "
+                "does not show that they are not that run's report, so it is not "
+                "taken as this run's"
+            )
+            continue
+        reasons.append(
             f"the same report was already recorded for {where}, so it may be stale "
-            "and is not taken as this run's"
+            "and is not taken as this run's: the digest shows that the bytes are "
+            "the same as that run's report of the same review, and cannot tell a "
+            "replay from a fresh report that happens to be identical"
         )
-    return found
+    return reasons, notes
+
+
+def _comparison_of(record: dispatch.Record) -> tuple[object, ...]:
+    """What the textual check of a run's report depends on, from its record."""
+    return (
+        record.key,
+        record.version,
+        record.basis,
+        record.basis_commit,
+        record.basis_tree,
+    )
+
+
+def _checked_report(
+    args: argparse.Namespace, record: dispatch.Record, text: str
+) -> dispatch.Result:
+    """The textual check of the report against the run's comparison (pure apart
+    from reading a named legacy bundle), or the inconclusive result when that
+    comparison is not available."""
+    prepared, unavailable = _prepared_for_result(args, record)
+    if prepared is not None:
+        return dispatch.check_report(text, prepared)
+    return dispatch.Result(
+        "mismatched",
+        (unavailable or "",),
+        sha256_hex(text.encode("utf-8")),
+        text,
+    )
 
 
 def cmd_dispatch_result(args: argparse.Namespace) -> int:
@@ -2312,8 +2504,32 @@ def cmd_dispatch_result(args: argparse.Namespace) -> int:
             "report itself is then kept only where the runtime or the "
             "coordinator stored it, not in the ledger",
         ) from exc
-    with ledger.locked(_ledger_path(args)) as held:
+    path = _ledger_path(args)
+    # The textual check is pure and is the slowest part of a return, so it is made
+    # before the writer lock is taken (adversarial T-3 of run
+    # 20261202T135009Z-262ab7c2): a long report no longer keeps every other
+    # writer of the ledger waiting while it is parsed. It needs only the run's
+    # comparison, which no transition changes, and under the lock the run is
+    # read again: the check is used only for the same run with the same
+    # comparison, and the run's state, its handle and the duplicate-report check
+    # are decided there, in the same locked write that records the result.
+    if not dispatch.KEY_ID.fullmatch(args.key):
+        raise refusal(
+            "dispatch.key_invalid", "--key is the 64 hexadecimal digits of a key"
+        )
+    early: dispatch.Record | None = None
+    checked: dispatch.Result | None = None
+    if path.is_dir():  # a missing ledger is refused by the lock, as before
+        early, _ = ledger.read_run(path, args.key, args.run)
+        checked = _checked_report(args, early, text)
+    with ledger.locked(path) as held:
         before = _run_of(held, args.key, args.run)
+        # A synchronous return: the runtime's call returned the final message,
+        # and the run is still recorded as launching. It is recorded as
+        # dispatched, with the handle the call returned, and as returned in one
+        # locked write, so nothing is left between the return and the record
+        # (adversarial T-4 of run 20261202T135009Z-262ab7c2).
+        synchronous = before.state == "launching"
         if before.handle is not None and args.handle != before.handle:
             raise refusal(
                 "dispatch.handle_mismatch",
@@ -2322,26 +2538,42 @@ def cmd_dispatch_result(args: argparse.Namespace) -> int:
                 "report, so a report of another run is not recorded for this one; "
                 "nothing was changed",
             )
-        if before.handle is None and args.handle is not None:
+        if before.handle is None and args.handle is not None and not synchronous:
             raise refusal(
                 "dispatch.handle_mismatch",
                 f"run {before.run:02d} has no recorded handle, so the report cannot "
                 "be tied to it by one; omit --handle; nothing was changed",
             )
-        prepared, unavailable = _prepared_for_result(args, before)
-        if prepared is not None:
-            result = dispatch.check_report(text, prepared)
+        if synchronous and args.handle is not None:
+            elsewhere = _handle_elsewhere(held, args.handle, args.key, args.run)
+            if elsewhere:
+                raise refusal(
+                    "dispatch.handle_in_use",
+                    f"the handle {args.handle} is already recorded for "
+                    + "; ".join(elsewhere)
+                    + ", so it is the agent of another launch and its report is "
+                    "not recorded for this run; nothing was changed",
+                )
+        if (
+            early is not None
+            and checked is not None
+            and _comparison_of(before) == _comparison_of(early)
+        ):
+            result = checked
         else:
-            result = dispatch.Result(
-                "mismatched",
-                (unavailable or "",),
-                sha256_hex(text.encode("utf-8")),
-                text,
-            )
+            # The record changed its comparison between the two readings (a
+            # legacy run promoted at its launch): check again, under the lock.
+            result = _checked_report(args, before, text)
         reasons = list(result.reasons)
         damaged = held.siblings(args.key, args.run)[1]
         everything, problems = held.everything()
-        reasons += _duplicates(everything, before, result.report_sha256)
+        duplicate, notes = _duplicates(
+            everything,
+            before,
+            result.report_sha256,
+            tied=before.handle is not None or args.handle is not None,
+        )
+        reasons += duplicate
         if problems:
             # Kept with the result, so a reconnect, a later 'show' and a repair of
             # the damaged record afterwards all still say it. The whole ledger is
@@ -2360,10 +2592,22 @@ def cmd_dispatch_result(args: argparse.Namespace) -> int:
         # The checkout is compared with its baseline before the report is
         # recorded or shown, so the observation never follows the verdict.
         observation = _observation_after(before)
+        at = ops.timestamp(_now())
+        ended = (
+            dispatch.advance(
+                before,
+                "dispatched",
+                at=at,
+                handle=args.handle,
+                note=dispatch.SYNCHRONOUS_NOTE,
+            )
+            if synchronous
+            else before
+        )
         after = dispatch.returned(
-            before,
+            ended,
             result,
-            at=ops.timestamp(_now()),
+            at=at,
             reported_model=args.reported_model,
             reported_effort=args.reported_effort,
             observation=observation,
@@ -2371,7 +2615,18 @@ def cmd_dispatch_result(args: argparse.Namespace) -> int:
         held.replace(before, after)
     _out(f"omnitient review dispatch: run {after.run:02d} returned")
     _out(f"dispatch key: {after.key_id}")
+    if synchronous:
+        _shown(
+            [
+                (
+                    "recorded as dispatched and returned in one write: the run was "
+                    "launching and the runtime's call returned its final message "
+                    f"(a synchronous return), with handle {args.handle or 'none'}"
+                )
+            ]
+        )
     _damaged_siblings(damaged)
+    _shown(f"note: {line}" for line in notes)
     if problems:
         _out(
             "a damaged record could hold the same report, so the check that this "
@@ -2380,7 +2635,7 @@ def cmd_dispatch_result(args: argparse.Namespace) -> int:
         )
     _observation_lines(after)
     _shown([f"approved request, read again at the return: {request}"])
-    if before.handle is None:
+    if after.handle is None:
         _out(
             "the run has no recorded handle, so the report is tied to it only by the "
             "run number you named"
@@ -3178,6 +3433,13 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument(
             "--effort", default="high", help="the requested effort (default: high)"
         )
+        parser.add_argument(
+            "--protocol",
+            required=True,
+            metavar="N",
+            help="the dispatch protocol the skill speaks; another one is refused "
+            f"before anything is written (this command line: {dispatch.PROTOCOL})",
+        )
 
     p = dispatch_sub.add_parser(
         "preview", help="show what would be launched; writes nothing"
@@ -3198,6 +3460,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="for a ledger without any record: the owner confirmed in this action "
         "that it was never used for a review, or independent evidence shows that "
         "no reviewer of this review may still be active",
+    )
+    p.add_argument(
+        "--standing-context-eligible",
+        action="store_true",
+        help="the coordinator inspected its own standing context (instruction "
+        "files, memory index, Git status with recent commit subjects) and the owner "
+        "confirmed in this action that none of it carries an earlier verdict or an "
+        "implementer summary of this review; nothing verifies this statement",
     )
     _escape_usage_errors(p)
     p.set_defaults(func=cmd_dispatch_preview)

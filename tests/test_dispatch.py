@@ -183,13 +183,20 @@ class Session:
     def common(self) -> list[object]:
         return [
             "--bundle", self.bundle.directory, "--ledger", self.ledger,
-            "--model", self.model, "--effort", self.effort,
+            "--model", self.model, "--effort", self.effort, *self.protocol(),
         ]  # fmt: skip
+
+    def protocol(self) -> list[object]:
+        """The dispatch protocol the skill speaks, for the preview and 'begin'."""
+        return ["--protocol", dispatch.PROTOCOL]
 
     def continuity(self) -> list[object]:
         """What recovery gave the preview: the ledger's identity, and the owner's
-        confirmation of a first use, which this fixture stands in for."""
-        return continuity(self.ledger)
+        confirmation of a first use, which this fixture stands in for; and the
+        coordinator's statement, with the owner's confirmation, that its standing
+        context carries no review material, which this fixture stands in for too
+        (review F-3)."""
+        return [*continuity(self.ledger), "--standing-context-eligible"]
 
     def preview(self) -> tuple[int, str, str]:
         code, out, err = self.run(
@@ -365,6 +372,7 @@ class TestPreparation:
         code, _, err = cli(
             "review", "dispatch", "preview", "--bundle", out,
             "--ledger", tmp_path / "ledger", "--ledger-identity", "absent",
+            "--protocol", dispatch.PROTOCOL,
         )  # fmt: skip
         assert code == 1
         assert "dispatch.bundle_incomplete" in err
@@ -7727,6 +7735,9 @@ class EarlierSession(Session):
     def continuity(self) -> list[object]:
         return []
 
+    def protocol(self) -> list[object]:
+        return []
+
 
 def own_preview(s: Session) -> tuple[str, str | None, str | None, str | None]:
     """One preview of the session, its output and its three tokens."""
@@ -7942,10 +7953,14 @@ class TestRound7TheComparisonIncludesItsResolvedBasis:
         m.dispatcher.launches.append("the exact review's launch")
         assert m.action() == "returned:matched"
 
-    def test_the_same_report_under_another_comparison_is_still_flagged(
+    def test_the_same_report_under_another_comparison_is_named_and_not_a_replay(
         self, preparer: Prepare, checkout_tree: Tree, ledger_dir: Path,
         tmp_path: Path, cli: Run,
     ) -> None:  # fmt: skip
+        """Changed by adversarial T-5 of run 20261202T135009Z-262ab7c2: identical
+        bytes recorded for another review are named, as a note, and are not a
+        reason when the run is tied to its launch by its handle
+        (TestRound8ACompletionAndAReplayAreToldApart has both sides)."""
         diverge(checkout_tree)
         exact = prepared_with(preparer, checkout_tree, tmp_path / "exact", "exact")
         merge = prepared_with(preparer, checkout_tree, tmp_path / "merge", "merge-base")
@@ -7955,10 +7970,10 @@ class TestRound7TheComparisonIncludesItsResolvedBasis:
         m = Session(cli, merge, ledger_dir, FixtureDispatcher(
             report=good_report(checkout_tree)))  # fmt: skip
         m.dispatcher.launches.append("the exact review's launch")
-        assert m.action() == "returned:mismatched"
-        assert f"under dispatch key {s.key} (another review)" in " ".join(
-            m.last_result.split()
-        )
+        assert m.action() == "returned:matched"
+        flat = " ".join(m.last_result.split())
+        assert f"under dispatch key {s.key} (another review)" in flat
+        assert "the digest shows only that the two reports are byte for byte" in flat
 
     def test_ordinary_drift_of_the_same_comparison_is_a_rerun(
         self, preparer: Prepare, checkout_tree: Tree, ledger_dir: Path,
@@ -8241,6 +8256,7 @@ class TestRound7LedgerContinuityIsCheckedFromRecoveryToLaunch:
         return s.run(
             "review", "dispatch", "preview", *s.common(), "--ledger-identity", identity,
             *(["--ledger-reconciled"] if reconciled else []),
+            "--standing-context-eligible",
         )  # fmt: skip
 
     def test_recovery_prints_the_identity_the_preview_compares(
@@ -8642,3 +8658,948 @@ class TestRound7RollbackToTheImmediatelyPrecedingWriter:
         for path in written:
             data = path.read_bytes()
             assert old.dumps_record(old.parse_record(data)) == data, path.name
+
+
+# --- Run 20261202T135009Z-262ab7c2 (findings F-1 to F-4, threats T-1 to T-8) ---
+
+# The writer this candidate follows directly: what a rollback by one commit would
+# run, taken from the repository's history on temporary directories only.
+ROUND8_BASE = "39fcb995e993c13544f612dfecc8f30d48605b45"
+
+
+class BaseSession(Session):
+    """A session that runs the command line of :data:`ROUND8_BASE`: it takes the
+    continuity arguments, and no protocol and no eligibility statement."""
+
+    def protocol(self) -> list[object]:
+        return []
+
+    def continuity(self) -> list[object]:
+        return continuity(self.ledger)
+
+
+def flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def recovered_identity(cli: Run, ledger_dir: Path) -> tuple[str, str]:
+    code, out, _ = cli("review", "dispatch", "recover", "--ledger", ledger_dir)
+    assert code in (0, 3)
+    found = re.search(r"^ledger identity: (.+)$", out, re.MULTILINE)
+    assert found is not None, out
+    return found.group(1), out
+
+
+def replace_with_copy(ledger_dir: Path, away: Path) -> None:
+    """The ledger directory moved away and a copy of it, records included, put
+    at the same path: another directory with the same bytes."""
+    import shutil
+
+    ledger_dir.rename(away)
+    shutil.copytree(away, ledger_dir)
+    ledger_dir.chmod(0o700)
+
+
+class TestRound8AFirstUseIsBoundToTheDirectoryBeginEstablished:
+    """F-1, T-1: from an absent ledger, through the real CLI, the preview names the
+    ledger absent, ``begin`` establishes the run in the directory it creates and
+    records that directory in the run, and ``mark --to launching`` launches it only
+    there. A copy of the prepared record in a directory that replaced it launches
+    nothing and is left byte for byte; the uninterrupted first use completes; a
+    fresh recovery and preview offer only the owner's explicit new run."""
+
+    def first_use(self, s: Session, cli: Run) -> tuple[str, str]:
+        identity, out = recovered_identity(cli, s.ledger)
+        assert identity == ledger.ABSENT
+        assert dispatch.LEDGER_CONTINUITY in out
+        code, out, err = s.run(
+            "review", "dispatch", "preview", *s.common(), "--ledger-identity",
+            identity, "--ledger-reconciled", "--standing-context-eligible",
+        )  # fmt: skip
+        assert code == 0, err
+        dispatch_token, launch, new_run = tokens_of(out)
+        assert dispatch_token is not None
+        assert launch is not None
+        assert new_run is None
+        s.key = key_of(out)
+        code, begun, err = begin_with(s, dispatch_token)
+        assert code == 0, err
+        found = re.search(
+            r"^ledger identity: (device \d+ inode \d+) ", begun, re.MULTILINE
+        )
+        assert found is not None, begun
+        assert found.group(1) == ledger.identity(s.ledger.resolve())
+        return launch, found.group(1)
+
+    def test_the_uninterrupted_first_use_completes(
+        self, session: Callable[..., Session], cli: Run, ledger_dir: Path
+    ) -> None:
+        s = session()
+        assert not ledger_dir.exists()
+        launch, established = self.first_use(s, cli)
+        first = run_json(ledger_dir)["history"][0]  # type: ignore[index]
+        assert first["note"] == dispatch.established_note(established)
+        code, _, err = launch_with(s, 1, launch)
+        assert code == 0, err
+        handle = s.dispatcher.launch(s.bundle.instruction, s.model, s.effort)
+        assert s.mark(1, "dispatched", "--handle", handle)[0] == 0
+        assert s.collect(1, handle, None) == "returned:matched"
+        assert s.dispatcher.launches == [s.bundle.instruction]
+
+    def test_a_copy_that_replaced_the_directory_launches_nothing(
+        self, session: Callable[..., Session], cli: Run, ledger_dir: Path,
+        tmp_path: Path,
+    ) -> None:  # fmt: skip
+        s = session()
+        launch, established = self.first_use(s, cli)
+        original = record_of(ledger_dir, s.key, 1).read_bytes()
+        away = tmp_path / "moved-away"
+        replace_with_copy(ledger_dir, away)
+        copied = record_of(ledger_dir, s.key, 1).read_bytes()
+        assert copied == original
+        assert ledger.identity(ledger_dir.resolve()) != established
+        code, _, err = launch_with(s, 1, launch)
+        assert code == 1
+        assert "dispatch.changed" in err
+        assert f"established by 'begin' in the ledger directory {established}" in flat(
+            err
+        )
+        assert "Nothing was launched and the record is unchanged" in flat(err)
+        assert record_of(ledger_dir, s.key, 1).read_bytes() == copied
+        assert record_of(away, s.key, 1).read_bytes() == original
+        assert s.dispatcher.launches == []
+        # A fresh recovery and preview of the copy offer no launch of the copied
+        # run, only the owner's explicit new run, which keeps its record.
+        identity, _ = recovered_identity(cli, ledger_dir)
+        code, out, err = s.run(
+            "review", "dispatch", "preview", *s.common(), "--ledger-identity",
+            identity, "--standing-context-eligible",
+        )  # fmt: skip
+        assert code == 0, err
+        assert "so that run is not launched here" in flat(out)
+        dispatch_token, launch_again, new_run = tokens_of(out)
+        assert launch_again is None
+        assert dispatch_token is not None
+        assert new_run is not None
+        assert launch_with(s, 1, new_run)[0] == 1
+        assert begin_with(s, dispatch_token, new_run=True)[0] == 0
+        assert launch_with(s, 2, new_run)[0] == 0
+        assert record_of(ledger_dir, s.key, 1).read_bytes() == copied
+        assert s.dispatcher.launches == []  # recorded; the fixture launches below
+        handle = s.dispatcher.launch(s.bundle.instruction, s.model, s.effort)
+        assert s.mark(2, "dispatched", "--handle", handle)[0] == 0
+        assert s.collect(2, handle, None) == "returned:matched"
+
+    def test_a_stale_first_use_confirmation_and_a_rerun_keep_their_protection(
+        self, session: Callable[..., Session], cli: Run, ledger_dir: Path
+    ) -> None:
+        s = session()
+        launch, _ = self.first_use(s, cli)
+        assert launch_with(s, 1, launch)[0] == 0
+        before = record_of(ledger_dir, s.key, 1).read_bytes()
+        # The same confirmation again: the run went past prepared, so nothing.
+        assert launch_with(s, 1, launch)[0] == 1
+        assert record_of(ledger_dir, s.key, 1).read_bytes() == before
+        # A further run needs the owner's explicit choice once this one ended.
+        assert s.mark(1, "failed", "--note", "refused by the runtime")[0] == 0
+        _, dispatch_token, launch_now, new_run = own_preview(s)
+        assert launch_now is None
+        assert new_run is not None
+        assert begin_with(s, dispatch_token or "")[0] == 3
+        assert s.dispatcher.launches == []
+
+    def test_reproduced_on_the_base_of_this_correction(
+        self, bundle: Bundle, ledger_dir: Path, tmp_path: Path
+    ) -> None:
+        old_cli = earlier_cli(ROUND8_BASE, tmp_path)
+        s = BaseSession(old_cli, bundle, ledger_dir, FixtureDispatcher())
+        identity, _ = recovered_identity(old_cli, ledger_dir)
+        assert identity == ledger.ABSENT
+        code, out, err = s.preview()
+        assert code == 0, err
+        dispatch_token, launch, _ = tokens_of(out)
+        s.key = key_of(out)
+        assert begin_with(s, dispatch_token or "")[0] == 0
+        replace_with_copy(ledger_dir, tmp_path / "moved-away")
+        code, _, err = launch_with(s, 1, launch or "")
+        assert code == 0, err  # the base launched the copy
+        assert state_of(record_of(ledger_dir, s.key, 1)) == "launching"
+
+
+def check(bundle: Bundle, text: str, **ids: str) -> dispatch.Result:
+    """The report ``text`` with its ids filled in, checked against the bundle."""
+    prepared = prepared_of(bundle)
+    report = (
+        text.format(
+            c=bundle.tree.candidate, t=bundle.tree.tree, b=prepared.key.base_commit,
+            bt=prepared.basis_tree, **ids,
+        )
+        + "\n"
+    )  # fmt: skip
+    result = dispatch.check_report(report, prepared)
+    assert result.report == report  # kept verbatim, whatever the check found
+    return result
+
+
+class TestRound8WhatAStatementAffirms:
+    """F-2, T-2: what a statement says it reviewed, and in which role, is decided
+    before its id is compared. Expected and hypothetical fields, quoted templates
+    and contradictory reviewed ids are inconclusive; valid reports in the
+    supported forms still match; the report is kept verbatim."""
+
+    REGRESSIONS = (
+        # The review's two probes, matched by the base of this correction.
+        "Expected reviewed commit: {c}\nExpected reviewed tree: {t}\nVerdict: pass",
+        "Candidate tree {t}\nReviewed commit: {c}\nReviewed commit: {t}\nVerdict: pass",
+    )
+
+    @pytest.mark.parametrize("text", REGRESSIONS)
+    def test_the_two_reported_regressions_are_mismatched(
+        self, bundle: Bundle, text: str
+    ) -> None:
+        result = check(bundle, text)
+        assert result.outcome == "mismatched"
+
+    def test_a_tree_named_as_the_reviewed_commit_is_a_contradiction(
+        self, bundle: Bundle
+    ) -> None:
+        result = check(bundle, self.REGRESSIONS[1])
+        assert any(
+            "as the reviewed commit, and not the prepared candidate commit" in r
+            and "which is the candidate tree" in r
+            for r in result.reasons
+        ), result.reasons
+
+    def test_reproduced_on_the_base_and_not_before_it(
+        self, bundle: Bundle, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        base, _ = earlier(ROUND8_BASE, monkeypatch)
+        before, _ = earlier(IMMEDIATE_WRITER, monkeypatch)
+        verified = store.read_bundle(bundle.directory, "handoff-review.meta.json")
+        c, t = bundle.tree.candidate, bundle.tree.tree
+        for text in self.REGRESSIONS:
+            report = text.format(c=c, t=t) + "\n"
+            on_base = base.check_report(
+                report, base.prepared_from_bundle(verified.manifest, verified.files)
+            )
+            assert on_base.outcome == "matched", text  # the regression
+            earlier_one = before.check_report(
+                report, before.prepared_from_bundle(verified.manifest, verified.files)
+            )
+            assert earlier_one.outcome == "mismatched", text  # not before it
+            assert check(bundle, text).outcome == "mismatched"
+        # A quoted template and a base named as the reviewed commit, too.
+        for text in (
+            "```\nCandidate commit {c}\nCandidate tree {t}\nVerdict: pass\n```",
+            "{h}Verdict: pass\nThe commit reviewed was the base commit {b}.",
+        ):
+            report = (
+                text.format(
+                    c=c, t=t, h=ids_header(bundle.tree),
+                    b=prepared_of(bundle).key.base_commit,
+                )
+                + "\n"
+            )  # fmt: skip
+            prepared = base.prepared_from_bundle(verified.manifest, verified.files)
+            assert base.check_report(report, prepared).outcome == "matched", text
+            assert (
+                dispatch.check_report(report, prepared_of(bundle)).outcome
+                == "mismatched"
+            )
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # Quoted templates: a fence, a block quote, quotation marks.
+            "```\nCandidate commit {c}\nCandidate tree {t}\nVerdict: pass\n```",
+            "~~~text\nReviewed commit: {c}\nReviewed tree: {t}\nVerdict: pass\n~~~",
+            "> Candidate commit {c}\n> Candidate tree {t}\n> Verdict: pass",
+            (
+                'The template reads "Candidate commit {c}, candidate tree {t}, '
+                'verdict: pass".'
+            ),
+            # Expected and hypothetical fields.
+            (
+                "Expected reviewed candidate: {c}\nExpected reviewed tree: {t}\n"
+                "Verdict: pass"
+            ),
+            (
+                "If the reviewed candidate were {c} and the reviewed tree {t}, the "
+                "verdict would be pass."
+            ),
+            (
+                "Example candidate commit: {c}\nExample candidate tree: {t}\n"
+                "Example verdict: pass"
+            ),
+            "Candidate commit {c}\nCandidate tree {t}\nExpected verdict: pass",
+            "Candidate commit {c}\nCandidate tree {t}\nPrevious verdict: pass",
+            "Candidate commit {c}\nCandidate tree {t}\nFor example, verdict: pass",
+            # Contradictory reviewed ids.
+            (
+                "Candidate commit {c}\nCandidate tree {t}\nReviewed commit: {c}\n"
+                "Reviewed commit: {b}\nVerdict: pass"
+            ),
+            (
+                "Candidate commit {c}\nCandidate tree {t}\nVerdict: pass\n"
+                "The commit reviewed was the base commit {b}."
+            ),
+            (
+                "Candidate commit {c}\nCandidate tree {t}\nVerdict: pass\n"
+                "Commit under review: {b}"
+            ),
+            (
+                "Candidate commit {c}\nCandidate tree {t}\nVerdict: pass\n"
+                "Reviewed: the base {b}"
+            ),
+        ],
+    )
+    def test_quoted_hypothetical_and_contradictory_reports_are_inconclusive(
+        self, bundle: Bundle, text: str
+    ) -> None:
+        result = check(bundle, text)
+        assert result.outcome == "mismatched", (text, result.reasons)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # The supported forms, as earlier rounds keep them.
+            "Verdict: pass\nCandidate commit {c}\nCandidate tree {t}\nNo findings.",
+            "| Candidate commit | {c} |\n| Candidate tree | {t} |\nVerdict: pass",
+            "Reviewed commit: {c}\nReviewed tree: {t}\nVerdict: changes required",
+            "Candidate: {c}\nCandidate tree: {t}\n\n## Verdict\n\npass",
+            "Candidate commit {c}, candidate tree {t}, basis tree {bt}.\nVerdict: fail",
+            (
+                "Expected candidate: {c}\nReviewed candidate: {c}\nReviewed tree: {t}\n"
+                "Verdict: pass"
+            ),
+            "Commit reviewed: {c}\nTree reviewed: {t}\nVerdict: pass",
+            # Quoted material beside the reviewer's own statements is no evidence
+            # either way, and leaves them standing.
+            (
+                "Candidate commit {c}\nCandidate tree {t}\nVerdict: pass\n"
+                "The request quoted:\n```\nVerdict: fail\nCandidate commit {b}\n```"
+            ),
+            (
+                "Candidate commit {c}\nCandidate tree {t}\n> Verdict: fail (earlier)\n"
+                "Verdict: pass"
+            ),
+        ],
+    )
+    def test_valid_reports_in_the_supported_forms_still_match(
+        self, bundle: Bundle, text: str
+    ) -> None:
+        result = check(bundle, text)
+        assert (result.outcome, result.reasons) == ("matched", ()), text
+
+    def test_an_untyped_reviewed_id_is_no_evidence_of_its_role(
+        self, bundle: Bundle
+    ) -> None:
+        # "I reviewed ID" does not say which object it is, so it names neither
+        # the candidate nor the tree, whatever the id's value (review F-2).
+        result = check(bundle, "I reviewed {c} and {t}.\nVerdict: pass")
+        assert result.outcome == "mismatched"
+        assert any("reviewed candidate" in r for r in result.reasons)
+        assert any("reviewed tree" in r for r in result.reasons)
+
+
+def parse_seconds(
+    check_report: Callable[..., object], prepared: object, report: str
+) -> float:
+    best = float("inf")
+    for _ in range(3):
+        start = time.perf_counter()
+        check_report(report, prepared)
+        best = min(best, time.perf_counter() - start)
+    return best
+
+
+def scaling_report(shape: str, size: int, tree: Tree) -> str:
+    """A permitted report whose last line is ``shape`` grown to ``size``."""
+
+    def fill(unit: str) -> str:
+        return (unit * (size // len(unit) + 1))[:size]
+
+    line = {
+        # F-4: one colon-labelled line with many ids after its label.
+        "colon-labelled": "Basis: " + fill(f"tree {tree.tree} "),
+        "expected colon": "Expected: " + fill(f"candidate {tree.candidate} "),
+        # T-3: a heavily indented excerpt without a label, and with ids.
+        "indented": " " * size + "x = 1",
+        "indented ids": " " * (size // 2) + fill(f"tree {tree.tree} ")[: size // 2],
+        # The new readings: quotation marks and hypothetical words.
+        "quoted": fill(f'"candidate {tree.candidate}" '),
+        "hypothetical": fill(f"if the reviewed tree were {tree.tree}, "),
+    }[shape]
+    return f"{ids_header(tree)}Verdict: pass\n{line}\n"
+
+
+SCALING_SHAPES = (
+    "colon-labelled", "expected colon", "indented", "indented ids", "quoted",
+    "hypothetical",
+)  # fmt: skip
+
+
+class TestRound8ParsingIsLinearAndOutsideTheWriterLock:
+    """F-4, T-3: a colon-labelled line is read with its field end found once, and a
+    heavily indented line without rescanning its prefix; the check is made before
+    the writer lock is taken, while the run's identity, its state and the
+    duplicate-report check stay inside the locked write."""
+
+    @pytest.mark.parametrize("shape", SCALING_SHAPES)
+    def test_the_check_scales_linearly(self, bundle: Bundle, shape: str) -> None:
+        prepared = prepared_of(bundle)
+        timings = []
+        for size in (16_000, 64_000, 256_000):
+            report = scaling_report(shape, size, bundle.tree)
+            assert len(report.encode()) <= dispatch.MAX_REPORT_BYTES
+            timings.append(parse_seconds(dispatch.check_report, prepared, report))
+        assert timings[-1] < 2.0, timings
+        assert timings[-1] < 32 * max(timings[0], 0.002), timings
+
+    def test_the_label_scan_agrees_with_the_earlier_pattern(self) -> None:
+        pattern = re.compile(r"[\s#>*_`|-]*(?P<label>[^:|\n]{1,60}?)\s*[:|]")
+        for line in (
+            "Basis: commit x, tree y", "| Basis | Tree | x |", "  > Merge base: x",
+            "   : x", "Expected   : x", "no label here", "-" * 10 + "Basis|x",
+            "x" * 61 + ": y", "x" * 60 + ": y", "#  Not the candidate: x",
+        ):  # fmt: skip
+            old = pattern.match(line)
+            new = dispatch._line_label(line, "exact")
+            if old is None or not old.group("label").strip():
+                assert new is None, line
+            else:
+                label = old.group("label")
+                expected = (
+                    "basis"
+                    if dispatch._BASIS_WORD.search(label)
+                    or dispatch._BASE_LABEL.search(label + " ")
+                    else "none" if dispatch._NOT_AFFIRMING_WORD.search(label) else None
+                )
+                assert (new.role if new else None) == expected, line
+                if new is not None:
+                    assert new.end == old.end(), line
+
+    def returned_run(self, s: Session) -> tuple[int, str]:
+        out, dispatch_token, launch, _ = own_preview(s)
+        s.key = key_of(out)
+        assert begin_with(s, dispatch_token or "")[0] == 0
+        assert launch_with(s, 1, launch or "")[0] == 0
+        handle = s.dispatcher.launch(s.bundle.instruction, s.model, s.effort)
+        assert s.mark(1, "dispatched", "--handle", handle)[0] == 0
+        return 1, handle
+
+    def test_the_report_is_parsed_before_the_writer_lock_is_taken(
+        self, session: Callable[..., Session], ledger_dir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        s = session()
+        run_no, handle = self.returned_run(s)
+        real = dispatch.check_report
+        seen: list[bool] = []
+
+        def watched(report: str, prepared: dispatch.Prepared) -> dispatch.Result:
+            fd = os.open(ledger_dir / ledger.LOCK_NAME, os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                seen.append(False)  # the writer lock is held during the parse
+            else:
+                seen.append(True)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+            return real(report, prepared)
+
+        monkeypatch.setattr(dispatch, "check_report", watched)
+        assert s.collect(run_no, handle, None) == "returned:matched"
+        assert seen == [True]
+
+    def test_a_run_finalized_during_the_parse_is_not_recorded_twice(
+        self, session: Callable[..., Session], checkout_tree: Tree, cli: Run,
+        ledger_dir: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:  # fmt: skip
+        s = session()
+        run_no, handle = self.returned_run(s)
+        real = dispatch.check_report
+        other = tmp_path / "other-report.txt"
+        other.write_text(good_report(checkout_tree, "First.\n"), encoding="utf-8")
+
+        def racing(report: str, prepared: dispatch.Prepared) -> dispatch.Result:
+            monkeypatch.setattr(dispatch, "check_report", real)
+            # Another session records the same run while this one parses.
+            code = main([
+                "review", "dispatch", "result", *DONE, "--ledger", str(ledger_dir),
+                "--key", s.key, "--run", str(run_no), "--handle", handle,
+                "--report-file", str(other),
+            ])  # fmt: skip
+            assert code == 0
+            return real(report, prepared)
+
+        monkeypatch.setattr(dispatch, "check_report", racing)
+        report = tmp_path / "report.txt"
+        report.write_text(good_report(checkout_tree), encoding="utf-8")
+        code, _, err = cli(
+            "review", "dispatch", "result", *DONE, "--ledger", ledger_dir,
+            "--key", s.key, "--run", run_no, "--handle", handle,
+            "--report-file", report,
+        )  # fmt: skip
+        assert code == 1, err
+        stored = run_json(ledger_dir)["result"]
+        assert stored["report"] == other.read_text()  # type: ignore[index]
+
+    def test_a_duplicate_recorded_during_the_parse_is_seen_under_the_lock(
+        self, preparer: Prepare, checkout_tree: Tree, cli: Run, ledger_dir: Path,
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        first = Session(cli, prepare_again(preparer, checkout_tree, tmp_path / "one"),
+                        ledger_dir, FixtureDispatcher())  # fmt: skip
+        other_bundle, _ = second_review(preparer, checkout_tree, tmp_path / "two")
+        second = Session(cli, other_bundle, ledger_dir, FixtureDispatcher())
+        runs = []
+        for s in (first, second):
+            out, dispatch_token, launch, _ = own_preview(s)
+            s.key = key_of(out)
+            assert begin_with(s, dispatch_token or "")[0] == 0
+            assert launch_with(s, 1, launch or "")[0] == 0
+            assert s.mark(1, "dispatched")[0] == 0  # no handle: tied by number
+            runs.append(s)
+        text = good_report(checkout_tree)
+        report = tmp_path / "same.txt"
+        report.write_text(text, encoding="utf-8")
+        real = dispatch.check_report
+
+        def racing(found: str, prepared: dispatch.Prepared) -> dispatch.Result:
+            monkeypatch.setattr(dispatch, "check_report", real)
+            code = main([
+                "review", "dispatch", "result", *DONE, "--ledger", str(ledger_dir),
+                "--key", second.key, "--run", "1", "--report-file", str(report),
+            ])  # fmt: skip
+            assert code in (0, 3)
+            return real(found, prepared)
+
+        monkeypatch.setattr(dispatch, "check_report", racing)
+        code, out, err = cli(
+            "review", "dispatch", "result", *DONE, "--ledger", ledger_dir,
+            "--key", first.key, "--run", 1, "--report-file", report,
+        )  # fmt: skip
+        assert code == 3, err
+        assert f"under dispatch key {second.key} (another review)" in flat(out)
+        data = json.loads(record_of(ledger_dir, first.key, 1).read_text())
+        assert data["result"]["report"] == text
+
+
+class TestRound8ReviewerInputEligibility:
+    """F-3, T-7: before a launch is offered, the preview says what the reviewer can
+    receive and what supports its eligibility under the approved exclusion: the
+    coordinator's one line, the approved package content (screened by omnitient
+    from the verified bundle), the runtime's standing context (stated by the
+    coordinator with the owner's confirmation, never read by omnitient) and what
+    stays unknown. An ineligible or an unestablished input offers no launch.
+    T-6: a verified request check is stated as the coordinator's reads only."""
+
+    def ineligible(
+        self, cli: Run, write_package: Callable[..., Path], v2_package: WorkPackage,
+        repo: Path, tree: Tree, directory: Path,
+    ) -> Bundle:  # fmt: skip
+        return quoting_bundle(
+            cli, write_package, v2_package, repo, tree, directory,
+            [
+                "An earlier review (run 20261202T135009Z-262ab7c2) found F-1.",
+                "Verdict: changes required",
+            ],
+        )  # fmt: skip
+
+    def test_an_eligible_input_is_offered_with_its_evidence_and_limits(
+        self, session: Callable[..., Session]
+    ) -> None:
+        s = session()
+        code, out, err = s.preview()
+        assert code == 0, err
+        text = flat(out)
+        assert "launch confirmation: OFFERED" in out
+        assert flat(dispatch.ELIGIBILITY_HEAD) in text
+        assert "no review material found by the screen" in text
+        assert "The screen is evidence and not proof" in text
+        assert "STATED eligible by the coordinator" in text
+        assert flat(dispatch.ELIGIBILITY_STATED) in text
+        assert flat(dispatch.ELIGIBILITY_UNKNOWN) in text
+        assert flat(dispatch.ELIGIBILITY_SUPPLIED) in text
+
+    def test_an_unestablished_standing_context_offers_no_launch(
+        self, session: Callable[..., Session], ledger_dir: Path
+    ) -> None:
+        s = session()
+        code, out, _ = s.run(
+            "review", "dispatch", "preview", *s.common(), *continuity(ledger_dir)
+        )
+        assert code == 3
+        assert tokens_of(out) == (None, None, None)
+        assert "NOT ESTABLISHED" in out
+        assert flat(dispatch.ELIGIBILITY_NOT_STATED) in flat(out)
+        assert "launch confirmation: NOT OFFERED" in out
+        assert not ledger_dir.exists()
+        assert s.dispatcher.launches == []
+
+    def test_an_ineligible_package_offers_no_launch_and_records_nothing(
+        self, cli: Run, write_package: Callable[..., Path], v2_package: WorkPackage,
+        repo: Path, checkout_tree: Tree, tmp_path: Path, ledger_dir: Path,
+    ) -> None:  # fmt: skip
+        made = self.ineligible(
+            cli, write_package, v2_package, repo, checkout_tree, tmp_path / "b"
+        )
+        s = Session(cli, made, ledger_dir, FixtureDispatcher())
+        code, out, _ = s.preview()  # with the coordinator's statement
+        assert code == 3
+        text = flat(out)
+        assert "INELIGIBLE: review material found by the screen" in text
+        assert "a review run identifier (20261202T135009Z-262ab7c2)" in text
+        assert "a finding or threat identifier (F-1)" in text
+        assert "a verdict statement (Verdict: changes required)" in text
+        assert tokens_of(out) == (None, None, None)
+        code, out, _ = begin_with(s, "omnitient-dispatch-2." + "0" * 64)
+        assert code == 3
+        assert "the approved package content holds review material" in flat(out)
+        assert records(ledger_dir) == []
+        assert s.dispatcher.launches == []
+
+    def test_a_launch_from_an_ineligible_bundle_is_refused(
+        self, session: Callable[..., Session], cli: Run,
+        write_package: Callable[..., Path], v2_package: WorkPackage, repo: Path,
+        checkout_tree: Tree, tmp_path: Path, ledger_dir: Path,
+    ) -> None:  # fmt: skip
+        s = session()
+        out, dispatch_token, launch, _ = own_preview(s)
+        s.key = key_of(out)
+        assert begin_with(s, dispatch_token or "")[0] == 0
+        before = record_of(ledger_dir, s.key, 1).read_bytes()
+        made = self.ineligible(
+            cli, write_package, v2_package, repo, checkout_tree, tmp_path / "b"
+        )
+        code, _, err = s.run(
+            "review", "dispatch", "mark", "--ledger", ledger_dir, "--key", s.key,
+            "--run", 1, "--to", "launching", "--bundle", made.directory,
+            "--model", s.model, "--effort", s.effort, "--expect-token", launch,
+        )  # fmt: skip
+        assert code == 1
+        assert "dispatch.reviewer_input_ineligible" in err
+        assert record_of(ledger_dir, s.key, 1).read_bytes() == before
+        assert s.dispatcher.launches == []
+
+    def test_the_screen_reads_only_the_approved_content(self) -> None:
+        request = (
+            "# Independent review request: x\n"
+            "- This request carries no other reviewer's verdict. Verdict: pass\n"
+            f"{dispatch.SECTION_D}\n"
+            "The objective.\n"
+            "It gets no implementer summary and no earlier verdict."
+        )
+        assert dispatch.review_material(request) == []
+        assert dispatch.review_material(request + "\nverdict is fail\n") == [
+            "line 6 of the request holds a verdict statement (verdict is fail)"
+        ]
+
+    def test_the_coordinators_reads_are_not_the_reviewers(
+        self, session: Callable[..., Session]
+    ) -> None:
+        s = session()
+        _, out, _ = s.preview()
+        assert flat(dispatch.REQUEST_READS) in flat(out)
+        assert s.action() == "returned:matched"
+        assert "the reviewer's own reading is not observed" in flat(s.last_result)
+
+    def test_the_skill_establishes_eligibility_before_the_preview(self) -> None:
+        text = flat(SKILL_TEXT)
+        inspect = text.index("establish what the reviewer can receive")
+        preview = text.index("Run `omnitient review dispatch preview")
+        assert inspect < preview
+        assert (
+            "Pass `--standing-context-eligible` to the preview only when the owner confirms"
+            in text
+        )
+        assert (
+            "you do not read any further file to establish it either (no scanning)"
+            in text
+        )
+
+
+class TestRound8CompletionReplayAndRollback:
+    """T-4: a synchronous return is recorded from launching in one write, and an
+    interruption before it leaves the run pending; T-5: a replay of the same review
+    and an identical report of an unrelated comparison are told apart, with the
+    bytes kept; T-8: the skill and the command line check one protocol before
+    ``begin``, confirmations do not cross versions, and the immediately preceding
+    writer is exercised under the rollback procedure."""
+
+    def launched(self, s: Session) -> None:
+        out, dispatch_token, launch, _ = own_preview(s)
+        s.key = key_of(out)
+        assert begin_with(s, dispatch_token or "")[0] == 0
+        assert launch_with(s, 1, launch or "")[0] == 0
+
+    def result(self, s: Session, report: Path, *handle: object) -> tuple[int, str, str]:
+        return s.run(
+            "review", "dispatch", "result", *DONE, "--ledger", s.ledger, "--key", s.key,
+            "--run", 1, *(("--handle", *handle) if handle else ()),
+            "--report-file", report,
+        )  # fmt: skip
+
+    def test_a_synchronous_return_is_recorded_from_launching_in_one_write(
+        self, session: Callable[..., Session], checkout_tree: Tree, ledger_dir: Path
+    ) -> None:
+        runtime = CompletionDispatcher("sync", good_report(checkout_tree))
+        s = session(dispatcher=runtime)
+        self.launched(s)
+        baseline = run_json(ledger_dir)["baseline"]
+        handle, final = runtime.call(s.bundle.instruction)
+        assert final is not None
+        saved = ledger_dir.parent / f"{s.key[:12]}-run-01-{handle}.md"
+        saved.write_text(final, encoding="utf-8")  # first, before any command
+        code, out, err = self.result(s, saved, handle)
+        assert code == 0, err
+        assert "recorded as dispatched and returned in one write" in flat(out)
+        data = run_json(ledger_dir)
+        assert [e["state"] for e in data["history"]] == [  # type: ignore[union-attr]
+            "prepared", "launching", "dispatched", "returned",
+        ]  # fmt: skip
+        assert data["history"][2]["note"] == dispatch.SYNCHRONOUS_NOTE  # type: ignore[index]
+        assert data["handle"] == handle
+        assert data["baseline"] == baseline
+        assert data["result"]["report"] == final  # type: ignore[index]
+
+    def test_an_interruption_before_the_result_keeps_the_run_pending(
+        self, session: Callable[..., Session], checkout_tree: Tree, cli: Run,
+        ledger_dir: Path,
+    ) -> None:  # fmt: skip
+        runtime = CompletionDispatcher("sync", good_report(checkout_tree))
+        s = session(dispatcher=runtime)
+        self.launched(s)
+        runtime.call(s.bundle.instruction)
+        # The coordinator ends here: nothing was written after the call.
+        before = record_of(ledger_dir, s.key, 1).read_bytes()
+        _, out, _ = cli("review", "dispatch", "recover", "--ledger", ledger_dir)
+        assert "launching" in out
+        assert "handle none" in out
+        _, out, _ = s.preview()
+        assert tokens_of(out) == (None, None, None)  # no second reviewer
+        partial = ledger_dir.parent / "nothing-saved.txt"
+        partial.write_text("", encoding="utf-8")
+        code, _, _ = s.run(
+            "review", "dispatch", "result", "--runtime-status", "unknown",
+            "--ledger", ledger_dir, "--key", s.key, "--run", 1,
+            "--report-file", partial,
+        )  # fmt: skip
+        assert code == 3
+        assert record_of(ledger_dir, s.key, 1).read_bytes() == before
+        # Only evidence of the end settles it, with the after check.
+        assert (
+            s.mark(1, "failed", "--note", "the runtime showed the agent ended")[0] == 0
+        )
+        data = run_json(ledger_dir)
+        assert data["state"] == "failed"
+        assert data["observation"] is not None
+        assert runtime.launches == [s.bundle.instruction]
+
+    def test_a_reconnect_with_the_saved_message_and_the_handle_finalizes_it(
+        self, session: Callable[..., Session], checkout_tree: Tree, cli: Run,
+        ledger_dir: Path,
+    ) -> None:  # fmt: skip
+        runtime = CompletionDispatcher("sync", good_report(checkout_tree))
+        s = session(dispatcher=runtime)
+        self.launched(s)
+        baseline = run_json(ledger_dir)["baseline"]
+        handle, final = runtime.call(s.bundle.instruction)
+        saved = ledger_dir.parent / f"{s.key[:12]}-run-01-{handle}.md"
+        saved.write_text(final or "", encoding="utf-8")
+        # The session ends here; a reconnect finds the run launching.
+        _, out, _ = cli("review", "dispatch", "recover", "--ledger", ledger_dir)
+        assert "launching" in out
+        code, _, err = self.result(s, saved, handle)
+        assert code == 0, err
+        data = run_json(ledger_dir)
+        assert data["state"] == "returned"
+        assert data["baseline"] == baseline
+        assert data["result"]["report"] == saved.read_text()  # type: ignore[index]
+        assert runtime.launches == [s.bundle.instruction]
+
+    def test_a_handle_of_another_run_is_not_attached_by_a_synchronous_return(
+        self, session: Callable[..., Session], checkout_tree: Tree,
+        ledger_dir: Path, preparer: Prepare, tmp_path: Path, cli: Run,
+    ) -> None:  # fmt: skip
+        other_bundle, _ = second_review(preparer, checkout_tree, tmp_path / "two")
+        other = Session(cli, other_bundle, ledger_dir, FixtureDispatcher())
+        self.launched(other)
+        assert other.mark(1, "dispatched", "--handle", "agent-7")[0] == 0
+        s = session()
+        self.launched(s)
+        before = record_of(ledger_dir, s.key, 1).read_bytes()
+        report = ledger_dir.parent / "r.txt"
+        report.write_text(good_report(checkout_tree), encoding="utf-8")
+        code, _, err = self.result(s, report, "agent-7")
+        assert code == 1
+        assert "dispatch.handle_in_use" in err
+        assert record_of(ledger_dir, s.key, 1).read_bytes() == before
+
+    def test_the_base_records_no_synchronous_return_from_launching(
+        self, session: Callable[..., Session], checkout_tree: Tree, ledger_dir: Path,
+        tmp_path: Path,
+    ) -> None:  # fmt: skip
+        s = session()
+        self.launched(s)
+        before = record_of(ledger_dir, s.key, 1).read_bytes()
+        report = tmp_path / "r.txt"
+        report.write_text(good_report(checkout_tree), encoding="utf-8")
+        old_cli = earlier_cli(ROUND8_BASE, tmp_path)
+        code, _, _ = old_cli(
+            "review", "dispatch", "result", *DONE, "--ledger", ledger_dir,
+            "--key", s.key, "--run", 1, "--report-file", report,
+        )  # fmt: skip
+        assert code != 0  # it needed 'mark --to dispatched' first
+        assert record_of(ledger_dir, s.key, 1).read_bytes() == before
+
+    def test_a_replay_of_the_same_review_and_an_unrelated_identical_report(
+        self, preparer: Prepare, checkout_tree: Tree, ledger_dir: Path,
+        tmp_path: Path, cli: Run,
+    ) -> None:  # fmt: skip
+        text = good_report(checkout_tree)
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        diverge(checkout_tree)
+        exact = prepared_with(preparer, checkout_tree, tmp_path / "exact", "exact")
+        merge = prepared_with(preparer, checkout_tree, tmp_path / "merge", "merge-base")
+        first = Session(cli, exact, ledger_dir, FixtureDispatcher(report=text))
+        assert first.action() == "returned:matched"
+        # An unrelated comparison (the merge-base review of the same endpoints),
+        # tied to its launch by its handle: the same bytes are named, as a note.
+        other = Session(cli, merge, ledger_dir, FixtureDispatcher(report=text))
+        other.dispatcher.launches.append("the exact review's launch")
+        assert other.action() == "returned:matched"
+        assert "the digest shows only that the two reports are byte for byte" in flat(
+            other.last_result
+        )
+        # A replay of the same review after checkout drift: a reason.
+        git(checkout_tree.path, "checkout", "-q", "main")
+        again = prepared_with(preparer, checkout_tree, tmp_path / "again", "exact")
+        rerun = Session(cli, again, ledger_dir, FixtureDispatcher(report=text))
+        rerun.dispatcher.launches.extend(["one", "two"])
+        assert rerun.action(new_run=True) == "returned:mismatched"
+        assert "(the same review under another request)" in flat(rerun.last_result)
+        assert "cannot tell a replay from a fresh report" in flat(rerun.last_result)
+        stored = [json.loads(p.read_text()) for p in records(ledger_dir)]
+        returned = [d for d in stored if d["state"] == "returned"]
+        assert len(returned) == 3
+        assert all(d["result"]["report"] == text for d in returned)
+        assert all(d["result"]["report_sha256"] == digest for d in returned)
+
+    def test_an_identical_report_of_another_review_without_a_handle_is_a_reason(
+        self, preparer: Prepare, checkout_tree: Tree, ledger_dir: Path,
+        tmp_path: Path, cli: Run,
+    ) -> None:  # fmt: skip
+        text = good_report(checkout_tree)
+        diverge(checkout_tree)
+        exact = prepared_with(preparer, checkout_tree, tmp_path / "exact", "exact")
+        merge = prepared_with(preparer, checkout_tree, tmp_path / "merge", "merge-base")
+        assert (
+            Session(cli, exact, ledger_dir, FixtureDispatcher(report=text)).action()
+            == "returned:matched"
+        )
+        m = Session(cli, merge, ledger_dir, FixtureDispatcher())
+        self.launched(m)
+        assert m.mark(1, "dispatched")[0] == 0  # no handle
+        report = tmp_path / "same.txt"
+        report.write_text(text, encoding="utf-8")
+        code, out, _ = self.result(m, report)
+        assert code == 3
+        assert "tied to it only by the run number" in flat(out)
+        data = json.loads(record_of(ledger_dir, m.key, 1).read_text())
+        assert data["result"]["outcome"] == "mismatched"
+        assert data["result"]["report"] == text
+
+    def test_the_protocol_is_checked_before_begin(
+        self, session: Callable[..., Session], ledger_dir: Path, bundle: Bundle
+    ) -> None:
+        s = session()
+        args = ["--bundle", bundle.directory, "--ledger", ledger_dir]
+        with pytest.raises(SystemExit) as refused:  # an earlier skill names none
+            s.run("review", "dispatch", "preview", *args, *s.continuity())
+        assert refused.value.code == 2
+        for protocol in ("1", "3"):
+            code, _, err = s.run(
+                "review", "dispatch", "preview", *args, "--protocol", protocol,
+                *s.continuity(),
+            )  # fmt: skip
+            assert code == 1
+            assert "dispatch.protocol_mismatch" in err
+            code, _, err = s.run(
+                "review", "dispatch", "begin", *args, "--protocol", protocol,
+                "--expect-token", "x",
+            )  # fmt: skip
+            assert code == 1
+            assert "dispatch.protocol_mismatch" in err
+        assert not ledger_dir.exists()
+        assert f"omnitient-dispatch-{dispatch.PROTOCOL}" == dispatch.CONFIRMATION_TAG
+        assert f"omnitient-launch-{dispatch.PROTOCOL}" == dispatch.LAUNCH_TAG
+
+    def test_the_base_refuses_this_skill_and_confirmations_do_not_cross(
+        self, bundle: Bundle, ledger_dir: Path, tmp_path: Path, cli: Run
+    ) -> None:
+        old_cli = earlier_cli(ROUND8_BASE, tmp_path)
+        new = Session(cli, bundle, ledger_dir, FixtureDispatcher())
+        old = BaseSession(old_cli, bundle, ledger_dir, FixtureDispatcher())
+        # This skill against the base command line: refused before anything.
+        code, _, err = old_cli(
+            "review", "dispatch", "preview", *new.common(), *new.continuity()
+        )
+        assert code == 2
+        assert "--protocol" in err
+        assert not ledger_dir.exists()
+        # A confirmation printed by one version is not accepted by the other.
+        out_new, new_token, new_launch, _ = own_preview(new)
+        _, old_token, old_launch, _ = own_preview(old)
+        assert new_token != old_token
+        new.key = old.key = key_of(out_new)
+        assert begin_with(new, old_token or "")[0] == 1  # dispatch.changed
+        assert begin_with(old, new_token or "")[0] == 1
+        assert not ledger_dir.exists()
+        assert begin_with(new, new_token or "")[0] == 0
+        assert launch_with(new, 1, old_launch or "")[0] == 1
+        assert launch_with(new, 1, new_launch or "")[0] == 0
+
+    def test_the_preceding_writer_under_the_rollback_procedure(
+        self, session: Callable[..., Session], checkout_tree: Tree, ledger_dir: Path,
+        tmp_path: Path, cli: Run, preparer: Prepare, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        # This version writes: a synchronous return from launching (with the
+        # directory 'begin' established it in), and a run that failed.
+        runtime = CompletionDispatcher("sync", good_report(checkout_tree))
+        s = session(dispatcher=runtime)
+        self.launched(s)
+        handle, final = runtime.call(s.bundle.instruction)
+        saved = tmp_path / "final.md"
+        saved.write_text(final or "", encoding="utf-8")
+        assert self.result(s, saved, handle)[0] == 0
+        drifted = bundle_after_drift(preparer, checkout_tree, tmp_path)
+        failed = Session(
+            cli, drifted, ledger_dir, FixtureDispatcher(behaviour="refuse")
+        )
+        failed.dispatcher.launches.extend(["one", "two"])
+        assert failed.action(new_run=True) == "failed"
+        written = records(ledger_dir)
+        # 1. Quiesced: no run of the ledger may still be active.
+        _, out, _ = cli("review", "dispatch", "recover", "--ledger", ledger_dir)
+        assert "no run is recorded as launching, dispatched or ambiguous" in out
+        # The preceding writer reads and writes back every record unchanged.
+        old_dispatch, old_ledger = earlier(ROUND8_BASE, monkeypatch)
+        for path in written:
+            raw = path.read_bytes()
+            assert old_dispatch.dumps_record(old_dispatch.parse_record(raw)) == raw
+        assert old_ledger.read_all(ledger_dir)[1] == []
+        # 2. A fresh preview and confirmation of its own: its explicit new run of
+        # the same review completes on the same ledger.
+        old_cli = earlier_cli(ROUND8_BASE, tmp_path)
+        old = BaseSession(old_cli, drifted, ledger_dir, FixtureDispatcher(
+            report=good_report(checkout_tree, "After the rollback.\n")))  # fmt: skip
+        old.dispatcher.launches.extend(["one", "two", "three"])
+        assert old.action(new_run=True) == "returned:matched"
+        # 3. This version reads what the preceding writer wrote.
+        found, problems = ledger.read_all(ledger_dir.resolve())
+        assert problems == []
+        assert len(found) == len(written) + 1

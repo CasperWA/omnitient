@@ -62,7 +62,15 @@ BUNDLE_SCHEMA_VERSION = 3
 LAUNCH_SCHEMA_VERSION = 4
 BASELINE_SCHEMA_VERSION = 2
 LEGACY_SCHEMA_VERSION = 1
-CONFIRMATION_TAG = "omnitient-dispatch-1"
+# The protocol the skill and the command line speak. The skill passes it to the
+# preview and to ``begin``, which refuse another one, so a skill and a command
+# line of different versions stop before any run is recorded (adversarial T-8 of
+# run 20261202T135009Z-262ab7c2); an earlier command line does not know the
+# option and refuses it as a usage error. The confirmation tags carry it, so a
+# confirmation printed by one version is never accepted by another: a rollback
+# or an upgrade needs a fresh preview and the owner's fresh confirmation.
+PROTOCOL = "2"
+CONFIRMATION_TAG = f"omnitient-dispatch-{PROTOCOL}"
 
 State = Literal[
     "prepared", "launching", "dispatched", "returned", "failed", "ambiguous"
@@ -107,7 +115,7 @@ MAX_SHOWN_DIFFERENCES = 100
 # so a run near it can still record how it ended.
 MAX_EVENTS = 33
 OPEN_EVENTS = MAX_EVENTS - 2
-LAUNCH_TAG = "omnitient-launch-1"
+LAUNCH_TAG = f"omnitient-launch-{PROTOCOL}"
 VALUE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 KEY_ID = re.compile(r"^[0-9a-f]{64}$")
 _HEX_ID = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -264,6 +272,65 @@ LEDGER_RECONCILE = (
     "which states that the owner confirmed in this action that this ledger was "
     "never used for a review, or that independent evidence (the runtime's own "
     "record of its agents) shows no reviewer of this review may still be active"
+)
+# What a verified request check establishes, and what it does not (adversarial
+# T-6 of run 20261202T135009Z-262ab7c2, residual R1).
+REQUEST_READS = (
+    "a request check that is verified covers the coordinator's own reads of the "
+    "bundle (at the launch and at the return) and is no evidence of what the "
+    "reviewer read, which is not observed: a bundle changed together with its "
+    "manifest between those reads and changed back passes them. Binding the "
+    "reviewer to the bytes the owner confirmed needs an owner decision outside "
+    "this pilot (residual R1): an instruction that names the request's sha-256, "
+    "which changes the public request of 'review prepare', or trusted storage "
+    "that cannot change after the launch; until then that stronger claim stays "
+    "open"
+)
+# What the reviewer can receive, and what supports its eligibility under the
+# approved exclusion: no earlier verdict and no implementer summary in any
+# reviewer input (review F-3, adversarial T-7 of run 20261202T135009Z-262ab7c2).
+ELIGIBILITY_HEAD = (
+    "reviewer input eligibility (the approved exclusion: no earlier verdict and "
+    "no implementer summary enters any reviewer input); a launch is offered only "
+    "when every part below is established and none is ineligible:"
+)
+ELIGIBILITY_SUPPLIED = (
+    "supplied by the coordinator: the one generated instruction above and nothing "
+    "else (an instruction to the coordinator, which nothing enforces)"
+)
+ELIGIBILITY_SCREEN_WHAT = (
+    "verdict statements (the word verdict directly followed by an outcome), "
+    "review outcome tokens, review run identifiers, and finding and threat "
+    "identifiers"
+)
+ELIGIBILITY_RUNTIME = (
+    "the runtime's standing context (the project's instruction files, the "
+    "user's memory index, and Git status with the branch and recent commit "
+    "subjects): omnitient does not read it, because it scans nothing beyond the "
+    "bundle, and the subagent route cannot leave it out"
+)
+ELIGIBILITY_STATED = (
+    "--standing-context-eligible: the coordinator states that it inspected its "
+    "own standing context (the same sources) and the owner confirmed in this "
+    "action that none of it carries an earlier verdict or an implementer summary "
+    "of this review; nothing here verifies that statement"
+)
+ELIGIBILITY_UNKNOWN = (
+    "still unknown, and not claimed: what the runtime gives the reviewer's own "
+    "session (it is not observed, and is not promised to be what the "
+    "coordinator's session received), an earlier verdict or an implementer "
+    "summary in words the screen does not recognise, and what the reviewer reads "
+    "on its own during the review"
+)
+ELIGIBILITY_NOT_STATED = (
+    "the eligibility of the runtime's standing context is not established through "
+    "the supported route: omnitient cannot read it, so a launch is offered only "
+    "with --standing-context-eligible, which states that the coordinator "
+    "inspected its own standing context and the owner confirmed that none of it "
+    "carries an earlier verdict or an implementer summary of this review. "
+    "Otherwise the owner decides: remove that material (for example review from "
+    "a branch whose recent commit subjects name no review run), take the headless "
+    "route that names its instruction sources, or narrow the exclusion"
 )
 OBSERVATION_LIMITS = (
     "two snapshots show only what differs between two moments",
@@ -935,9 +1002,52 @@ def prepared_from_record(record: Record) -> Prepared | None:
 # --- records ------------------------------------------------------------------
 
 
+ESTABLISHED_PREFIX = "established in the ledger directory "
+# The note of the dispatched event that 'result' records for a run still
+# recorded as launching when the runtime's call itself returned the final
+# message (adversarial T-4 of run 20261202T135009Z-262ab7c2).
+SYNCHRONOUS_NOTE = (
+    "synchronous return: the runtime's call returned the final message, recorded "
+    "with the result in one write"
+)
+
+
+def established_note(identity: str) -> str:
+    """The note of a run's first event: the ledger directory ``begin`` held.
+
+    ``identity`` is the locked directory's device and inode. The note is part of
+    the record, so a copy of the record carries it into whatever directory the
+    copy is put in, where it then names another directory (review F-1).
+    """
+    return f"{ESTABLISHED_PREFIX}{identity}"
+
+
+def established_in(record: Record) -> str | None:
+    """The ledger directory a run was established in, if its record says.
+
+    Only the note of the first event counts, written by ``begin`` of this
+    version; a record that an earlier writer created says nothing, and ``None``
+    is returned.
+    """
+    first = record.history[0] if record.history else None
+    if first is None or first.state != "prepared":
+        return None
+    if not first.note.startswith(ESTABLISHED_PREFIX):
+        return None
+    return first.note[len(ESTABLISHED_PREFIX) :]
+
+
 def new_record(
-    prepared: Prepared, requested: Requested, run: int, at: str, bundle: str
+    prepared: Prepared,
+    requested: Requested,
+    run: int,
+    at: str,
+    bundle: str,
+    *,
+    established: str = "",
 ) -> Record:
+    """A run recorded as ``prepared``. ``established`` is the identity of the
+    ledger directory the run is created in (:func:`established_note`)."""
     if not 1 <= run <= MAX_RUNS:
         raise refusal(
             "dispatch.too_many_runs",
@@ -955,7 +1065,13 @@ def new_record(
         "prepared",
         None,
         Reported(),
-        (Event("prepared", at),),
+        (
+            Event(
+                "prepared",
+                at,
+                _check_note(established_note(established)) if established else "",
+            ),
+        ),
         basis_tree=prepared.basis_tree,
         bundle=bundle,
     )
@@ -1520,7 +1636,13 @@ _NOT_AFFIRMING = (
     r"expected|requested|request(?:'s|\u2019s)?|target(?:ed)?|intended|supposed|"
     r"assigned|specified|claimed|asked|planned|should|would|not|no|never|without|"
     r"instead\s+of|rather\s+than|other\s+than|except|unlike|versus|vs|wrong|"
-    r"different|unrelated|another|previous|earlier|old|former"
+    r"different|unrelated|another|previous|earlier|old|former|"
+    # What is hypothetical, or only an example or a form to fill in (adversarial
+    # T-2 of run 20261202T135009Z-262ab7c2): "Example candidate: ID", "the
+    # template tree ID", "if the reviewed tree were ID".
+    r"if|whether|could|might|suppose|supposing|assume|assuming|assumed|presumed|"
+    r"hypothetical(?:ly)?|imagine|example|sample|template|placeholder|unconfirmed|"
+    r"unverified"
 )
 _NOT_AFFIRMED = re.compile(
     rf"\b(?:{_NOT_AFFIRMING})(?:\s+(?:the|a|an|this|that|its))?"
@@ -1528,6 +1650,19 @@ _NOT_AFFIRMED = re.compile(
     re.IGNORECASE,
 )
 _NOT_AFFIRMING_WORD = re.compile(rf"\b(?:{_NOT_AFFIRMING})\b", re.IGNORECASE)
+# A clause that is hypothetical or an example before the word it is about ("If I
+# had reviewed candidate ID", "For example, the reviewed tree is ID", "Suppose
+# the verdict: pass"): nothing in it is what the reviewer says it did. Found once
+# per line and looked up by bisection, so a long clause is read once.
+_HYPOTHETICAL = re.compile(
+    r"\b(?:if|whether|would|could|might|suppose|supposing|assume|assuming|"
+    r"hypothetical(?:ly)?|imagine|example|e\.g|sample|template|placeholder)\b",
+    re.IGNORECASE,
+)
+# Quotation marks on one line: a statement inside a pair of them is quoted.
+_QUOTE_MARK = re.compile(r"[\"“”]")
+# The opening or closing line of a fenced block, at any indentation.
+_FENCE = re.compile(r"[ \t]*(?P<fence>`{3,}|~{3,})")
 # A statement of what was reviewed directly before the word ("Reviewed tree:
 # ID", "the inspected candidate ID"). It puts the id in the reviewed role even
 # after a basis label earlier on the line; negated, it is no evidence.
@@ -1542,7 +1677,7 @@ _REVIEWED_LABEL = re.compile(
 # ID"). It gives the role of every id on the line that has no label of its own
 # directly before its word, so a row or a line about the basis or the base does
 # not name the reviewed tree, even when the basis and the candidate share it.
-_LINE_LABEL = re.compile(r"[\s#>*_`|-]*(?P<label>[^:|\n]{1,60}?)\s*[:|]")
+# It is read by :func:`_line_label` with one scan, not with a pattern.
 _BASIS_WORD = re.compile(r"\b(?:basis|merge[\s_-]?base)\b", re.IGNORECASE)
 # Where a colon label stops reaching: the next label or the end of its clause.
 _FIELD_END = re.compile(r"[:.;!?]")
@@ -1558,12 +1693,47 @@ _CANDIDATE_LABEL = re.compile(r"\bcandidate(?:'s|\u2019s)?[\s*_`|-]*\Z", re.IGNO
 # separators share no character, so a long run is given up in linear time.
 _REVIEWED_ID = re.compile(
     r"(?P<negated>\b(?:not|never)\s+|n[\u2019']t\s+)?"
-    r"\b(?:reviewed|inspected|examined|audited|assessed|evaluated)\b"
+    r"\b(?P<word>reviewed|inspected|examined|audited|assessed|evaluated|"
+    r"under\s+review)\b"
     r"(?:[\s:*_`'\"(=|,-]|\b(?:the|this|that|commit|revision|head|snapshot|"
-    r"checkout|object|id|sha|sha-?1|hash|at|is|was|actually)\b)*"
+    r"checkout|object|id|sha|sha-?1|hash|at|is|was|actually|base|basis|merge|"
+    r"parent)\b)*"
     r"(?<![0-9A-Za-z])(?P<id>[0-9a-f]{12,64})(?![0-9A-Za-z])",
     re.IGNORECASE,
 )
+# The kind of object a statement of what was reviewed names, read in its own
+# words: before the reviewed word in its clause ("Commit reviewed: ID", "Tree
+# under review: ID") and between the word and the id ("Reviewed commit: ID").
+# The role comes from these words and never from the id's value (review F-2 of
+# run 20261202T135009Z-262ab7c2): "Reviewed commit: TREE-ID" names a tree as the
+# reviewed commit, and is a contradiction, not evidence of the tree.
+_TYPED_COMMIT = re.compile(
+    r"\b(?:commit|revision|head|snapshot|checkout|candidate)\b", re.IGNORECASE
+)
+_TYPED_TREE = re.compile(r"\btree\b", re.IGNORECASE)
+_TYPED_BASE = re.compile(r"\b(?:base|basis|merge[\s_-]?base|parent)\b", re.IGNORECASE)
+# Where the words before a reviewed word stop reaching back: the start of its
+# clause or field.
+_CLAUSE_MARK = re.compile(r"[.;!?|,]")
+
+
+def _typed(words: str) -> str | None:
+    """The one role the words name (``commit``, ``tree`` or ``base``), if one.
+
+    Words that name two roles, or none, give no role: the statement is then
+    untyped and is evidence of nothing, whatever its id (review F-2).
+    """
+    found = set()
+    base = _TYPED_BASE.search(words) is not None
+    if base:
+        found.add("base")
+    if _TYPED_TREE.search(words):
+        found.add("tree")
+    commit = _TYPED_COMMIT.search(words)
+    if commit is not None and not (base and commit.group().lower() == "commit"):
+        # "base commit" names the base, which is a commit: one role.
+        found.add("commit")
+    return found.pop() if len(found) == 1 else None
 
 
 @dataclass(frozen=True)
@@ -1573,23 +1743,43 @@ class _LineLabel:
     ``role`` is ``basis`` (the ids are read in the basis's roles) or ``none``
     (they are no evidence either way). In a table row the first cell labels the
     whole row; after a colon the label reaches up to the next colon, so in "Base:
-    ID, Candidate: ID" the second field has its own label.
+    ID, Candidate: ID" the second field has its own label. ``stop`` is where that
+    next colon or the end of the clause is, found once for the line, so a line
+    with many fields is read once (review F-4).
     """
 
     role: str
     end: int
     table: bool
+    stop: int
 
-    def covers(self, line: str, position: int) -> bool:
-        return self.table or _FIELD_END.search(line, self.end, position) is None
+    def covers(self, position: int) -> bool:
+        return self.table or position <= self.stop
+
+
+_LEADING = frozenset("#>*_`|-")
+_LABEL_END = re.compile(r"[:|]")
 
 
 def _line_label(line: str, basis: str) -> _LineLabel | None:
-    """The role a line's opening label gives its ids, if any (:data:`_LINE_LABEL`)."""
-    found = _LINE_LABEL.match(line)
-    if found is None:
+    """The role a line's opening label gives its ids, if any.
+
+    The label is what follows the leading marks and spaces of the line up to the
+    first colon or vertical bar, and at most 60 characters without the space
+    before that mark. It is found by one scan from the start of the line and not
+    by a pattern that can try every split of a long run of leading spaces, so a
+    heavily indented line is read in time proportional to its length
+    (adversarial T-3 of run 20261202T135009Z-262ab7c2).
+    """
+    start = 0
+    while start < len(line) and (line[start].isspace() or line[start] in _LEADING):
+        start += 1
+    mark = _LABEL_END.search(line, start)
+    if mark is None:
         return None
-    label = found.group("label")
+    label = line[start : mark.start()].rstrip()
+    if not 1 <= len(label) <= 60 or "\n" in label:
+        return None
     if _BASIS_WORD.search(label) or (
         basis == "exact" and _BASE_LABEL.search(label + " ")
     ):
@@ -1598,7 +1788,92 @@ def _line_label(line: str, basis: str) -> _LineLabel | None:
         role = "none"
     else:
         return None
-    return _LineLabel(role, found.end(), line.lstrip().startswith("|"))
+    end = mark.end()
+    stop = _FIELD_END.search(line, end)
+    return _LineLabel(
+        role,
+        end,
+        line.lstrip().startswith("|"),
+        stop.start() if stop is not None else len(line),
+    )
+
+
+def _quoted_lines(lines: Sequence[str]) -> list[bool]:
+    """Which lines are quoted: a fenced block with its fences, or a block quote.
+
+    Nothing on a quoted line is what the reviewer says it did or concluded: it
+    can be a template, the request or an earlier report quoted back (adversarial
+    T-2 of run 20261202T135009Z-262ab7c2). A fence that is never closed quotes
+    the rest of the report.
+    """
+    quoted: list[bool] = []
+    fence = ""
+    for line in lines:
+        found = _FENCE.match(line)
+        if fence:
+            quoted.append(True)
+            if (
+                found is not None
+                and found.group("fence")[0] == fence[0]
+                and len(found.group("fence")) >= len(fence)
+                and not line[found.end() :].strip()
+            ):
+                fence = ""
+            continue
+        if found is not None:
+            fence = found.group("fence")
+            quoted.append(True)
+            continue
+        quoted.append(line.lstrip().startswith(">"))
+    return quoted
+
+
+class _Line:
+    """What one line holds, each part found once and looked up by bisection.
+
+    The quotation-mark spans, the clause starts and the hypothetical words of a
+    line are found by one scan each, so a line with many mentions is read in
+    time proportional to its length.
+    """
+
+    def __init__(self, line: str) -> None:
+        self.line = line
+        marks = [m.start() for m in _QUOTE_MARK.finditer(line)]
+        pairs = list(zip(marks[0::2], marks[1::2], strict=False))
+        self._quote_starts = [start for start, _ in pairs]
+        self._quote_ends = [end for _, end in pairs]
+        self._clauses = [m.end() for m in _CLAUSE_END.finditer(line)]
+        self._hypothetical = [m.start() for m in _HYPOTHETICAL.finditer(line)]
+
+    def quoted(self, position: int) -> bool:
+        """Whether ``position`` lies between a pair of quotation marks."""
+        index = bisect.bisect_right(self._quote_starts, position) - 1
+        return index >= 0 and position < self._quote_ends[index]
+
+    def clause_start(self, position: int) -> int:
+        index = bisect.bisect_right(self._clauses, position)
+        return self._clauses[index - 1] if index else 0
+
+    def hypothetical(self, position: int) -> bool:
+        """Whether a hypothetical word stands in the clause before ``position``."""
+        left = self.clause_start(position)
+        index = bisect.bisect_left(self._hypothetical, left)
+        return index < len(self._hypothetical) and self._hypothetical[index] < position
+
+    def not_affirmed(self, position: int) -> bool:
+        """Whether the statement at ``position`` is quoted, hypothetical, or
+        directly after a label that does not affirm it (expected, requested,
+        not, an example)."""
+        if self.quoted(position) or self.hypothetical(position):
+            return True
+        before = self.line[max(0, position - _LABEL_WINDOW) : position]
+        return _NOT_AFFIRMED.search(before) is not None
+
+    def words_before(self, position: int) -> str:
+        """The words of the clause or field before ``position``, in a window."""
+        before = self.line[max(0, position - _LABEL_WINDOW) : position]
+        cuts = [m.end() for m in _CLAUSE_MARK.finditer(before)]
+        return before[cuts[-1] :] if cuts else before
 
 
 class _Spans:
@@ -1668,18 +1943,32 @@ def _roles(report: str, prepared: Prepared) -> _Roles:
     the prepared candidate commit or candidate tree, whatever the right ids
     elsewhere say (review T-3).
 
-    Before the reviewed role is given, the labels are read in this order: a
-    statement of what was reviewed directly before the word ("Reviewed tree:
-    ID") gives the reviewed role, and negated ("not reviewed") none; a label that
-    says what was expected, requested or not reviewed ("Expected candidate: ID",
-    "not the candidate tree ID") makes the mention no evidence at all; and the
-    label a line or a table row opens with (:data:`_LINE_LABEL`) gives its role
-    to ids without a label of their own, so "| Basis | Tree | ID |" and "Merge
-    base: commit ID, tree ID" are about the basis (review F-3, adversarial T-2).
-    An id named after "reviewed", "inspected" or "examined" without the word
-    candidate or tree ("Reviewed commit: ID") must be the prepared candidate
-    commit or tree; another one contradicts the expected ids, which then are no
-    evidence of what was reviewed.
+    Whether a statement affirms what was reviewed is decided first, and before
+    its id is compared (review F-2 and adversarial T-2 of run
+    20261202T135009Z-262ab7c2). A quoted line (a fenced block or a block quote,
+    :func:`_quoted_lines`) and a statement between quotation marks are no
+    evidence and no contradiction. Then the labels are read in this order: a
+    label that says what was expected, requested, not reviewed, hypothetical or
+    an example, directly before the word or before a statement of what was
+    reviewed ("Expected candidate: ID", "Expected reviewed tree: ID", "If the
+    reviewed tree were ID", "not the candidate tree ID"), or a hypothetical word
+    earlier in its clause, makes the mention no evidence at all; a statement of
+    what was reviewed directly before the word ("Reviewed tree: ID") gives the
+    reviewed role, and negated ("not reviewed") none; and the label a line or a
+    table row opens with (:func:`_line_label`) gives its role to ids without a
+    label of their own, so "| Basis | Tree | ID |" and "Merge base: commit ID,
+    tree ID" are about the basis (review F-3, adversarial T-2).
+
+    An id named after "reviewed", "inspected", "examined" or "under review"
+    without the word candidate or tree takes its role from its own words and
+    never from its value (:func:`_typed`): typed as a commit ("Reviewed commit:
+    ID", "Commit reviewed: ID") it must be the prepared candidate commit, which
+    it then affirms; typed as the base, the basis or a parent it is a statement
+    that something other than the candidate was reviewed; untyped ("I reviewed
+    ID") it affirms neither role, and an id that is neither the candidate commit
+    nor its tree contradicts the expected ids. A qualified one ("Expected
+    reviewed commit: ID") is no evidence. Any contradiction makes the report
+    inconclusive.
 
     The affirmative evidence the check needs is an id in the role of the
     reviewed candidate that is the prepared candidate commit, and one in the
@@ -1688,34 +1977,82 @@ def _roles(report: str, prepared: Prepared) -> _Roles:
     that says tree, is not that evidence (review F-1, adversarial T-4). A line
     that names the base beside the candidate ("the candidate differs from ID")
     names nothing in a role, and an id that is not of the comparison is listed by
-    the scan of :func:`check_report`. Each line is read once, with its clauses
-    found once and only for a line that names an id in a role, and the label
-    before a word is read in a window of fixed size.
+    the scan of :func:`check_report`. Each line is read once, with its clauses,
+    quotation marks, hypothetical words and opening label (with the end of its
+    field) found once and only for a line that names an id in a role, and the
+    label before a word is read in a window of fixed size (review F-4,
+    adversarial T-3).
     """
     key = prepared.key
     found = _Capped("further statements that name an id in another role")
     candidate_named = tree_named = False
-    for line in report.splitlines():
+    lines = report.splitlines()
+    for line, quoted in zip(lines, _quoted_lines(lines), strict=True):
+        if quoted:
+            # A template, the request or an earlier report quoted back: no
+            # evidence of what was reviewed, and no contradiction either.
+            continue
         spans: _Spans | None = None
         label: _LineLabel | Literal[False] | None = False
+        facts: _Line | None = None
         for reviewed in _REVIEWED_ID.finditer(line):
-            token = reviewed.group("id")
             if reviewed.group("negated"):
                 continue
-            if key.candidate_commit.startswith(token):
-                candidate_named = True
-            elif key.candidate_tree.startswith(token):
-                tree_named = True
-            else:
-                what = (
-                    _id_name(token, prepared) or "not an id of the prepared comparison"
-                )
+            if facts is None:
+                facts = _Line(line)
+            at = reviewed.start("word")
+            if label is False:
+                label = _line_label(line, prepared.basis)
+            if facts.not_affirmed(at) or (
+                label is not None and label.role == "none" and label.covers(at)
+            ):
+                # "Expected reviewed commit: ID", a quoted or hypothetical one:
+                # what was expected is no statement of what was reviewed.
+                continue
+            token = reviewed.group("id")
+            typed = _typed(
+                facts.words_before(at)
+                + " "
+                + line[reviewed.end("word") : reviewed.start("id")]
+            )
+            if typed == "tree":
+                continue  # the word tree is read below, in its own role
+            if typed == "base":
+                # A statement that the base, the basis or a parent was what was
+                # reviewed ("The commit reviewed was the base commit ID"): the
+                # report is about another object than the candidate, whatever
+                # the id (adversarial T-2 of run 20261202T135009Z-262ab7c2).
                 found.add(
-                    f"the report says that it reviewed {token[:12]}, which is {what}, "
-                    "and not the prepared candidate commit or tree: it may be about "
-                    "another commit, and the expected ids elsewhere in it do not "
-                    "change that"
+                    f"the report says that what it reviewed was the base, the basis "
+                    f"or a parent ({token[:12]}, which is "
+                    + (
+                        _id_name(token, prepared)
+                        or "not an id of the prepared comparison"
+                    )
+                    + "), not the prepared candidate: it may be about another "
+                    "object, and the expected ids elsewhere in it do not change that"
                 )
+                continue
+            if typed == "commit" and key.candidate_commit.startswith(token):
+                candidate_named = True
+                continue
+            if typed is None and (
+                key.candidate_commit.startswith(token)
+                or key.candidate_tree.startswith(token)
+            ):
+                # Consistent, but it does not say which object it is: no
+                # evidence of either role, which is read from its own words.
+                continue
+            what = _id_name(token, prepared) or "not an id of the prepared comparison"
+            role_text = (
+                "the reviewed commit" if typed == "commit" else "what it reviewed"
+            )
+            found.add(
+                f"the report says that it reviewed {token[:12]}, which is {what}, "
+                f"as {role_text}, and not the prepared candidate commit: it may be "
+                "about another object, and the expected ids elsewhere in it do not "
+                "change that"
+            )
         for occurrence in _ABOUT.finditer(line):
             named = _DIRECTLY_NAMED.match(line, occurrence.end())
             if named is None:
@@ -1724,6 +2061,10 @@ def _roles(report: str, prepared: Prepared) -> _Roles:
             tree = occurrence.group().lower() == "tree"
             if spans is None:
                 spans = _Spans(line)
+            if facts is None:
+                facts = _Line(line)
+            if facts.quoted(occurrence.start()):
+                continue  # quoted on the line: no evidence, no contradiction
             before = line[
                 max(0, occurrence.start() - _LABEL_WINDOW) : occurrence.start()
             ]
@@ -1735,17 +2076,20 @@ def _roles(report: str, prepared: Prepared) -> _Roles:
                 tree and _basis_labelled(line, occurrence.start(), prepared.basis)
             ):
                 role = "basis"
+            elif facts.not_affirmed(occurrence.start()):
+                # Expected, requested, negated, hypothetical or quoted, read
+                # before a statement of what was reviewed, so "Expected reviewed
+                # tree: ID" is what was expected (review F-2).
+                role = "none"
             elif stated is not None:
                 role = "none" if stated.group("negated") else "reviewed"
-            elif _NOT_AFFIRMED.search(before):
-                role = "none"
             elif (
                 label is not None
                 and (
                     label.role == "none"
                     or (tree and not _CANDIDATE_LABEL.search(before))
                 )
-                and label.covers(line, occurrence.start())
+                and label.covers(occurrence.start())
             ):
                 role = label.role
             else:
@@ -1779,6 +2123,16 @@ def _roles(report: str, prepared: Prepared) -> _Roles:
                 "ids elsewhere in it do not change that"
             )
     return _Roles(found.items(), candidate_named, tree_named)
+
+
+# A label directly before the word verdict that says it is not the reviewer's
+# own: "Expected verdict: pass", "the requested verdict", "Earlier verdict:
+# fail", "Example verdict: pass" (adversarial T-2 of run 20261202T135009Z-262ab7c2).
+_NOT_AFFIRMED_VERDICT = re.compile(
+    rf"\b(?:{_NOT_AFFIRMING})(?:\s+(?:the|a|an|this|that|its|my|our|your|their))?"
+    r"(?:\s+(?:final|overall|review|reviewer's|reviewer\u2019s))?[\s*_`|:()-]*\Z",
+    re.IGNORECASE,
+)
 
 
 def _verdict_lines(report: str) -> list[str]:
@@ -1941,7 +2295,11 @@ def _verdict_reasons(report: str) -> list[str]:
     or conditional (``Preliminary verdict: pass``, ``Verdict: pass, pending
     verification``; a negative one so qualified stays a verdict), a verdict
     withdrawn, retracted or superseded by a later statement (in its own clause or
-    in another), and statements that contradict each other. In each of
+    in another), statements that contradict each other, and a verdict that is
+    expected, requested, earlier, hypothetical or an example ("Expected verdict:
+    pass", "Previous verdict: fail", "For example, verdict: pass"; adversarial
+    T-2 of run 20261202T135009Z-262ab7c2). A quoted line or a verdict between
+    quotation marks is not read at all. In each of
     these cases, and whenever the text is ambiguous, no verdict is established:
     the check says so, and the report is kept and shown exactly as it was
     returned for the owner to read. Each line is scanned once (:class:`_Clauses`)
@@ -1949,19 +2307,34 @@ def _verdict_reasons(report: str) -> list[str]:
     """
     stated: set[str] = set()
     problems = _Capped("further statements about the verdict")
-    for line in _verdict_lines(report):
+    lines = _verdict_lines(report)
+    for line, quoted in zip(lines, _quoted_lines(report.splitlines()), strict=True):
+        if quoted:
+            continue  # a verdict quoted back is not the reviewer's statement
         words = list(_WORD_VERDICT.finditer(line))
         if not words:
             continue
         shown = " ".join(line[:400].split())[:80]
         clauses = _Clauses(line)
+        facts = _Line(line)
         for word in words:
+            if facts.quoted(word.start()):
+                continue
             clause = clauses.around(word.start(), word.end())
             revised, negation_end = clauses.facts(clause)
             if negation_end <= word.start():
                 problems.add(
                     f"a line about the verdict negates or withholds it ('{shown}'), "
                     "so no verdict is established"
+                )
+                continue
+            if facts.hypothetical(word.start()) or _NOT_AFFIRMED_VERDICT.search(
+                line[max(0, word.start() - _LABEL_WINDOW) : word.start()]
+            ):
+                problems.add(
+                    f"a line gives a verdict that is expected, requested, earlier or "
+                    f"hypothetical, or an example ('{shown}'), so it is not the "
+                    "reviewer's statement and no verdict is established"
                 )
                 continue
             if revised:
@@ -2049,7 +2422,10 @@ def _later_withdrawals(report: str) -> list[str]:
     above" and the like), or that is no more than a few words ("Withdrawn.").
     """
     found: list[str] = []
-    for line in report.splitlines():
+    lines = report.splitlines()
+    for line, quoted in zip(lines, _quoted_lines(lines), strict=True):
+        if quoted:
+            continue
         for clause in _CLAUSE_END.split(line):
             if _WITHDRAWAL.search(clause) is None:
                 continue
@@ -2117,6 +2493,99 @@ def check_report(report: str, prepared: Prepared) -> Result:
         tuple(reasons),
         hashlib.sha256(report.encode("utf-8")).hexdigest(),
         report,
+    )
+
+
+# --- reviewer input eligibility ---------------------------------------------------
+
+# The approved package content of a regular request: everything after the heading
+# of its section D, which quotes the package's review-stage handoff. Sections A to
+# C are the request's own generated text.
+SECTION_D = "## D. Package handoff (review stage)"
+_MATERIAL: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "a verdict statement",
+        re.compile(
+            rf"\bverdict{_SEPARATORS}{_ABOUT_WHAT}"
+            rf"(?:(?:is|was)\b{_SEPARATORS})?{_OUTCOME}\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "a review outcome token",
+        re.compile(r"\b(?:changes_required|changes_requested)\b|\"verdict\"\s*:"),
+    ),
+    ("a review run identifier", re.compile(r"\b\d{8}T\d{6}Z-[0-9a-f]{8}\b")),
+    ("a finding or threat identifier", re.compile(r"\b[FT]-\d{1,3}\b")),
+)
+
+
+def review_material(request: str) -> list[str]:
+    """Where the approved package content of a request holds review material.
+
+    A screen of section D of a verified regular request, line by line, for the
+    marks of an earlier review (:data:`ELIGIBILITY_SCREEN_WHAT`). It is evidence
+    and not proof: a summary or a verdict in other words is not recognised, and a
+    request without section D is screened whole. Each line is read once by each
+    pattern, and the places are bounded (:class:`_Capped`).
+    """
+    lines = request.splitlines()
+    start = 0
+    for index, line in enumerate(lines):
+        if line.strip() == SECTION_D:
+            start = index + 1
+            break
+    found = _Capped("further places that hold review material")
+    for number in range(start, len(lines)):
+        line = lines[number]
+        for what, pattern in _MATERIAL:
+            hit = pattern.search(line)
+            if hit is not None:
+                found.add(
+                    f"line {number + 1} of the request holds {what} "
+                    f"({escape_text(hit.group())[:80]})"
+                )
+    return found.items()
+
+
+def eligibility_lines(material: Sequence[str], stated: bool) -> list[str]:
+    """What the preview says the reviewer can receive, and what supports it."""
+    screen = (
+        "INELIGIBLE: review material found by the screen: " + "; ".join(material)
+        if material
+        else "no review material found by the screen"
+    )
+    return [
+        ELIGIBILITY_HEAD,
+        f"    {ELIGIBILITY_SUPPLIED}",
+        (
+            "    the approved package content in the bundle (section D of the "
+            "verified request, read by omnitient; three free-text fields are "
+            "withheld by 'review prepare'): screened for "
+            f"{ELIGIBILITY_SCREEN_WHAT}: {screen}. The screen is evidence and not "
+            "proof"
+        ),
+        (
+            f"    {ELIGIBILITY_RUNTIME}: "
+            + (
+                "STATED eligible by the coordinator (--standing-context-eligible)"
+                if stated
+                else "NOT ESTABLISHED"
+            )
+        ),
+        f"    {ELIGIBILITY_UNKNOWN}",
+    ]
+
+
+def ineligible_reason(material: Sequence[str]) -> str:
+    """Why no launch is offered for a request that holds review material."""
+    return (
+        "the approved package content holds review material ("
+        + "; ".join(material)
+        + "), and the approved exclusion keeps an earlier verdict and an "
+        "implementer summary out of every reviewer input: launch nothing. The "
+        "owner decides: a package revision whose approved content holds none, or "
+        "an explicit decision that narrows the exclusion"
     )
 
 
@@ -2909,6 +3378,7 @@ def preview_lines(
         "the bundle again at the launch and at the return, which narrows the window "
         "and does not close it"
     )
+    lines.append(REQUEST_READS)
     lines.append("what two snapshots can establish:")
     lines += [f"    {limit}" for limit in OBSERVATION_LIMITS]
     lines.append(
