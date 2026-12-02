@@ -16,6 +16,8 @@ action on a real candidate, and no test here stands in for it.
 from __future__ import annotations
 
 import ast
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -184,8 +186,15 @@ class Session:
             "--model", self.model, "--effort", self.effort,
         ]  # fmt: skip
 
+    def continuity(self) -> list[object]:
+        """What recovery gave the preview: the ledger's identity, and the owner's
+        confirmation of a first use, which this fixture stands in for."""
+        return continuity(self.ledger)
+
     def preview(self) -> tuple[int, str, str]:
-        code, out, err = self.run("review", "dispatch", "preview", *self.common())
+        code, out, err = self.run(
+            "review", "dispatch", "preview", *self.common(), *self.continuity()
+        )
         found = re.search(
             r"^(?:new-run )?launch token[^:\n]*: (\S+)$", out, re.MULTILINE
         )
@@ -271,6 +280,15 @@ def session(
     return make
 
 
+def continuity(ledger_dir: Path, *, reconciled: bool = True) -> list[object]:
+    """The preview's continuity arguments: the identity 'recover' prints for the
+    ledger now, and (by default) the owner's stated first use or reconciliation."""
+    return [
+        "--ledger-identity", ledger.identity(ledger_dir.resolve()),
+        *(["--ledger-reconciled"] if reconciled else []),
+    ]  # fmt: skip
+
+
 def make_record(
     prepared: dispatch.Prepared,
     requested: dispatch.Requested,
@@ -346,7 +364,7 @@ class TestPreparation:
         assert not out.exists()
         code, _, err = cli(
             "review", "dispatch", "preview", "--bundle", out,
-            "--ledger", tmp_path / "ledger",
+            "--ledger", tmp_path / "ledger", "--ledger-identity", "absent",
         )  # fmt: skip
         assert code == 1
         assert "dispatch.bundle_incomplete" in err
@@ -2044,8 +2062,12 @@ class TestResumingAPreparedRun:
         assert len(records(ledger_dir)) == 1
 
     def test_the_launch_token_is_the_same_before_and_after_begin(
-        self, session: Callable[..., Session]
+        self, session: Callable[..., Session], ledger_dir: Path
     ) -> None:
+        # The token binds the ledger directory's identity, so the directory exists
+        # before the first preview; a preview of an absent ledger is bound to
+        # "absent", which the launch accepts for the directory 'begin' created.
+        ledger_dir.mkdir(mode=0o700)
         s = session()
         _, before, _ = s.preview()
         first = re.search(r"^launch token: (\S+)$", before, re.MULTILINE)
@@ -2313,7 +2335,9 @@ def new_run_flow(
     One preview is shown to the owner and its tokens are the only ones used by
     ``begin --new-run`` and by ``mark --to launching`` after it.
     """
-    code, preview, err = s.run("review", "dispatch", "preview", *s.common())
+    code, preview, err = s.run(
+        "review", "dispatch", "preview", *s.common(), *s.continuity()
+    )
     assert code == 0, err
     dispatch_token = re.search(r"^dispatch token: (\S+)$", preview, re.MULTILINE)
     new_run_token = re.search(
@@ -2948,8 +2972,10 @@ class TestTheReturnedResultBelongsToItsRun:
                 "could not be performed",
             ),
             (
+                # "reviewed ID" names the reviewed candidate (adversarial T-2 of
+                # run f3acc1dc); a bare id on its own line names no tree.
                 "Verdict: pass\nreviewed {c}\n{t}\n",
-                "the role of the reviewed candidate",
+                "the role of the reviewed tree",
             ),
             (
                 "Verdict: pass\nCandidate commit {c}\n",
@@ -3485,7 +3511,9 @@ def follow_skill(s: Session, *, owner_new_run: bool = False) -> tuple[int, int, 
     ``begin`` printed and the token of that same preview. Nothing is launched.
     Returns the run number, the exit status of the last command and its output.
     """
-    code, preview, err = s.run("review", "dispatch", "preview", *s.common())
+    code, preview, err = s.run(
+        "review", "dispatch", "preview", *s.common(), *s.continuity()
+    )
     assert code == 0, err
     s.key = key_of(preview)
     dispatch_token, launch, new_run = tokens_of(preview)
@@ -7567,7 +7595,11 @@ class TestRound6AReviewThatEndedUnderAnotherRequestIsARerun:
         assert "this review has already run under another request" in begun
         assert {p.name: p.read_bytes() for p in records(ledger_dir)} == kept
         # The owner's explicit choice: one preview's tokens carry the new run. (The
-        # fixture's agent ids continue after the first session's agent-001.)
+        # fixture's agent ids continue after the first session's agent-001.) The
+        # rerun's reviewer returns its own report: the same bytes as the earlier
+        # run's would be flagged as a possibly stale duplicate across keys
+        # (review F-4 of run f3acc1dc, tested below).
+        s2.dispatcher.report = good_report(checkout_tree, "Rerun.\n")
         s2.dispatcher.launches.append("the first session's launch")
         assert s2.action(new_run=True) == "returned:matched"
         assert len(s2.dispatcher.launches) == 2
@@ -7677,3 +7709,936 @@ class TestRound6TheSessionToolIsInspectedBeforeConfirmation:
         assert inspect < confirm < record
         assert "observed in this session's tool definition" in flat
         assert "do not ask the owner to confirm, run no `begin` and no `mark`" in flat
+
+
+# --- round 7: the findings of controller run 20261202T114223Z-f3acc1dc (review
+# --- F-1 to F-4, adversarial T-1 to T-9). Every test uses fixture dispatchers,
+# --- temporary repositories and temporary ledgers; none establishes that a
+# --- reviewer was dispatched.
+
+# The writer this version immediately follows, read from the repository's history.
+IMMEDIATE_WRITER = "fb699274c9828e2cb9e5cf7659af18c96ae30479"
+
+
+class EarlierSession(Session):
+    """A session that runs an earlier command line, which takes no continuity
+    arguments."""
+
+    def continuity(self) -> list[object]:
+        return []
+
+
+def own_preview(s: Session) -> tuple[str, str | None, str | None, str | None]:
+    """One preview of the session, its output and its three tokens."""
+    code, out, err = s.preview()
+    assert code == 0, err
+    return (out, *tokens_of(out))
+
+
+def launch_with(s: Session, run_no: int, token: str) -> tuple[int, str, str]:
+    """``mark --to launching`` with exactly the token given, never a fresh one."""
+    return s.run(
+        "review", "dispatch", "mark", "--ledger", s.ledger, "--key", s.key,
+        "--run", run_no, "--to", "launching", "--bundle", s.bundle.directory,
+        "--model", s.model, "--effort", s.effort, "--expect-token", token,
+    )  # fmt: skip
+
+
+def begin_with(
+    s: Session, token: str, *, new_run: bool = False
+) -> tuple[int, str, str]:
+    return s.run(
+        "review", "dispatch", "begin", *s.common(), "--expect-token", token,
+        *(["--new-run"] if new_run else []),
+    )  # fmt: skip
+
+
+def prepared_with(preparer: Prepare, tree: Tree, directory: Path, basis: str) -> Bundle:
+    code, stdout, err = preparer("regular", "--basis", basis, out=directory)
+    assert code == 0, err
+    manifest = json.loads((directory / "handoff-review.meta.json").read_text())
+    return Bundle(directory, instruction_of(stdout), tree, manifest["content_digest"])
+
+
+def diverge(tree: Tree) -> None:
+    """``main`` moves on after ``feature`` branched: the histories diverge, so the
+    merge base is no longer the base."""
+    git(tree.path, "checkout", "-q", "main")
+    commit(tree.path, "c.txt", "three\n")
+    git(tree.path, "checkout", "-q", "feature")
+
+
+class TestRound7AConfirmationIsStaleOnceTheReviewEndedElsewhere:
+    """F-1, T-1: session A recorded its first run and paused; checkout drift gave
+    session B another request key for the same review, and B completed it. A's
+    earlier confirmation launches nothing; a fresh preview shows B's result and
+    offers only the owner's explicit new run, which completes. All through the
+    normal CLI entry points with one real temporary ledger."""
+
+    def first_prepared(
+        self, session: Callable[..., Session], tree: Tree
+    ) -> tuple[Session, str]:
+        a = session(dispatcher=FixtureDispatcher(report=good_report(tree, "A.\n")))
+        out, dispatch_token, launch, new_run = own_preview(a)
+        assert dispatch_token is not None
+        assert launch is not None
+        assert new_run is None
+        a.key = key_of(out)
+        code, _, err = begin_with(a, dispatch_token)
+        assert code == 0, err
+        return a, launch
+
+    def completed_elsewhere(
+        self, preparer: Prepare, tree: Tree, ledger_dir: Path, tmp_path: Path, cli: Run
+    ) -> Session:
+        drifted = bundle_after_drift(preparer, tree, tmp_path)
+        b = Session(
+            cli,
+            drifted,
+            ledger_dir,
+            FixtureDispatcher(report=good_report(tree, "B.\n")),
+        )
+        assert b.action() == "returned:matched"
+        return b
+
+    def test_the_interleaving_launches_only_the_owners_explicit_rerun(
+        self, session: Callable[..., Session], preparer: Prepare, checkout_tree: Tree,
+        ledger_dir: Path, tmp_path: Path, cli: Run,
+    ) -> None:  # fmt: skip
+        a, stale = self.first_prepared(session, checkout_tree)
+        b = self.completed_elsewhere(preparer, checkout_tree, ledger_dir, tmp_path, cli)
+        assert b.key != a.key
+        first = record_of(ledger_dir, a.key, 1)
+        before = first.read_bytes()
+        # A's earlier confirmation: refused under the lock at the last transition.
+        code, _, err = launch_with(a, 1, stale)
+        flat = " ".join(err.split())
+        assert code == 1
+        assert "dispatch.changed" in err
+        assert "This review has run under another request" in flat
+        assert f"under dispatch key {b.key}" in flat
+        assert first.read_bytes() == before
+        assert a.dispatcher.launches == []
+        # A fresh preview shows the completed review and offers only a new run,
+        # although A already holds a prepared record.
+        out, dispatch_token, launch, new_run = own_preview(a)
+        flat = " ".join(out.split())
+        assert "this review has already run under another request" in flat
+        assert f"run 01 under dispatch key {b.key}" in flat
+        assert "returned, report check matched" in flat
+        assert "a prepared, never launched run" in flat
+        assert launch is None
+        assert dispatch_token is not None
+        assert new_run is not None
+        # The new-run token does not launch the unlaunched run 01.
+        code, _, err = launch_with(a, 1, new_run)
+        assert code == 1
+        assert "dispatch.changed" in err
+        assert first.read_bytes() == before
+        # Without the owner's explicit choice nothing is recorded.
+        code, _, err = begin_with(a, dispatch_token)
+        assert code == 3
+        assert "pass --new-run only on the owner's explicit choice" in err
+        assert len(records(ledger_dir)) == 2
+        # The owner's explicit rerun, with this preview's tokens, completes.
+        code, begun, err = begin_with(a, dispatch_token, new_run=True)
+        assert code == 0, err
+        assert re.search(r"^run: 2$", begun, re.MULTILINE)
+        code, _, err = launch_with(a, 2, new_run)
+        assert code == 0, err
+        a.dispatcher.launches.append("session B's launch")  # agent ids go on
+        handle = a.dispatcher.launch(a.bundle.instruction, a.model, a.effort)
+        assert a.mark(2, "dispatched", "--handle", handle)[0] == 0
+        assert a.collect(2, handle, None) == "returned:matched"
+        assert state_of(first) == "prepared"  # kept, never launched
+        assert first.read_bytes() == before
+
+    def test_the_rerun_that_returns_the_earlier_report_is_kept_and_flagged(
+        self, session: Callable[..., Session], preparer: Prepare, checkout_tree: Tree,
+        ledger_dir: Path, tmp_path: Path, cli: Run,
+    ) -> None:  # fmt: skip
+        a, _ = self.first_prepared(session, checkout_tree)
+        b = self.completed_elsewhere(preparer, checkout_tree, ledger_dir, tmp_path, cli)
+        a.dispatcher.report = b.dispatcher.report  # the earlier report's bytes
+        a.dispatcher.launches.append("session B's launch")
+        assert a.action(new_run=True) == "returned:mismatched"
+        flat = " ".join(a.last_result.split())
+        assert (
+            f"the same report was already recorded for run 01 under dispatch key "
+            f"{b.key} (the same review under another request), so it may be stale"
+        ) in flat
+        data = json.loads(record_of(ledger_dir, a.key, 2).read_text())
+        assert data["result"]["report"] == b.dispatcher.report  # kept verbatim
+        assert data["result"]["outcome"] == "mismatched"
+        assert (
+            data["result"]["report_sha256"]
+            == hashlib.sha256(b.dispatcher.report.encode()).hexdigest()
+        )
+
+    def test_a_dispatch_token_given_before_the_review_ended_elsewhere_records_nothing(
+        self, session: Callable[..., Session], preparer: Prepare, checkout_tree: Tree,
+        ledger_dir: Path, tmp_path: Path, cli: Run,
+    ) -> None:  # fmt: skip
+        a = session()
+        out, dispatch_token, _, _ = own_preview(a)
+        assert dispatch_token is not None
+        self.completed_elsewhere(preparer, checkout_tree, ledger_dir, tmp_path, cli)
+        kept = {p.name: p.read_bytes() for p in records(ledger_dir)}
+        code, _, err = begin_with(a, dispatch_token)
+        assert code == 1
+        assert "dispatch.changed" in err
+        assert {p.name: p.read_bytes() for p in records(ledger_dir)} == kept
+        assert not any(key_of(out) in p.name for p in records(ledger_dir))
+
+    def test_reproduced_on_the_immediately_preceding_writer(
+        self, preparer: Prepare, checkout_tree: Tree, ledger_dir: Path, tmp_path: Path,
+        bundle: Bundle,
+    ) -> None:  # fmt: skip
+        old_cli = earlier_cli(IMMEDIATE_WRITER, tmp_path)
+        a = EarlierSession(old_cli, bundle, ledger_dir, FixtureDispatcher())
+        out, dispatch_token, stale, _ = own_preview(a)
+        a.key = key_of(out)
+        assert dispatch_token is not None
+        assert stale is not None
+        assert begin_with(a, dispatch_token)[0] == 0
+        drifted = bundle_after_drift(preparer, checkout_tree, tmp_path)
+        b = EarlierSession(old_cli, drifted, ledger_dir, FixtureDispatcher(
+            report=good_report(checkout_tree)))  # fmt: skip
+        assert b.action() == "returned:matched"
+        code, _, err = launch_with(a, 1, stale)
+        assert code == 0, err  # the stale first-run confirmation launched
+        assert state_of(record_of(ledger_dir, a.key, 1)) == "launching"
+
+
+class TestRound7TheComparisonIncludesItsResolvedBasis:
+    """F-2, T-5: on divergent history an exact and a merge-base comparison of the
+    same named endpoints review different diffs, so one is never shown as the
+    other's earlier result; ordinary checkout drift of one comparison is still a
+    rerun of it; a record without its basis tree is identified by its basis
+    commit and says so."""
+
+    def test_an_exact_result_is_not_the_earlier_result_of_a_merge_base_review(
+        self, preparer: Prepare, checkout_tree: Tree, ledger_dir: Path,
+        tmp_path: Path, cli: Run,
+    ) -> None:  # fmt: skip
+        diverge(checkout_tree)
+        exact = prepared_with(preparer, checkout_tree, tmp_path / "exact", "exact")
+        merge = prepared_with(preparer, checkout_tree, tmp_path / "merge", "merge-base")
+        pe, pm = prepared_of(exact), prepared_of(merge)
+        assert dispatch.comparison_identity(pe.key, pe.basis_commit)[:5] == (
+            dispatch.comparison_identity(pm.key, pm.basis_commit)[:5]
+        )
+        assert pe.basis_commit != pm.basis_commit  # two diffs
+        s = Session(cli, exact, ledger_dir, FixtureDispatcher(
+            report=good_report(checkout_tree, "Exact.\n")))  # fmt: skip
+        assert s.action() == "returned:matched"
+        m = Session(cli, merge, ledger_dir, FixtureDispatcher(
+            report=good_report(checkout_tree, "Merge base.\n")))  # fmt: skip
+        out, dispatch_token, launch, new_run = own_preview(m)
+        assert "this review has already run under another request" not in out
+        assert dispatch_token is not None
+        assert launch is not None
+        assert new_run is None
+        m.dispatcher.launches.append("the exact review's launch")
+        assert m.action() == "returned:matched"
+
+    def test_the_same_report_under_another_comparison_is_still_flagged(
+        self, preparer: Prepare, checkout_tree: Tree, ledger_dir: Path,
+        tmp_path: Path, cli: Run,
+    ) -> None:  # fmt: skip
+        diverge(checkout_tree)
+        exact = prepared_with(preparer, checkout_tree, tmp_path / "exact", "exact")
+        merge = prepared_with(preparer, checkout_tree, tmp_path / "merge", "merge-base")
+        s = Session(cli, exact, ledger_dir, FixtureDispatcher(
+            report=good_report(checkout_tree)))  # fmt: skip
+        assert s.action() == "returned:matched"
+        m = Session(cli, merge, ledger_dir, FixtureDispatcher(
+            report=good_report(checkout_tree)))  # fmt: skip
+        m.dispatcher.launches.append("the exact review's launch")
+        assert m.action() == "returned:mismatched"
+        assert f"under dispatch key {s.key} (another review)" in " ".join(
+            m.last_result.split()
+        )
+
+    def test_ordinary_drift_of_the_same_comparison_is_a_rerun(
+        self, preparer: Prepare, checkout_tree: Tree, ledger_dir: Path,
+        tmp_path: Path, cli: Run,
+    ) -> None:  # fmt: skip
+        diverge(checkout_tree)
+        exact = prepared_with(preparer, checkout_tree, tmp_path / "exact", "exact")
+        s = Session(cli, exact, ledger_dir, FixtureDispatcher(
+            report=good_report(checkout_tree)))  # fmt: skip
+        assert s.action() == "returned:matched"
+        git(checkout_tree.path, "checkout", "-q", "main")  # the checkout drifts
+        again = prepared_with(preparer, checkout_tree, tmp_path / "again", "exact")
+        assert prepared_of(again).key.key_id != s.key
+        out, dispatch_token, launch, new_run = own_preview(
+            Session(cli, again, ledger_dir, FixtureDispatcher())
+        )
+        flat = " ".join(out.split())
+        assert "this review has already run under another request" in flat
+        basis = prepared_of(exact)
+        assert (
+            f"basis exact: commit {basis.basis_commit}, tree {basis.basis_tree}"
+        ) in flat
+        assert launch is None
+        assert dispatch_token is not None
+        assert new_run is not None
+
+    def test_a_record_without_its_basis_tree_is_identified_by_its_basis_commit(
+        self, bundle: Bundle, preparer: Prepare, checkout_tree: Tree,
+        ledger_dir: Path, tmp_path: Path, cli: Run,
+    ) -> None:  # fmt: skip
+        from omnitient import gitref
+
+        at = TestRecordsFromBeforeTheBaseline.AT
+        record = make_record(
+            prepared_of(bundle), dispatch.check_requested("opus", "high"), 1, at
+        )
+        baseline = gitref.observe_snapshot(checkout_tree.path)
+        record = replace(
+            record, version=2, state="dispatched", handle="agent-1",
+            history=(record.history[0], dispatch.Event("launching", at),
+                     dispatch.Event("dispatched", at)),
+            baseline=baseline, bundle=None, basis_tree=None,
+        )  # fmt: skip
+        ended = dispatch.advance(
+            record, "failed", at=at, observation=dispatch.observed(at, baseline)
+        )
+        with ledger.locked(ledger_dir, create=True) as held:
+            held.create(ended)
+        drifted = bundle_after_drift(preparer, checkout_tree, tmp_path)
+        out, _, launch, new_run = own_preview(
+            Session(cli, drifted, ledger_dir, FixtureDispatcher())
+        )
+        flat = " ".join(out.split())
+        assert "this review has already run under another request" in flat
+        assert (
+            f"commit {record.basis_commit}, tree not recorded (a record of schema "
+            "version 2; the basis commit determines it)"
+        ) in flat
+        assert launch is None
+        assert new_run is not None
+
+    def test_reproduced_on_the_immediately_preceding_writer(
+        self, preparer: Prepare, checkout_tree: Tree, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        old, _ = earlier(IMMEDIATE_WRITER, monkeypatch)
+        diverge(checkout_tree)
+        exact = prepared_of(
+            prepared_with(preparer, checkout_tree, tmp_path / "e", "exact")
+        )
+        merge = prepared_of(
+            prepared_with(preparer, checkout_tree, tmp_path / "m", "merge-base")
+        )
+        at = "2026-01-02T03:04:05Z"
+        done = dispatch.advance(
+            make_record(exact, dispatch.check_requested("opus", "high"), 1, at),
+            "failed", at=at,
+        )  # fmt: skip
+        ended = old.ended_elsewhere(
+            [old.parse_record(dispatch.dumps_record(done))], merge.key
+        )
+        assert len(ended) == 1  # the exact run counted for the merge-base review
+        assert dispatch.ended_elsewhere([done], merge) == []
+
+
+def shared_tree(prepared: dispatch.Prepared) -> dispatch.Prepared:
+    """The comparison of a candidate whose tree is also the basis's tree."""
+    tree = prepared.key.candidate_tree
+    return replace(prepared, basis_tree=tree, known_ids=prepared.known_ids | {tree})
+
+
+class TestRound7WhatTheReviewerSaidIsEstablished:
+    """F-3, T-2: expected ids, negated labels and basis-only table cells are no
+    evidence of what was reviewed, also when the basis and the candidate share a
+    tree; an explicit reviewed id that contradicts the expected ids, or a final
+    statement that the verdict is undecided, makes the report inconclusive. Valid
+    reports in the supported fields still match, verbatim and in linear time."""
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # The review's probe: a basis-only table row after the candidate.
+            "Candidate: {c}\n| Basis | Tree | {t} |\nVerdict: pass",
+            "Candidate commit: {c}\n| Basis | Commit {b} | Tree {t} |\nVerdict: pass",
+            "Candidate commit: {c}\nMerge base: commit {b}, tree {t}\nVerdict: pass",
+            # Expected ids, as labels, cells and lines.
+            "Expected candidate: {c}\nExpected tree: {t}\nVerdict: pass",
+            "| Expected | Candidate | {c} |\n| Expected | Tree | {t} |\nVerdict: pass",
+            "Expected: candidate {c}, tree {t}\nVerdict: pass",
+            "The requested candidate {c} and the requested tree {t}.\nVerdict: pass",
+            # Negated labels.
+            "Not the candidate commit: {c}\nNot the candidate tree: {t}\nVerdict: pass",
+            "Candidate commit: {c}\nI never reviewed tree {t}\nVerdict: pass",
+        ],
+    )
+    def test_no_affirmative_evidence_is_no_match(
+        self, bundle: Bundle, text: str
+    ) -> None:
+        prepared = shared_tree(prepared_of(bundle))
+        report = (
+            text.format(
+                c=bundle.tree.candidate, t=bundle.tree.tree, b=prepared.basis_commit
+            )
+            + "\n"
+        )
+        result = dispatch.check_report(report, prepared)
+        assert result.outcome == "mismatched", report
+        assert any(
+            "in the role of the reviewed" in r for r in result.reasons
+        ), result.reasons
+        assert result.report == report
+
+    @pytest.mark.parametrize(
+        "statement",
+        [
+            "I reviewed commit {base} instead.",
+            "Reviewed commit: {basis}",
+            "The commit actually examined was {basis}.",
+            "Expected candidate {c}, expected tree {t}. I inspected revision {other}.",
+        ],
+    )
+    def test_an_explicit_reviewed_id_that_contradicts_the_expected_ids_is_inconclusive(
+        self, bundle: Bundle, statement: str
+    ) -> None:
+        prepared = prepared_of(bundle)
+        text = statement.format(
+            base=prepared.key.base_commit, basis=prepared.basis_commit,
+            c=bundle.tree.candidate, t=bundle.tree.tree, other="0123456789ab" * 3,
+        )  # fmt: skip
+        report = f"{ids_header(bundle.tree)}Verdict: pass\n{text}\n"
+        result = dispatch.check_report(report, prepared)
+        assert result.outcome == "mismatched", text
+        assert any("the report says that it reviewed" in r for r in result.reasons)
+        assert result.report == report
+
+    @pytest.mark.parametrize(
+        "final",
+        [
+            "The final verdict remains undecided.",
+            "Final verdict: undecided",
+            "The verdict is still uncertain.",
+            "The verdict is therefore unsettled.",
+            "Overall verdict: in doubt until the second check.",
+        ],
+    )
+    def test_an_undecided_final_verdict_after_a_pass_is_no_verdict(
+        self, bundle: Bundle, final: str
+    ) -> None:
+        report = f"{ids_header(bundle.tree)}Verdict: pass\nNo findings.\n{final}\n"
+        result = dispatch.check_report(report, prepared_of(bundle))
+        assert result.outcome == "mismatched", final
+        assert any("no verdict is established" in r for r in result.reasons)
+
+    @pytest.mark.parametrize("shared", [False, True])
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Candidate commit {c}\nCandidate tree {t}\nVerdict: pass",
+            "| Candidate commit | {c} |\n| Candidate tree | {t} |\nVerdict: pass",
+            "Reviewed commit: {c}\nReviewed tree: {t}\nVerdict: changes required",
+            "Verdict: pass\nCandidate commit {c}\nCandidate tree {t}\n| Basis | Tree | {bt} |",
+            "Expected candidate: {c}\nReviewed candidate: {c}\nReviewed tree: {t}\nVerdict: pass",
+            "Comparison basis: merge-base, reviewed tree: {t}\nCandidate commit: {c}\nVerdict: pass",
+            "Candidate commit {c}, candidate tree {t}, basis tree {bt}.\nVerdict: fail",
+        ],
+    )
+    def test_valid_reports_in_the_supported_fields_still_match(
+        self, bundle: Bundle, text: str, shared: bool
+    ) -> None:
+        prepared = prepared_of(bundle)
+        if shared:
+            prepared = shared_tree(prepared)
+        report = (
+            text.format(
+                c=bundle.tree.candidate, t=bundle.tree.tree, bt=prepared.basis_tree
+            )
+            + "\n"
+        )
+        result = dispatch.check_report(report, prepared)
+        assert (result.outcome, result.reasons) == ("matched", ()), report
+        assert result.report == report
+
+    @pytest.mark.parametrize(
+        "shape", ["reviewed words", "expected cells", "basis rows", "not reviewed"]
+    )
+    def test_the_new_shapes_scale_linearly(self, bundle: Bundle, shape: str) -> None:
+        prepared = prepared_of(bundle)
+        tree = bundle.tree.tree
+
+        def fill(unit: str, size: int) -> str:
+            return (unit * (size // len(unit) + 1))[:size]
+
+        make = {
+            "reviewed words": lambda n: "reviewed " + fill("the commit at ", n) + "z",
+            "expected cells": lambda n: fill(f"| Expected | Tree | {tree} ", n),
+            "basis rows": lambda n: "| Basis " + fill(f"| tree {tree} ", n),
+            "not reviewed": lambda n: fill("not reviewed tree ", n),
+        }[shape]
+
+        def seconds(size: int) -> float:
+            report = f"{ids_header(bundle.tree)}Verdict: pass\n{make(size)}\n"
+            assert len(report.encode()) <= dispatch.MAX_REPORT_BYTES
+            best = float("inf")
+            for _ in range(3):
+                start = time.perf_counter()
+                result = dispatch.check_report(report, prepared)
+                best = min(best, time.perf_counter() - start)
+            assert result.report == report
+            return best
+
+        timings = [seconds(n) for n in (16_000, 64_000, 256_000)]
+        assert timings[-1] < 2.0, timings
+        assert timings[-1] < 64 * max(timings[0], 0.002), timings
+
+    def test_the_generated_request_format_is_unchanged(self, bundle: Bundle) -> None:
+        request = (bundle.directory / "review-request.md").read_text()
+        assert "- Report a verdict, each finding with file and line evidence" in request
+        assert "## A. What to review" in request
+
+    def test_reproduced_on_the_immediately_preceding_writer(
+        self, bundle: Bundle, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        old, _ = earlier(IMMEDIATE_WRITER, monkeypatch)
+        verified = store.read_bundle(bundle.directory, "handoff-review.meta.json")
+        prepared = old.prepared_from_bundle(verified.manifest, verified.files)
+        shared = replace(
+            prepared, basis_tree=bundle.tree.tree,
+            known_ids=prepared.known_ids | {bundle.tree.tree},
+        )  # fmt: skip
+        c, t = bundle.tree.candidate, bundle.tree.tree
+        for report in (
+            f"Candidate: {c}\n| Basis | Tree | {t} |\nVerdict: pass\n",
+            f"Expected candidate: {c}\nExpected tree: {t}\nVerdict: pass\n",
+        ):
+            assert old.check_report(report, shared).outcome == "matched"
+            assert dispatch.check_report(
+                report, shared_tree(prepared_of(bundle))
+            ).outcome == ("mismatched")
+        report = f"{ids_header(bundle.tree)}Verdict: pass\nThe final verdict remains undecided.\n"
+        assert old.check_report(report, prepared).outcome == "matched"
+
+
+class TestRound7LedgerContinuityIsCheckedFromRecoveryToLaunch:
+    """T-3: a ledger moved, emptied or replaced after recovery offers no launch
+    until it is reconciled, and a confirmation is bound to the ledger directory
+    and checked again under the lock. R11 stands: the loss of a newest record, or
+    of every record of a key, in a directory that is otherwise kept is not seen."""
+
+    @staticmethod
+    def recovered(cli: Run, ledger_dir: Path) -> tuple[str, str]:
+        code, out, _ = cli("review", "dispatch", "recover", "--ledger", ledger_dir)
+        assert code in (0, 3)
+        found = re.search(r"^ledger identity: (.+)$", out, re.MULTILINE)
+        assert found is not None, out
+        return found.group(1), out
+
+    def preview(
+        self, s: Session, identity: str, *, reconciled: bool
+    ) -> tuple[int, str, str]:
+        return s.run(
+            "review", "dispatch", "preview", *s.common(), "--ledger-identity", identity,
+            *(["--ledger-reconciled"] if reconciled else []),
+        )  # fmt: skip
+
+    def test_recovery_prints_the_identity_the_preview_compares(
+        self, cli: Run, ledger_dir: Path, session: Callable[..., Session]
+    ) -> None:
+        absent, out = self.recovered(cli, ledger_dir)
+        assert absent == ledger.ABSENT
+        assert dispatch.LEDGER_CONTINUITY in out
+        assert session().action() == "returned:matched"
+        identity, _ = self.recovered(cli, ledger_dir)
+        assert identity == ledger.identity(ledger_dir.resolve()) != ledger.ABSENT
+
+    def test_a_ledger_replaced_after_recovery_offers_no_launch(
+        self,
+        cli: Run,
+        ledger_dir: Path,
+        session: Callable[..., Session],
+        tmp_path: Path,
+    ) -> None:
+        s = session()
+        assert s.action() == "returned:matched"
+        identity, _ = self.recovered(cli, ledger_dir)
+        ledger_dir.rename(tmp_path / "moved-away")
+        ledger_dir.mkdir(mode=0o700)  # another, empty directory at the same path
+        for reconciled in (False, True):
+            code, out, _ = self.preview(s, identity, reconciled=reconciled)
+            assert code == 3
+            assert "its continuity is visibly lost" in " ".join(out.split())
+            assert tokens_of(out) == (None, None, None)
+            assert dispatch.LEDGER_CONTINUITY in out
+            assert "launch confirmation: NOT OFFERED" in out
+        assert list(ledger_dir.iterdir()) == []
+        # A new recovery reads the new directory; only the owner's stated
+        # reconciliation of it offers a launch.
+        again, out = self.recovered(cli, ledger_dir)
+        assert again != identity
+        assert dispatch.LEDGER_CONTINUITY in out
+        code, out, _ = self.preview(s, again, reconciled=False)
+        assert code == 3
+        assert dispatch.LEDGER_RECONCILE in out
+        assert tokens_of(out) == (None, None, None)
+        code, out, _ = self.preview(s, again, reconciled=True)
+        assert code == 0
+        assert "--ledger-reconciled: the coordinator states" in out
+        assert tokens_of(out)[0] is not None
+
+    def test_a_ledger_emptied_in_place_after_recovery_offers_no_launch(
+        self, cli: Run, ledger_dir: Path, session: Callable[..., Session]
+    ) -> None:
+        s = session()
+        assert s.action() == "returned:matched"
+        identity, _ = self.recovered(cli, ledger_dir)
+        for path in records(ledger_dir):
+            path.unlink()
+        code, out, _ = self.preview(s, identity, reconciled=False)
+        assert code == 3
+        assert dispatch.LEDGER_RECONCILE in out
+        assert tokens_of(out) == (None, None, None)
+
+    def test_a_ledger_replaced_after_the_preview_launches_nothing(
+        self, session: Callable[..., Session], ledger_dir: Path, tmp_path: Path
+    ) -> None:
+        ledger_dir.mkdir(mode=0o700)
+        s = session()
+        out, dispatch_token, launch, _ = own_preview(s)
+        assert dispatch_token is not None
+        assert launch is not None
+        s.key = key_of(out)
+        assert begin_with(s, dispatch_token)[0] == 0
+        # The same records, in another directory at the same path.
+        moved = tmp_path / "moved-away"
+        ledger_dir.rename(moved)
+        ledger_dir.mkdir(mode=0o700)
+        for path in records(moved):
+            copy = ledger_dir / path.name
+            copy.write_bytes(path.read_bytes())
+            copy.chmod(0o600)
+        before = record_of(ledger_dir, s.key, 1).read_bytes()
+        code, _, err = launch_with(s, 1, launch)
+        assert code == 1
+        assert "dispatch.changed" in err
+        assert "the ledger directory" in err
+        assert record_of(ledger_dir, s.key, 1).read_bytes() == before
+        assert s.dispatcher.launches == []
+
+    def test_a_begin_after_the_ledger_was_replaced_records_nothing(
+        self, session: Callable[..., Session], ledger_dir: Path, tmp_path: Path
+    ) -> None:
+        ledger_dir.mkdir(mode=0o700)
+        s = session()
+        _, dispatch_token, _, _ = own_preview(s)
+        assert dispatch_token is not None
+        ledger_dir.rename(tmp_path / "moved-away")
+        ledger_dir.mkdir(mode=0o700)
+        code, _, err = begin_with(s, dispatch_token)
+        assert code == 1
+        assert "dispatch.changed" in err
+        assert records(ledger_dir) == []
+
+
+class TestRound7AReturnKeepsOnlyTheEvidenceItsRecordHolds:
+    """T-7: through the common writer, the serialization and the reread, a new
+    return of a version 1 or 2 run (or of a run whose bundle was not captured with
+    its launch) cannot present a verified match whose evidence the stored record
+    does not keep."""
+
+    AT = "2026-01-02T03:04:05Z"
+
+    def dispatched(self, bundle: Bundle, version: int) -> dispatch.Record:
+        record = make_record(
+            prepared_of(bundle), dispatch.check_requested("opus", "high"), 1, self.AT
+        )
+        return replace(
+            record, version=version, state="dispatched", handle="a-1",
+            history=(record.history[0], dispatch.Event("launching", self.AT),
+                     dispatch.Event("dispatched", self.AT)),
+            baseline=snapshot() if version >= 2 else None,
+            bundle="/work/b" if version >= 3 else None,
+            basis_tree=record.basis_tree if version >= 3 else None,
+        )  # fmt: skip
+
+    def verified(self, bundle: Bundle) -> dispatch.Result:
+        result = dispatch.check_report(good_report(bundle.tree), prepared_of(bundle))
+        assert result.outcome == "matched"
+        return replace(
+            result, request=f"{dispatch.REQUEST_VERIFIED} the bundle /work/b verifies"
+        )
+
+    @pytest.mark.parametrize("version", [1, 2, 3])
+    def test_a_verified_claim_the_record_cannot_back_is_inconclusive_and_stays_so(
+        self, bundle: Bundle, version: int
+    ) -> None:
+        record = self.dispatched(bundle, version)
+        seen = dispatch.observed(self.AT, snapshot()) if version >= 2 else None
+        done = dispatch.returned(
+            record, self.verified(bundle), at=self.AT, observation=seen
+        )
+        assert done.result is not None
+        assert done.version == version
+        assert done.result.outcome == "mismatched"
+        assert not dispatch.request_verified(done.result)
+        assert dispatch.request_inconclusive(done.result)
+        assert done.result.report == good_report(bundle.tree)
+        again = dispatch.parse_record(dispatch.dumps_record(done))
+        assert again.result == done.result
+        assert dispatch.run_lines(again) == dispatch.run_lines(done)
+        assert "MISMATCHED" in dispatch.report_check_line(again.result)  # type: ignore[arg-type]
+
+    def test_a_launch_record_keeps_its_verified_match(self, bundle: Bundle) -> None:
+        record = make_record(
+            prepared_of(bundle), dispatch.check_requested("opus", "high"), 1, self.AT
+        )
+        record = dispatch.advance(
+            record, "launching", at=self.AT, baseline=snapshot(), bundle="/work/b"
+        )
+        record = dispatch.advance(record, "dispatched", at=self.AT, handle="a-1")
+        done = dispatch.returned(
+            record, self.verified(bundle), at=self.AT,
+            observation=dispatch.observed(self.AT, snapshot()),
+        )  # fmt: skip
+        assert done.result is not None
+        assert (done.result.outcome, done.result.reasons) == ("matched", ())
+        assert dispatch.parse_record(dispatch.dumps_record(done)).result == done.result
+
+    def test_a_record_that_would_read_back_otherwise_is_not_written(
+        self, bundle: Bundle
+    ) -> None:
+        record = self.dispatched(bundle, 2)
+        forged = replace(
+            record, state="returned", result=self.verified(bundle),
+            history=(*record.history, dispatch.Event("returned", self.AT, "matched")),
+            observation=dispatch.observed(self.AT, snapshot()),
+        )  # fmt: skip
+        with pytest.raises(OmnitientError) as caught:
+            dispatch.dumps_record(forged)
+        assert caught.value.diagnostics[0].code == "dispatch.record_unreadable"
+
+    def test_reproduced_on_the_immediately_preceding_writer(
+        self, bundle: Bundle, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        old, _ = earlier(IMMEDIATE_WRITER, monkeypatch)
+        record = old.parse_record(dispatch.dumps_record(self.dispatched(bundle, 1)))
+        verified = store.read_bundle(bundle.directory, "handoff-review.meta.json")
+        checked = old.check_report(
+            good_report(bundle.tree),
+            old.prepared_from_bundle(verified.manifest, verified.files),
+        )
+        claimed = replace(
+            checked, request=f"{old.REQUEST_VERIFIED} the bundle verifies"
+        )
+        done = old.returned(record, claimed, at=self.AT)
+        assert done.result.outcome == "matched"
+        assert old.request_verified(done.result)  # in memory
+        again = old.parse_record(old.dumps_record(done))
+        assert not old.request_verified(again.result)  # and gone on reread
+
+
+class CompletionDispatcher(FixtureDispatcher):
+    """The runtime in one of its completion modes: ``sync`` returns the agent ID
+    and its final message from the call itself; ``background`` returns the ID and
+    delivers the message later with a notification; ``unknown`` returns an ID and
+    then nothing that shows whether the agent ended."""
+
+    def __init__(self, mode: str, report: str) -> None:
+        super().__init__(report=report)
+        self.mode = mode
+
+    def call(self, instruction: str) -> tuple[str, str | None]:
+        handle = self.launch(instruction)
+        return handle, self.report if self.mode == "sync" else None
+
+    def notify(self, handle: str) -> str | None:
+        return self.collect(handle) if self.mode == "background" else None
+
+
+class TestRound7TheRuntimeCompletionIsHandledInEitherMode:
+    """T-8: a synchronous terminal return is recorded directly; a background run
+    stays waiting with its handle across a reconnect until its notification; an
+    unknown state keeps the original run and baseline and starts no duplicate.
+    Which mode the session's tool has is inspected before the confirmation (the
+    skill); these fixtures establish the protocol for each, not a dispatch."""
+
+    def launched(self, s: Session) -> int:
+        out, dispatch_token, launch, _ = own_preview(s)
+        assert dispatch_token is not None
+        assert launch is not None
+        s.key = key_of(out)
+        assert begin_with(s, dispatch_token)[0] == 0
+        assert launch_with(s, 1, launch)[0] == 0
+        return 1
+
+    def test_a_synchronous_return_is_recorded_directly(
+        self, session: Callable[..., Session], checkout_tree: Tree, cli: Run,
+        ledger_dir: Path,
+    ) -> None:  # fmt: skip
+        runtime = CompletionDispatcher("sync", good_report(checkout_tree))
+        s = session(dispatcher=runtime)
+        run_no = self.launched(s)
+        handle, final = runtime.call(s.bundle.instruction)
+        assert final is not None  # the call returned the final message itself
+        assert s.mark(run_no, "dispatched", "--handle", handle)[0] == 0
+        report = ledger_dir.parent / "sync-report.txt"
+        report.write_text(final, encoding="utf-8")
+        code, _, err = s.run(
+            "review", "dispatch", "result", *DONE, "--ledger", ledger_dir, "--key", s.key,
+            "--run", run_no, "--handle", handle, "--report-file", report,
+        )  # fmt: skip
+        assert code == 0, err
+        assert state_of(record_of(ledger_dir, s.key, 1)) == "returned"
+        _, out, _ = cli("review", "dispatch", "recover", "--ledger", ledger_dir)
+        assert "no run is recorded as launching, dispatched or ambiguous" in out
+        assert runtime.launches == [s.bundle.instruction]
+
+    def test_a_background_run_waits_with_its_handle_until_it_is_notified(
+        self, session: Callable[..., Session], checkout_tree: Tree, cli: Run,
+        ledger_dir: Path,
+    ) -> None:  # fmt: skip
+        runtime = CompletionDispatcher("background", good_report(checkout_tree))
+        s = session(dispatcher=runtime)
+        run_no = self.launched(s)
+        handle, final = runtime.call(s.bundle.instruction)
+        assert final is None
+        assert s.mark(run_no, "dispatched", "--handle", handle)[0] == 0
+        before = record_of(ledger_dir, s.key, 1).read_bytes()
+        # A reconnect finds the run waiting with its handle and offers nothing.
+        _, out, _ = cli("review", "dispatch", "recover", "--ledger", ledger_dir)
+        assert f"handle {handle}" in out
+        _, out, _ = s.preview()
+        assert tokens_of(out) == (None, None, None)
+        assert s.action() == "returned:matched"  # waits, then the notification
+        assert runtime.launches == [s.bundle.instruction]
+        assert runtime.collected == [handle]
+        data = json.loads(record_of(ledger_dir, s.key, 1).read_text())
+        assert data["baseline"] == json.loads(before)["baseline"]
+
+    def test_an_unknown_state_keeps_the_run_and_its_baseline_and_starts_nothing(
+        self, session: Callable[..., Session], checkout_tree: Tree, ledger_dir: Path
+    ) -> None:
+        runtime = CompletionDispatcher("unknown", good_report(checkout_tree))
+        s = session(dispatcher=runtime)
+        run_no = self.launched(s)
+        handle, final = runtime.call(s.bundle.instruction)
+        assert final is None
+        assert runtime.notify(handle) is None
+        assert s.mark(run_no, "dispatched", "--handle", handle)[0] == 0
+        before = record_of(ledger_dir, s.key, 1).read_bytes()
+        report = ledger_dir.parent / "partial.txt"
+        report.write_text("partial text", encoding="utf-8")
+        code, out, _ = s.run(
+            "review", "dispatch", "result", "--runtime-status", "unknown",
+            "--ledger", ledger_dir, "--key", s.key, "--run", run_no,
+            "--handle", handle, "--report-file", report,
+        )  # fmt: skip
+        assert code == 3
+        assert "its after check stays PENDING" in " ".join(out.split())
+        assert record_of(ledger_dir, s.key, 1).read_bytes() == before
+        # A repeated action waits for the recorded run; no second reviewer.
+        code, out, _ = s.preview()
+        assert tokens_of(out) == (None, None, None)
+        assert runtime.launches == [s.bundle.instruction]
+        assert record_of(ledger_dir, s.key, 1).read_bytes() == before
+
+    def test_the_skill_inspects_the_completion_mode_before_the_confirmation(
+        self,
+    ) -> None:
+        flat = " ".join(SKILL_TEXT.split())
+        inspect = flat.index("how this session's Agent tool returns a completed run")
+        confirm = flat.index("## 4. Wait for the owner")
+        assert inspect < confirm
+        assert "the call itself returns the reviewer's final message" in flat
+        assert "a completion notification" in flat
+        assert "If you cannot tell which" in flat
+
+
+@contextlib.contextmanager
+def lock_held(ledger_dir: Path) -> Iterator[None]:
+    """Another command holding the ledger's lock (a separate open file)."""
+    fd = os.open(ledger_dir / ledger.LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+class TestRound7AStalledLedgerLockIsBounded:
+    """T-9: a command that waits for a held lock gives up after a bounded wait
+    with a retryable refusal and changes nothing; the run, its handle and its
+    baseline stay as recorded, and the same command succeeds once the lock is
+    free. Reading commands take no lock."""
+
+    def test_a_waiting_command_gives_up_and_changes_nothing(
+        self, session: Callable[..., Session], checkout_tree: Tree, cli: Run,
+        ledger_dir: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        s = session(dispatcher=FixtureDispatcher(behaviour="vanish"))
+        assert s.action() == "ambiguous"
+        assert s.mark(1, "dispatched", "--handle", "agent-1")[0] == 0
+        report = ledger_dir.parent / "report.txt"
+        report.write_text(good_report(checkout_tree), encoding="utf-8")
+        result = (
+            "review", "dispatch", "result", *DONE, "--ledger", ledger_dir,
+            "--key", s.key, "--run", 1, "--handle", "agent-1", "--report-file", report,
+        )  # fmt: skip
+        before = record_of(ledger_dir, s.key, 1).read_bytes()
+        monkeypatch.setattr(ledger, "LOCK_WAIT_SECONDS", 0.2)
+        with lock_held(ledger_dir):
+            start = time.monotonic()
+            code, _, err = cli(*result)
+            assert time.monotonic() - start < 10
+            assert code == 1
+            assert "dispatch.ledger_busy" in err
+            assert "Nothing was decided and nothing was written" in " ".join(
+                err.split()
+            )
+            code, _, err = s.mark(1, "failed", "--note", "stalled")
+            assert code == 1
+            assert "dispatch.ledger_busy" in err
+            # Reading takes no lock: the waiting run is still found.
+            code, out, _ = cli("review", "dispatch", "recover", "--ledger", ledger_dir)
+            assert code == 0
+            assert "handle agent-1" in out
+        assert record_of(ledger_dir, s.key, 1).read_bytes() == before
+        code, _, err = cli(*result)
+        assert code == 0, err
+        assert state_of(record_of(ledger_dir, s.key, 1)) == "returned"
+
+    def test_the_lock_is_acquired_without_blocking(self) -> None:
+        text = (SRC / "ledger.py").read_text()
+        assert "fcntl.LOCK_EX | fcntl.LOCK_NB" in text
+        assert "fcntl.flock(lock, fcntl.LOCK_EX)" not in text
+
+
+class TestRound7RollbackToTheImmediatelyPrecedingWriter:
+    """This version adds no record field and no ledger file, so the writer it
+    immediately follows reads every record it writes and writes it back
+    unchanged; what that writer does not check is listed in section 12.3 and
+    reproduced by the other ``TestRound7`` classes."""
+
+    def test_the_preceding_writer_reads_and_writes_back_every_record(
+        self, session: Callable[..., Session], preparer: Prepare, checkout_tree: Tree,
+        ledger_dir: Path, tmp_path: Path, cli: Run, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        first = session()
+        assert first.action() == "returned:matched"
+        drifted = bundle_after_drift(preparer, checkout_tree, tmp_path)
+        rerun = Session(cli, drifted, ledger_dir, FixtureDispatcher(
+            report=first.dispatcher.report))  # fmt: skip
+        rerun.dispatcher.launches.append("the first session's launch")
+        assert rerun.action(new_run=True) == "returned:mismatched"  # a duplicate
+        failed = Session(
+            cli, drifted, ledger_dir, FixtureDispatcher(behaviour="refuse")
+        )
+        failed.dispatcher.launches.extend(["one", "two"])
+        assert failed.action(new_run=True) == "failed"
+        old, _ = earlier(IMMEDIATE_WRITER, monkeypatch)
+        written = records(ledger_dir)
+        assert len(written) == 3
+        for path in written:
+            data = path.read_bytes()
+            assert old.dumps_record(old.parse_record(data)) == data, path.name

@@ -142,7 +142,13 @@ SUBAGENT = Route(
     models=("sonnet", "opus", "haiku", "fable"),
     model_form="alias only (the runtime maps an alias to its current model)",
     efforts=("low", "medium", "high", "xhigh", "max"),
-    handle="an agent ID, returned when the agent is started in the background",
+    handle=(
+        "an agent ID, returned when the agent is started in the background, and "
+        "the agent's final message: either as the call's own return (a call that "
+        "waits for the agent to finish) or with the runtime's completion "
+        "notification (a background call); which of the two this session's tool "
+        "does is inspected before the confirmation and not verified from here"
+    ),
     enforced=(
         (
             "a new agent that is not a fork does not inherit this conversation (the "
@@ -246,6 +252,18 @@ LEDGER_CONTINUITY = (
     "before a new launch is offered, establish from independent evidence (the "
     "runtime's own record of its agents) that no reviewer of the review may "
     "still be active (docs/review-dispatch-contract.md section 4.5)"
+)
+# Why a preview gives no token for a ledger without a record unless the owner's
+# reconciliation is stated with it (adversarial T-3): a ledger that recovery
+# read with records and that is now empty, absent or another directory has
+# visibly lost its continuity, and the same lines are all a first use shows.
+LEDGER_RECONCILE = (
+    "ledger continuity is not established for this preview: the ledger holds no "
+    "record, so it looks the same at its first use and after it was lost, "
+    "emptied or replaced. A launch is offered only with --ledger-reconciled, "
+    "which states that the owner confirmed in this action that this ledger was "
+    "never used for a review, or that independent evidence (the runtime's own "
+    "record of its agents) shows no reviewer of this review may still be active"
 )
 OBSERVATION_LIMITS = (
     "two snapshots show only what differs between two moments",
@@ -1232,6 +1250,41 @@ def _under_r12(result: Result) -> Result:
     return replace(result, outcome=outcome, reasons=reasons)
 
 
+def _backed(record: Record, result: Result) -> Result:
+    """``result`` with only the request check the record can back and keep.
+
+    A caller's ``verified`` request check is kept only for a run whose bundle was
+    captured with its launch (version 4, ``bundle_at_launch``): only that bundle
+    is shown to be the one the reviewer was pointed to. A record of version 1 or
+    2 cannot store a request check at all, so whatever check is given is not
+    kept: the record keeps ``not recorded`` in memory too, and the check found is
+    said in the reason that :func:`_under_r12` adds, which is stored. So a new
+    return is never presented as a verified match that a reread would show
+    otherwise (adversarial T-7).
+    """
+    check = result.request
+    if request_verified(result) and not (
+        record.version >= LAUNCH_SCHEMA_VERSION and record.bundle_at_launch
+    ):
+        check = (
+            "NOT VERIFIED: a verification was given for a run whose bundle was not "
+            "captured with its launch, so nothing shows that the verified bundle "
+            "is the one the reviewer read, and it is not relied on"
+        )
+    if record.version >= BUNDLE_SCHEMA_VERSION:
+        return replace(result, request=check)
+    if not check.startswith("NOT VERIFIED"):
+        check = (
+            f"NOT VERIFIED: a record of schema version {record.version} keeps no "
+            "request check, so the approved request is not established as the one "
+            "the reviewer read"
+        )
+    reasons = result.reasons
+    if not request_inconclusive(result):
+        reasons = (*reasons, inconclusive_request_reason(check))
+    return replace(result, reasons=reasons, request=NO_REQUEST_CHECK)
+
+
 def returned(
     record: Record,
     result: Result,
@@ -1261,7 +1314,7 @@ def returned(
             f"a report belongs to a run that was dispatched, not to one in the "
             f"state {record.state}; if it was launched, record that first",
         )
-    result = _under_r12(result)
+    result = _under_r12(_backed(record, result))
     done = _advance(
         record,
         "returned",
@@ -1353,7 +1406,7 @@ _CONDITIONAL = re.compile(
 )
 _NEGATION = re.compile(
     r"\b(?:no|not|neither|nor|never|cannot|unable|without|withh[eo]ld(?:ing|s)?|"
-    r"undetermined|unknown|pending)\b|n[\u2019']t\b",
+    r"undetermined|undecided|unknown|pending)\b|n[\u2019']t\b",
     re.IGNORECASE,
 )
 # What directly follows an outcome and takes it back ("pass is not asserted").
@@ -1453,10 +1506,99 @@ _BASIS_CLAUSE = re.compile(
 # basis, not the tree that was reviewed: "Basis tree: ID", "Merge base tree: ID",
 # "Comparison basis tree ID". It is read in the few characters directly before
 # the word, so it never reaches back to an earlier statement on the line.
-_BASIS_LABEL = re.compile(r"\b(?:basis|merge[\s_-]?base)[\s*_`-]*\Z", re.IGNORECASE)
+_BASIS_LABEL = re.compile(r"\b(?:basis|merge[\s_-]?base)[\s*_`|-]*\Z", re.IGNORECASE)
 # "Base tree: ID" is the basis tree only when the basis is the base itself.
-_BASE_LABEL = re.compile(r"\bbase[\s*_`-]*\Z", re.IGNORECASE)
+_BASE_LABEL = re.compile(r"\bbase[\s*_`|-]*\Z", re.IGNORECASE)
 _LABEL_WINDOW = 40
+# A label directly before the word candidate or tree that says the id after it
+# is not what the reviewer says it reviewed: what was expected, requested or
+# targeted, or what it was not ("Expected candidate: ID", "not the candidate
+# tree ID", "the requested tree ID", "| Expected | Candidate | ID |"). Such a
+# mention is no evidence of the reviewed candidate or tree, also when its id is
+# the right one (review F-3, adversarial T-2).
+_NOT_AFFIRMING = (
+    r"expected|requested|request(?:'s|\u2019s)?|target(?:ed)?|intended|supposed|"
+    r"assigned|specified|claimed|asked|planned|should|would|not|no|never|without|"
+    r"instead\s+of|rather\s+than|other\s+than|except|unlike|versus|vs|wrong|"
+    r"different|unrelated|another|previous|earlier|old|former"
+)
+_NOT_AFFIRMED = re.compile(
+    rf"\b(?:{_NOT_AFFIRMING})(?:\s+(?:the|a|an|this|that|its))?"
+    r"(?:\s+(?:candidate|candidate's|reviewed|review|commit))?[\s*_`|:()-]*\Z",
+    re.IGNORECASE,
+)
+_NOT_AFFIRMING_WORD = re.compile(rf"\b(?:{_NOT_AFFIRMING})\b", re.IGNORECASE)
+# A statement of what was reviewed directly before the word ("Reviewed tree:
+# ID", "the inspected candidate ID"). It puts the id in the reviewed role even
+# after a basis label earlier on the line; negated, it is no evidence.
+_REVIEWED_LABEL = re.compile(
+    r"(?P<negated>\b(?:not|never)\s+|n[\u2019']t\s+)?"
+    r"\b(?:reviewed|inspected|examined|audited|assessed|evaluated|checked)"
+    r"(?:\s+(?:the|this))?[\s*_`|:-]*\Z",
+    re.IGNORECASE,
+)
+# The label a line opens with: the first cell of a table row ("| Basis | Tree |
+# ID |"), or the words before the first colon ("Merge base: commit ID, tree
+# ID"). It gives the role of every id on the line that has no label of its own
+# directly before its word, so a row or a line about the basis or the base does
+# not name the reviewed tree, even when the basis and the candidate share it.
+_LINE_LABEL = re.compile(r"[\s#>*_`|-]*(?P<label>[^:|\n]{1,60}?)\s*[:|]")
+_BASIS_WORD = re.compile(r"\b(?:basis|merge[\s_-]?base)\b", re.IGNORECASE)
+# Where a colon label stops reaching: the next label or the end of its clause.
+_FIELD_END = re.compile(r"[:.;!?]")
+# The word candidate directly before the word tree: the candidate's own label,
+# which an opening label of the line never overrides ("Comparison basis:
+# merge-base, candidate tree ID" names the candidate tree, review T-3).
+_CANDIDATE_LABEL = re.compile(r"\bcandidate(?:'s|\u2019s)?[\s*_`|-]*\Z", re.IGNORECASE)
+# What the report says it reviewed when it names an id without the word
+# candidate or tree: "Reviewed commit: ID", "I inspected revision ID", "the
+# commit actually examined was ID". Such an id must be the prepared candidate
+# commit or tree; any other contradicts the expected ids, wherever they are
+# (adversarial T-2). The words between are a closed list, and words and
+# separators share no character, so a long run is given up in linear time.
+_REVIEWED_ID = re.compile(
+    r"(?P<negated>\b(?:not|never)\s+|n[\u2019']t\s+)?"
+    r"\b(?:reviewed|inspected|examined|audited|assessed|evaluated)\b"
+    r"(?:[\s:*_`'\"(=|,-]|\b(?:the|this|that|commit|revision|head|snapshot|"
+    r"checkout|object|id|sha|sha-?1|hash|at|is|was|actually)\b)*"
+    r"(?<![0-9A-Za-z])(?P<id>[0-9a-f]{12,64})(?![0-9A-Za-z])",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class _LineLabel:
+    """The opening label of a line and how far it reaches.
+
+    ``role`` is ``basis`` (the ids are read in the basis's roles) or ``none``
+    (they are no evidence either way). In a table row the first cell labels the
+    whole row; after a colon the label reaches up to the next colon, so in "Base:
+    ID, Candidate: ID" the second field has its own label.
+    """
+
+    role: str
+    end: int
+    table: bool
+
+    def covers(self, line: str, position: int) -> bool:
+        return self.table or _FIELD_END.search(line, self.end, position) is None
+
+
+def _line_label(line: str, basis: str) -> _LineLabel | None:
+    """The role a line's opening label gives its ids, if any (:data:`_LINE_LABEL`)."""
+    found = _LINE_LABEL.match(line)
+    if found is None:
+        return None
+    label = found.group("label")
+    if _BASIS_WORD.search(label) or (
+        basis == "exact" and _BASE_LABEL.search(label + " ")
+    ):
+        role = "basis"
+    elif _NOT_AFFIRMING_WORD.search(label):
+        role = "none"
+    else:
+        return None
+    return _LineLabel(role, found.end(), line.lstrip().startswith("|"))
 
 
 class _Spans:
@@ -1526,6 +1668,19 @@ def _roles(report: str, prepared: Prepared) -> _Roles:
     the prepared candidate commit or candidate tree, whatever the right ids
     elsewhere say (review T-3).
 
+    Before the reviewed role is given, the labels are read in this order: a
+    statement of what was reviewed directly before the word ("Reviewed tree:
+    ID") gives the reviewed role, and negated ("not reviewed") none; a label that
+    says what was expected, requested or not reviewed ("Expected candidate: ID",
+    "not the candidate tree ID") makes the mention no evidence at all; and the
+    label a line or a table row opens with (:data:`_LINE_LABEL`) gives its role
+    to ids without a label of their own, so "| Basis | Tree | ID |" and "Merge
+    base: commit ID, tree ID" are about the basis (review F-3, adversarial T-2).
+    An id named after "reviewed", "inspected" or "examined" without the word
+    candidate or tree ("Reviewed commit: ID") must be the prepared candidate
+    commit or tree; another one contradicts the expected ids, which then are no
+    evidence of what was reviewed.
+
     The affirmative evidence the check needs is an id in the role of the
     reviewed candidate that is the prepared candidate commit, and one in the
     role of the reviewed tree that is the prepared candidate tree. The right id
@@ -1542,6 +1697,25 @@ def _roles(report: str, prepared: Prepared) -> _Roles:
     candidate_named = tree_named = False
     for line in report.splitlines():
         spans: _Spans | None = None
+        label: _LineLabel | Literal[False] | None = False
+        for reviewed in _REVIEWED_ID.finditer(line):
+            token = reviewed.group("id")
+            if reviewed.group("negated"):
+                continue
+            if key.candidate_commit.startswith(token):
+                candidate_named = True
+            elif key.candidate_tree.startswith(token):
+                tree_named = True
+            else:
+                what = (
+                    _id_name(token, prepared) or "not an id of the prepared comparison"
+                )
+                found.add(
+                    f"the report says that it reviewed {token[:12]}, which is {what}, "
+                    "and not the prepared candidate commit or tree: it may be about "
+                    "another commit, and the expected ids elsewhere in it do not "
+                    "change that"
+                )
         for occurrence in _ABOUT.finditer(line):
             named = _DIRECTLY_NAMED.match(line, occurrence.end())
             if named is None:
@@ -1550,14 +1724,42 @@ def _roles(report: str, prepared: Prepared) -> _Roles:
             tree = occurrence.group().lower() == "tree"
             if spans is None:
                 spans = _Spans(line)
-            if spans.holds(occurrence):
+            before = line[
+                max(0, occurrence.start() - _LABEL_WINDOW) : occurrence.start()
+            ]
+            stated = _REVIEWED_LABEL.search(before)
+            if label is False:
+                label = _line_label(line, prepared.basis)
+            role: str
+            if spans.holds(occurrence) or (
+                tree and _basis_labelled(line, occurrence.start(), prepared.basis)
+            ):
+                role = "basis"
+            elif stated is not None:
+                role = "none" if stated.group("negated") else "reviewed"
+            elif _NOT_AFFIRMED.search(before):
+                role = "none"
+            elif (
+                label is not None
+                and (
+                    label.role == "none"
+                    or (tree and not _CANDIDATE_LABEL.search(before))
+                )
+                and label.covers(line, occurrence.start())
+            ):
+                role = label.role
+            else:
+                role = "reviewed"
+            if role == "none":
+                # Expected, requested or negated: no evidence of what was
+                # reviewed, whatever its id (review F-3, adversarial T-2).
+                continue
+            if role == "basis":
                 role, expected = (
                     ("basis tree", prepared.basis_tree)
                     if tree
                     else ("basis commit", prepared.basis_commit)
                 )
-            elif tree and _basis_labelled(line, occurrence.start(), prepared.basis):
-                role, expected = "basis tree", prepared.basis_tree
             elif tree:
                 role, expected = "tree", key.candidate_tree
             else:
@@ -1646,6 +1848,8 @@ _NO_VERDICT_AFTER = re.compile(
     r"not|unknown|undetermined|unclear|pending|open|deferred|postponed|none|n/a|"
     r"tbd|unavailable|unresolved|inconclusive|suspended|outstanding|reserved|"
     r"incomplete|provisional|preliminary|tentative|on\s+hold|held\s+back|"
+    r"undecided|unsettled|uncertain|unconfirmed|indeterminate|in\s+doubt|"
+    r"in\s+question|under\s+(?:review|consideration|discussion)|to\s+follow|"
     r"await(?:ed|ing|s)?|"
     r"to\s+be\s+(?:determined|decided|confirmed|given|reached|made|issued))\b)",
     re.IGNORECASE,
@@ -2012,7 +2216,10 @@ def dumps_record(record: Record) -> bytes:
             f"the record would not be readable by the normal reader ({why}); "
             "nothing was written",
         ) from exc
-    if _serialised(again) != data:
+    if _serialised(again) != data or again.result != record.result:
+        # The second test catches a field the format of the record's version does
+        # not keep (the request check of a version 1 or 2 record): what was
+        # decided in memory must be what every later reading shows (T-7).
         raise refusal(
             "dispatch.record_unreadable",
             "the record would not read back as written; nothing was written",
@@ -2310,17 +2517,39 @@ def token(
     instruction: str,
     runs: Sequence[Record],
     ledger_path: str,
+    *,
+    elsewhere: Sequence[Record] = (),
+    ledger_identity: str = "",
 ) -> str:
     """Binds a confirmation to the facts shown, including the recorded runs.
 
-    The ledger is part of it (its resolved path), so a confirmation given for one
-    ledger is not accepted for another, and so is the request (through the key
-    and the instruction).
+    The ledger is part of it (its resolved path and the identity of its
+    directory), so a confirmation given for one ledger is not accepted for
+    another or for a directory that replaced it, and so is the request (through
+    the key and the instruction). ``elsewhere`` is :func:`history_elsewhere`: the
+    runs of the same review under other requests that went past ``prepared``, so
+    a run of it that ended or started after the preview makes the confirmation
+    stale (review F-1, adversarial T-1).
     """
-    return (
-        f"{CONFIRMATION_TAG}."
-        f"{_digest(prepared, requested, instruction, runs, ledger_path)}"
+    digest = _digest(
+        prepared,
+        requested,
+        instruction,
+        runs,
+        ledger_path,
+        elsewhere=elsewhere,
+        ledger_identity=ledger_identity,
+        target=None,
     )
+    return f"{CONFIRMATION_TAG}.{digest}"
+
+
+def launch_target(runs: Sequence[Record]) -> int:
+    """The run a first or resumed launch launches: the last run if it was never
+    launched, and otherwise the run ``begin`` records next."""
+    if runs and runs[-1].state == "prepared":
+        return runs[-1].run
+    return len(runs) + 1
 
 
 def launch_token(
@@ -2329,22 +2558,42 @@ def launch_token(
     instruction: str,
     runs: Sequence[Record],
     ledger_path: str,
+    *,
+    elsewhere: Sequence[Record] = (),
+    ledger_identity: str = "",
+    target: int | None = None,
 ) -> str:
     """Binds the launch to the facts the owner confirmed.
 
-    Runs that were never launched (``prepared``) are left out, so the token the
-    preview prints before ``begin`` is the one ``mark --to launching`` checks
-    after it, whether it launches a run that was just recorded, a prepared run
-    that is resumed, or a new run recorded beside an unlaunched one. Only a run
-    that went past ``prepared`` can make a launch a duplicate. The requested
+    Runs of this key that were never launched (``prepared``) are left out, so the
+    token the preview prints before ``begin`` is the one ``mark --to launching``
+    checks after it, whether it launches a run that was just recorded, a prepared
+    run that is resumed, or a new run recorded beside an unlaunched one. Only a
+    run that went past ``prepared`` can make a launch a duplicate. The requested
     model and effort are part of it, so what is sent to the runtime must be what
     was shown.
+
+    ``target`` is the number of the run that may be launched with it: for a
+    first or resumed launch :func:`launch_target`, and for a new run the owner
+    chose the one after the last run. So a token confirmed for a new run does not
+    launch an earlier unlaunched run, and a first-run token does not launch a
+    further run (review F-1). ``elsewhere`` is the history of the same review
+    under other requests (:func:`history_elsewhere`), checked again under the
+    ledger's lock at the launch, so a confirmation given before another run of
+    the review ended no longer launches anything.
     """
     earlier = [r for r in runs if r.state != "prepared"]
-    return (
-        f"{LAUNCH_TAG}."
-        f"{_digest(prepared, requested, instruction, earlier, ledger_path)}"
+    digest = _digest(
+        prepared,
+        requested,
+        instruction,
+        earlier,
+        ledger_path,
+        elsewhere=elsewhere,
+        ledger_identity=ledger_identity,
+        target=launch_target(runs) if target is None else target,
     )
+    return f"{LAUNCH_TAG}.{digest}"
 
 
 def _digest(
@@ -2353,52 +2602,131 @@ def _digest(
     instruction: str,
     runs: Sequence[Record],
     ledger_path: str,
+    *,
+    elsewhere: Sequence[Record],
+    ledger_identity: str,
+    target: int | None,
 ) -> str:
-    facts = {
+    facts: dict[str, Any] = {
         "key": prepared.key.as_dict(),
+        "basis": [prepared.basis, prepared.basis_commit, prepared.basis_tree],
         "requested": [requested.route, requested.model, requested.effort],
         "instruction": hashlib.sha256(instruction.encode("utf-8")).hexdigest(),
         "observed_checkout": prepared.repository,
         "ledger": ledger_path,
+        "ledger_identity": ledger_identity,
         "runs": [[r.run, r.state, r.handle] for r in runs],
+        "elsewhere": sorted(
+            [
+                r.key_id,
+                r.run,
+                r.state,
+                r.handle or "",
+                r.result.report_sha256 if r.result is not None else "",
+            ]
+            for r in elsewhere
+        ),
     }
+    if target is not None:
+        facts["target"] = target
     return hashlib.sha256(_canonical(facts)).hexdigest()
 
 
-def siblings(everything: Sequence[Record], key: RunKey) -> list[Record]:
+def comparison_identity(key: RunKey, basis_commit: str) -> tuple[str, ...]:
+    """What makes two runs runs of the same review: the key without the request's
+    digest, and the commit the comparison was resolved from.
+
+    The request names the checkout's branch and HEAD, so ordinary checkout drift
+    gives another request digest, and another key, for the same diff; that is the
+    same review. The named base and candidate do not fix the diff on their own:
+    on divergent history ``exact`` compares from the base and ``merge-base`` from
+    the merge base, so the resolved basis commit is part of the identity (review
+    F-2, adversarial T-5). Every record of every version holds that commit; the
+    tree of the basis is the commit's own tree, so a record that does not hold it
+    (version 1 or 2) is still identified exactly, and shows that its basis tree
+    was not recorded (:func:`basis_text`).
+    """
+    return (
+        key.package_revision,
+        key.base_commit,
+        key.candidate_commit,
+        key.candidate_tree,
+        key.track,
+        basis_commit,
+    )
+
+
+def same_review(record: Record, prepared: Prepared) -> bool:
+    """Whether a recorded run is a run of the review ``prepared`` describes."""
+    return comparison_identity(record.key, record.basis_commit) == comparison_identity(
+        prepared.key, prepared.basis_commit
+    )
+
+
+def siblings(everything: Sequence[Record], prepared: Prepared) -> list[Record]:
     """Runs of the same review under another request that may still be active.
 
     The request file names the checkout's branch and HEAD, so its digest, and with
     it the key, changes when the checkout moves after a launch. The review (the
-    package revision, the comparison and the track) is the same, and so is the
-    reviewer that may still be working on it; preparing again must not offer a
-    second one.
+    package revision, the comparison with its resolved basis and the track) is
+    the same, and so is the reviewer that may still be working on it; preparing
+    again must not offer a second one.
     """
     return [
         r
         for r in everything
-        if r.key_id != key.key_id
+        if r.key_id != prepared.key.key_id
         and r.state in ACTIVE
-        and review_identity(r.key) == review_identity(key)
+        and same_review(r, prepared)
     ]
 
 
-def ended_elsewhere(everything: Sequence[Record], key: RunKey) -> list[Record]:
+def ended_elsewhere(everything: Sequence[Record], prepared: Prepared) -> list[Record]:
     """Runs of the same review under another request that have ended.
 
     After a run returned or failed, ordinary checkout drift gives a new request,
-    and so a new key with no runs of its own. The review is the same one, so a
-    launch for the new key is a further run of it and not a first one: it is
-    offered only as the owner's explicit choice, with the earlier result shown
-    (adversarial T-8).
+    and so a new key. The review is the same one, so a launch for the new key is
+    a further run of it and not a first one, also when the new key already holds
+    a prepared, never launched run: it is offered only as the owner's explicit
+    choice, with the earlier result shown (adversarial T-1, T-8).
     """
     return [
         r
         for r in everything
-        if r.key_id != key.key_id
+        if r.key_id != prepared.key.key_id
         and r.state in ("returned", "failed")
-        and review_identity(r.key) == review_identity(key)
+        and same_review(r, prepared)
     ]
+
+
+def history_elsewhere(everything: Sequence[Record], prepared: Prepared) -> list[Record]:
+    """Runs of the same review under other requests that went past ``prepared``.
+
+    What a confirmation binds of the review's history outside its own key: a run
+    that started, ended or changed there after the preview makes the confirmation
+    stale. A run there that was never launched is left out, because it cannot
+    make a launch a duplicate.
+    """
+    return [
+        r
+        for r in everything
+        if r.key_id != prepared.key.key_id
+        and r.state != "prepared"
+        and same_review(r, prepared)
+    ]
+
+
+def basis_text(record: Record) -> str:
+    """The comparison basis a record holds, with what it does not hold."""
+    tree = (
+        f"tree {record.basis_tree}"
+        if record.basis_tree is not None
+        else (
+            f"tree not recorded (a record of schema version {record.version}; the "
+            "basis commit determines it)"
+        )
+    )
+    return f"basis {record.basis}: commit {record.basis_commit}, {tree}"
 
 
 def ended_lines(found: Sequence[Record]) -> list[str]:
@@ -2411,21 +2739,10 @@ def ended_lines(found: Sequence[Record]) -> list[str]:
         )
         lines.append(
             f"run {record.run:02d} under dispatch key {record.key_id} (request "
-            f"{record.key.request_sha256}) {record.state}{outcome}, handle "
-            f"{record.handle or 'none'}"
+            f"{record.key.request_sha256}, {basis_text(record)}) "
+            f"{record.state}{outcome}, handle {record.handle or 'none'}"
         )
     return lines
-
-
-def review_identity(key: RunKey) -> tuple[str, ...]:
-    """The key without the request's digest."""
-    return (
-        key.package_revision,
-        key.base_commit,
-        key.candidate_commit,
-        key.candidate_tree,
-        key.track,
-    )
 
 
 def sibling_lines(found: Sequence[Record]) -> list[str]:

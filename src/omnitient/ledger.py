@@ -37,6 +37,7 @@ import os
 import re
 import secrets
 import stat
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -101,6 +102,36 @@ def _read(dir_fd: int, name: str) -> bytes:
         raise
     with handle:
         return handle.read(dispatch.MAX_RECORD_BYTES + 1)
+
+
+# What a ledger that does not exist is called where a confirmation names the
+# ledger directory it was given for.
+ABSENT = "absent"
+
+
+def _identity_of(info: os.stat_result) -> str:
+    return f"device {info.st_dev} inode {info.st_ino}"
+
+
+def identity(path: Path) -> str:
+    """The identity of the ledger directory: its device and inode, or ``absent``.
+
+    It tells a directory from another that replaced it at the same path (moved,
+    renamed, restored from a copy or made anew), which the records alone cannot
+    when the new directory holds the same or no records (adversarial T-3). It is
+    no fingerprint of the contents, and a file system can give a new directory
+    the inode of one that was removed, so it shows a replacement only when the
+    two differ; a reused inode is not detected.
+    """
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return ABSENT
+    except OSError as exc:
+        raise _unsafe(path, exc.strerror or "cannot read it") from exc
+    if not stat.S_ISDIR(info.st_mode):
+        raise _unsafe(path, "it is not a directory")
+    return _identity_of(info)
 
 
 def run_name(key_id: str, run: int) -> str:
@@ -416,6 +447,10 @@ class Ledger:
         """Every readable record of every key, and what could not be read."""
         return _all_runs(self._fd)
 
+    def identity(self) -> str:
+        """The identity of the directory that is locked (:func:`identity`)."""
+        return _identity_of(os.fstat(self._fd))
+
     def create(self, record: Record) -> str:
         """Write a new run exclusively; the name is returned.
 
@@ -485,13 +520,51 @@ def _remove_leftovers(dir_fd: int) -> None:
                 os.unlink(name, dir_fd=dir_fd)
 
 
+# How long a command waits for the ledger's lock before it gives up, and how
+# often it asks again meanwhile (adversarial T-9).
+LOCK_WAIT_SECONDS = 30.0
+LOCK_POLL_SECONDS = 0.05
+
+
+def _acquire(lock: int, path: Path) -> None:
+    """The exclusive lock, or a refusal after :data:`LOCK_WAIT_SECONDS`.
+
+    A command that holds the lock while it reads a slow file system or a slow
+    checkout, or that stopped without ending, would otherwise keep every other
+    command of the ledger waiting without end. Giving up changes nothing: no
+    record was read for a decision and none was written, so the run, its handle
+    and its baseline stay as recorded and the same command can be asked again.
+    """
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise refusal(
+                    "dispatch.ledger_busy",
+                    f"the lock of the ledger {path} was not obtained within "
+                    f"{LOCK_WAIT_SECONDS:g} seconds: another command holds it, and "
+                    "it may be slow or stalled. Nothing was decided and nothing was "
+                    "written: every run, its handle and its baseline are as "
+                    "recorded, and a launch or a result that was refused here was "
+                    "not recorded. Ask again with the same arguments later. Never "
+                    "remove the lock file or a record to get past this; if it stays "
+                    "held, find the command that holds it",
+                ) from None
+            time.sleep(LOCK_POLL_SECONDS)
+        else:
+            return
+
+
 @contextmanager
 def locked(path: Path, *, create: bool = False) -> Iterator[Ledger]:
     """The ledger at ``path`` exclusively locked.
 
     With ``create`` a missing directory is made with the mode 0700. Without it
     a missing ledger is refused, so a mistyped path for a later step does not
-    make an empty ledger that would hide the real one.
+    make an empty ledger that would hide the real one. The wait for the lock is
+    bounded (:func:`_acquire`).
     """
     dir_fd = _open_directory(path, create=create)
     if dir_fd is None:
@@ -502,7 +575,7 @@ def locked(path: Path, *, create: bool = False) -> Iterator[Ledger]:
     try:
         lock = os.open(LOCK_NAME, os.O_RDWR | os.O_CREAT | _FLAGS, 0o600, dir_fd=dir_fd)
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            _acquire(lock, path)
             _remove_leftovers(dir_fd)
             yield Ledger(dir_fd)
         finally:
