@@ -62,6 +62,13 @@ BUNDLE_SCHEMA_VERSION = 3
 LAUNCH_SCHEMA_VERSION = 4
 BASELINE_SCHEMA_VERSION = 2
 LEGACY_SCHEMA_VERSION = 1
+# Version 5 is a run of the coordinated regular-review protocol (dispatch
+# protocol 3, docs/review-coordinate-contract.md): a launch descriptor, the
+# process-owned completion evidence and the structured verdict. Only that
+# protocol writes it, and the commands of dispatch protocol 2 refuse to write it
+# (``dispatch.protocol_fenced``), as every writer before version 5 does through
+# its strict reader. Protocol 2 still writes version 4.
+COORDINATED_SCHEMA_VERSION = 5
 # The protocol the skill and the command line speak. The skill passes it to the
 # preview and to ``begin``, which refuse another one, so a skill and a command
 # line of different versions stop before any run is recorded (adversarial T-8 of
@@ -107,7 +114,12 @@ MAX_SNAPSHOT_BYTES = 262_144
 # indented, so each limit is the worst case of its own kind of content: a
 # report and two snapshots that were each accepted always fit, and a completed
 # run cannot be left pending for want of room.
-MAX_RECORD_BYTES = MAX_REPORT_BYTES * 6 + MAX_SNAPSHOT_BYTES * 2 * 6 + 65_536
+# A coordinated run also keeps its structured verdict, which is bounded as its
+# payload is (MAX_PAYLOAD_BYTES), and its descriptor and completion facts.
+MAX_PAYLOAD_BYTES = 65_536
+MAX_RECORD_BYTES = (
+    MAX_REPORT_BYTES * 6 + MAX_SNAPSHOT_BYTES * 2 * 6 + MAX_PAYLOAD_BYTES * 6 + 65_536
+)
 MAX_SHOWN_DIFFERENCES = 100
 # A record's history is bounded so that every record can be read back. The
 # last two events are kept for the end of the run: a transition that leaves the
@@ -197,7 +209,55 @@ SUBAGENT = Route(
         ),
     ),
 )
-ROUTES: Mapping[str, Route] = {SUBAGENT.name: SUBAGENT}
+# The headless Claude Code client of decision D3, as qualified at version
+# 2.1.335 (docs/review-coordinate-contract.md): one synchronous print process
+# started by omnitient's own adapter, with the qualified tool-free configuration.
+# Only the qualified request is listed: the alias opus at high effort.
+HEADLESS = Route(
+    name="headless",
+    models=("opus",),
+    model_form="an alias, which the client maps to its current model",
+    efforts=("high",),
+    handle=(
+        "the session id omnitient preassigns for the launch (--session-id), and "
+        "the process's own terminal JSON envelope on its standard output, which "
+        "the adapter captures together with the process's exit status"
+    ),
+    enforced=(
+        (
+            "the client starts with no built-in tools, no MCP server, no settings "
+            "files, no CLAUDE.md, skills, plugins or hooks of the user or project, "
+            "and no slash commands (--tools '', --strict-mcp-config, "
+            "--setting-sources '', --safe-mode, --restricted, "
+            "--disable-slash-commands), as qualified for version 2.1.335 and not "
+            "observed per run"
+        ),
+        (
+            "nothing that would prompt for a permission is approved "
+            "(--permission-prompts none)"
+        ),
+    ),
+    reported=(
+        (
+            "the session id and the terminal envelope (type, subtype, is_error, "
+            "terminal_reason and structured_output)"
+        ),
+        "the model, only as the envelope's modelUsage names it",
+        "not reported: the effort that ran",
+    ),
+    standing_context=(
+        (
+            "managed (policy) settings and the hooks of managed plugins, which "
+            "--safe-mode and --restricted do not switch off: checked before every "
+            "launch, and an unbounded one withholds it"
+        ),
+        (
+            "the client's own system prompt and the account-email reminder it "
+            "adds: accepted under decision D3 and not controlled here"
+        ),
+    ),
+)
+ROUTES: Mapping[str, Route] = {SUBAGENT.name: SUBAGENT, HEADLESS.name: HEADLESS}
 
 # What the coordinator's skill instructs the coordinator to do. The runtime does
 # not check any of it, and what it does with its arguments is not observed.
@@ -532,6 +592,279 @@ class Observation:
     incomplete: str | None
 
 
+# --- the coordinated protocol's part of a record (schema version 5) -----------
+
+# The dispatch protocol the coordinated route's skill and commands speak, and the
+# version of its packet, descriptor and payload (docs/review-coordinate-contract.md).
+COORDINATED_PROTOCOL = "3"
+COORDINATED_VERSION = 1
+DESCRIPTOR_SCHEMA = "omnitient/coordinated-review-launch"
+UUID = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+)
+STATUSES = ("pass", "changes_required", "inconclusive")
+CompletionKind = Literal["unattributed", "runtime_failure", "completed"]
+COMPLETION_KINDS: tuple[CompletionKind, ...] = (
+    "unattributed",
+    "runtime_failure",
+    "completed",
+)
+_RUNTIME_TEXT = 160  # a value the client printed, kept escaped and bounded
+_REASON_TEXT = 600
+_MAX_REASONS = 40
+_IDENTITY = re.compile(r"^device \d+ inode \d+$")
+
+
+@dataclass(frozen=True)
+class Reviewer:
+    """The reviewer configuration a launch descriptor binds."""
+
+    route: str
+    client: str
+    client_version: str
+    model: str
+    effort: str
+    arguments: tuple[str, ...]
+    environment: tuple[str, ...]
+    payload_schema_sha256: str
+
+
+@dataclass(frozen=True)
+class Descriptor:
+    """The launch descriptor, frozen before the owner's confirmation.
+
+    It names no local path: the checkout is identified by its directory's device
+    and inode, and the coordinator keeps the paths in its own records.
+    """
+
+    launch_id: str
+    package_id: str
+    package_revision: str
+    checkout_identity: str
+    track: str
+    declared_base: str
+    base_commit: str
+    basis_mode: str
+    basis_commit: str
+    basis_tree: str
+    candidate_commit: str
+    candidate_tree: str
+    packet_sha256: str
+    packet_bytes: int
+    reviewer: Reviewer
+
+    def as_dict(self) -> dict[str, Any]:
+        r = self.reviewer
+        return {
+            "schema": DESCRIPTOR_SCHEMA,
+            "protocol_version": COORDINATED_VERSION,
+            "launch_id": self.launch_id,
+            "package_id": self.package_id,
+            "package_revision": self.package_revision,
+            "checkout_identity": self.checkout_identity,
+            "track": self.track,
+            "declared_base": self.declared_base,
+            "base_commit": self.base_commit,
+            "basis_mode": self.basis_mode,
+            "basis_commit": self.basis_commit,
+            "basis_tree": self.basis_tree,
+            "candidate_commit": self.candidate_commit,
+            "candidate_tree": self.candidate_tree,
+            "packet_sha256": self.packet_sha256,
+            "packet_bytes": self.packet_bytes,
+            "reviewer": {
+                "route": r.route,
+                "client": r.client,
+                "client_version": r.client_version,
+                "model": r.model,
+                "effort": r.effort,
+                "arguments": list(r.arguments),
+                "environment": list(r.environment),
+                "payload_schema_sha256": r.payload_schema_sha256,
+            },
+        }
+
+    def text(self) -> str:
+        """The canonical text of the descriptor: what is frozen and digested."""
+        return _canonical(self.as_dict()).decode("ascii")
+
+    @property
+    def sha256(self) -> str:
+        return hashlib.sha256(self.text().encode("ascii")).hexdigest()
+
+
+def _descriptor_bad(why: str) -> OmnitientError:
+    return refusal("coordinate.descriptor_invalid", f"the launch descriptor {why}")
+
+
+def _plain(value: object, what: str, limit: int = 300) -> str:
+    if not isinstance(value, str) or not 1 <= len(value) <= limit:
+        raise _descriptor_bad(f"has a missing or malformed {what}")
+    if not value.isprintable() or not value.isascii():
+        raise _descriptor_bad(f"has a {what} that is not printable ASCII")
+    return value
+
+
+def descriptor_from(data: object) -> Descriptor:
+    """A descriptor from its parsed JSON, strictly: unknown or missing fields,
+    another schema or version, and malformed values are refused."""
+    if not isinstance(data, dict):
+        raise _descriptor_bad("is not a JSON object")
+    fields = {
+        "schema", "protocol_version", "launch_id", "package_id", "package_revision",
+        "checkout_identity", "track", "declared_base", "base_commit", "basis_mode",
+        "basis_commit", "basis_tree", "candidate_commit", "candidate_tree",
+        "packet_sha256", "packet_bytes", "reviewer",
+    }  # fmt: skip
+    if set(data) != fields:
+        raise _descriptor_bad("has the wrong fields")
+    if data["schema"] != DESCRIPTOR_SCHEMA or (
+        type(data["protocol_version"]) is not int
+        or data["protocol_version"] != COORDINATED_VERSION
+    ):
+        raise _descriptor_bad("is not of a supported schema and version")
+    reviewer = data["reviewer"]
+    reviewer_fields = {
+        "route", "client", "client_version", "model", "effort", "arguments",
+        "environment", "payload_schema_sha256",
+    }  # fmt: skip
+    if not isinstance(reviewer, dict) or set(reviewer) != reviewer_fields:
+        raise _descriptor_bad("has a reviewer configuration with the wrong fields")
+    arguments, environment = reviewer["arguments"], reviewer["environment"]
+    if not isinstance(arguments, list) or not all(
+        isinstance(a, str) and len(a) <= 300 and a.isprintable() for a in arguments
+    ):
+        raise _descriptor_bad("has malformed client arguments")
+    if not isinstance(environment, list) or not all(
+        isinstance(e, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", e)
+        for e in environment
+    ):
+        raise _descriptor_bad("has a malformed environment list")
+    size = data["packet_bytes"]
+    if type(size) is not int or not 1 <= size <= 64 * 1024 * 1024:
+        raise _descriptor_bad("has a malformed packet size")
+    ids = [
+        data[name]
+        for name in ("base_commit", "basis_commit", "basis_tree", "candidate_commit")
+    ] + [data["candidate_tree"]]
+    if (
+        not all(isinstance(v, str) and _HEX_ID.fullmatch(v) for v in ids)
+        or len({len(v) for v in ids}) != 1
+    ):
+        raise _descriptor_bad("has malformed or mixed object ids")
+    for name in ("package_revision", "packet_sha256"):
+        if not isinstance(data[name], str) or not SHA256.fullmatch(data[name]):
+            raise _descriptor_bad(f"has a malformed {name}")
+    if not isinstance(data["launch_id"], str) or not UUID.fullmatch(data["launch_id"]):
+        raise _descriptor_bad("has a launch id that is not a version 4 UUID")
+    if not isinstance(data["package_id"], str) or not PACKAGE_ID.fullmatch(
+        data["package_id"]
+    ):
+        raise _descriptor_bad("has a malformed package id")
+    if not isinstance(data["checkout_identity"], str) or not _IDENTITY.fullmatch(
+        data["checkout_identity"]
+    ):
+        raise _descriptor_bad("has a malformed checkout identity")
+    if data["track"] != "regular" or data["basis_mode"] not in review.BASES:
+        raise _descriptor_bad("has another track or an unknown basis mode")
+    schema_sha = reviewer["payload_schema_sha256"]
+    if not isinstance(schema_sha, str) or not SHA256.fullmatch(schema_sha):
+        raise _descriptor_bad("has a malformed payload schema digest")
+    return Descriptor(
+        data["launch_id"],
+        data["package_id"],
+        data["package_revision"],
+        data["checkout_identity"],
+        "regular",
+        _plain(data["declared_base"], "declared base"),
+        data["base_commit"],
+        data["basis_mode"],
+        data["basis_commit"],
+        data["basis_tree"],
+        data["candidate_commit"],
+        data["candidate_tree"],
+        data["packet_sha256"],
+        size,
+        Reviewer(
+            _plain(reviewer["route"], "route", 64),
+            _plain(reviewer["client"], "client", 64),
+            _plain(reviewer["client_version"], "client version", 64),
+            _plain(reviewer["model"], "model", 64),
+            _plain(reviewer["effort"], "effort", 64),
+            tuple(arguments),
+            tuple(environment),
+            schema_sha,
+        ),
+    )
+
+
+def parse_descriptor(raw: bytes) -> Descriptor:
+    """A frozen descriptor file: its canonical text and nothing else."""
+    try:
+        text = raw.decode("ascii")
+        data = loads_strict(text)
+    except ValueError as exc:  # UnicodeError included
+        raise _descriptor_bad(f"is not strict ASCII JSON ({exc})") from exc
+    descriptor = descriptor_from(data)
+    if descriptor.text() != text:
+        raise _descriptor_bad("is not in its canonical form")
+    return descriptor
+
+
+@dataclass(frozen=True)
+class Completion:
+    """What the adapter that owned the client process captured when it ended.
+
+    Every field is process-owned evidence: the exit status, the digests and sizes
+    of the exact bytes the process wrote and was given, and the facts of its
+    terminal envelope when there was one. ``kind`` is the decision taken from it
+    (:mod:`omnitient.coordinate`): ``unattributed`` keeps the launch pending,
+    ``runtime_failure`` ends it as failed, and ``completed`` is an attributed
+    successful completion whose payload was then checked.
+    """
+
+    kind: CompletionKind
+    exit_status: int | None
+    signal: int | None
+    stdout_bytes: int
+    stdout_sha256: str
+    stderr_bytes: int
+    stderr_sha256: str
+    delivered_bytes: int
+    delivered_sha256: str
+    session_id: str | None
+    subtype: str | None
+    is_error: bool | None
+    terminal_reason: str | None
+    reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """The structured verdict: the reviewer's status and its items, verbatim.
+
+    An invalid payload is ``inconclusive`` with no items of its own; the raw
+    output it came in is kept as the record's report.
+    """
+
+    status: str
+    findings: tuple[str, ...]
+    verification_limits: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Coordinated:
+    """The coordinated protocol's part of a record (schema version 5)."""
+
+    descriptor: Descriptor
+    # The bundle 'review prepare' wrote, from which the packet was frozen: a
+    # local path, kept in the coordinator's record and not in the descriptor.
+    source_bundle: str
+    process: int | None = None
+    completion: Completion | None = None
+    verdict: Verdict | None = None
+
+
 @dataclass(frozen=True)
 class Record:
     key: RunKey
@@ -554,6 +887,8 @@ class Record:
     # Whether ``bundle`` was captured with the transition to launching. Only a
     # record of version 4 or later can say so; a version 3 record never does.
     bundle_at_launch: bool = False
+    # A run of the coordinated protocol (version 5); ``None`` for protocol 2.
+    coordinated: Coordinated | None = None
 
     @property
     def key_id(self) -> str:
@@ -1104,6 +1439,37 @@ def _fixed(what: str, current: str | None, new: str | None) -> str | None:
     return new
 
 
+PROTOCOL_FENCED = "dispatch.protocol_fenced"
+
+
+def fence(record: Record, coordinated: Coordinated | None) -> None:
+    """Refuse a write by a protocol the record does not belong to.
+
+    A run of the coordinated protocol (schema version 5) is written only by that
+    protocol's commands, which pass its section; every command of dispatch
+    protocol 2 passes none, and a coordinated command never writes a run of
+    protocol 2. Nothing is changed by a refusal (docs/review-coordinate-contract.md
+    section 8).
+    """
+    if record.coordinated is not None and coordinated is None:
+        raise refusal(
+            PROTOCOL_FENCED,
+            f"run {record.run:02d} is a run of the coordinated review protocol "
+            f"(dispatch protocol {COORDINATED_PROTOCOL}, a record of schema version "
+            f"{COORDINATED_SCHEMA_VERSION}), and a command of dispatch protocol "
+            f"{PROTOCOL} does not write it; nothing was changed. Only 'omnitient "
+            "review coordinate' records its launch, its completion or its "
+            "reconciliation",
+        )
+    if record.coordinated is None and coordinated is not None:
+        raise refusal(
+            PROTOCOL_FENCED,
+            f"run {record.run:02d} is a run of dispatch protocol {PROTOCOL}, and "
+            "the coordinated review protocol does not write it; nothing was "
+            "changed",
+        )
+
+
 def advance(
     record: Record,
     state: State,
@@ -1117,12 +1483,16 @@ def advance(
     observation: Observation | None = None,
     bundle: str | None = None,
     basis_tree: str | None = None,
+    coordinated: Coordinated | None = None,
 ) -> Record:
     """The record after one allowed transition other than ``returned``.
 
     ``returned`` is reached only through :func:`returned`, which checks and keeps
-    the report; a run is never recorded as returned without one.
+    the report; a run is never recorded as returned without one. A coordinated
+    run is advanced only with its section (``coordinated``), which replaces the
+    one recorded (:func:`fence`).
     """
+    fence(record, coordinated)
     if state == "returned":
         raise refusal(
             "dispatch.result_required",
@@ -1130,7 +1500,7 @@ def advance(
             "checks the report against the prepared candidate and keeps it; "
             "nothing was changed",
         )
-    return _advance(
+    after = _advance(
         record,
         state,
         at=at,
@@ -1143,6 +1513,7 @@ def advance(
         bundle=bundle,
         basis_tree=basis_tree,
     )
+    return after if coordinated is None else replace(after, coordinated=coordinated)
 
 
 def _advance(
@@ -1317,6 +1688,7 @@ def attach_handle(
     stays active, its baseline is never replaced, and it still blocks a second
     reviewer. A run that already has a handle never gets another one.
     """
+    fence(record, None)
     if record.state != "dispatched" or record.handle is not None:
         raise refusal(
             "dispatch.transition",
@@ -1340,6 +1712,15 @@ def attach_handle(
         reported_model=reported_model,
         reported_effort=reported_effort,
     )
+
+
+def under_r12(result: Result) -> Result:
+    """``result`` as owner decision R12 has every new return recorded.
+
+    For a caller that decides a result before the record is written (the
+    coordinated protocol), so that what it shows is what :func:`returned` keeps.
+    """
+    return _under_r12(result)
 
 
 def _under_r12(result: Result) -> Result:
@@ -1409,6 +1790,7 @@ def returned(
     reported_model: str | None = None,
     reported_effort: str | None = None,
     observation: Observation | None = None,
+    coordinated: Coordinated | None = None,
 ) -> Record:
     """The record after a report came back, with the result of the check.
 
@@ -1423,7 +1805,12 @@ def returned(
     request. ``CHANGED`` keeps its own reason, which its caller gives, and is
     given one if it has none. A result with any reason is ``mismatched``. Records already written are read as they
     were written (:func:`parse_record`), never through here.
+
+    A coordinated run is recorded as returned only with its section
+    (:func:`fence`), which holds the completion evidence and the structured
+    verdict; the same rule R12 applies to its request check.
     """
+    fence(record, coordinated)
     if record.state not in ("dispatched", "ambiguous"):
         raise refusal(
             "dispatch.transition",
@@ -1440,16 +1827,30 @@ def returned(
         reported_effort=reported_effort,
         observation=observation,
     )
-    return replace(done, result=result)
+    return replace(
+        done,
+        result=result,
+        coordinated=coordinated if coordinated is not None else done.coordinated,
+    )
 
 
 def next_step(record: Record | None) -> Step:
-    """What a repeated or resumed action does: it never launches a second run."""
+    """What a repeated or resumed action does: it never launches a second run.
+
+    A coordinated run that may still be active is never waited for: only the
+    adapter that owned its process could record its completion, so once that
+    adapter is gone the run is reconciled on independent evidence, and the model
+    call is never resumed to find out whether it ended.
+    """
     if record is None or record.state == "prepared":
         return "launch"
     if record.state in ("returned", "failed"):
         return "report"
-    if record.state == "dispatched" and record.handle is not None:
+    if (
+        record.state == "dispatched"
+        and record.handle is not None
+        and record.coordinated is None
+    ):
         return "wait"
     return "reconcile"
 
@@ -2548,6 +2949,27 @@ def review_material(request: str) -> list[str]:
     return found.items()
 
 
+def screen_parts(parts: Sequence[tuple[str, str]]) -> list[str]:
+    """Where labelled parts of a reviewer input hold review material.
+
+    The screen of :func:`review_material` (the same marks of an earlier review),
+    applied to every line of every part, for the coordinated packet's package
+    handoff and change evidence. Each part is ``(where, text)``. Evidence and not
+    proof, bounded like the other screen.
+    """
+    found = _Capped("further places that hold review material")
+    for where, text in parts:
+        for number, line in enumerate(text.splitlines(), start=1):
+            for what, pattern in _MATERIAL:
+                hit = pattern.search(line)
+                if hit is not None:
+                    found.add(
+                        f"line {number} of {where} holds {what} "
+                        f"({escape_text(hit.group())[:80]})"
+                    )
+    return found.items()
+
+
 def eligibility_lines(material: Sequence[str], stated: bool) -> list[str]:
     """What the preview says the reviewer can receive, and what supports it."""
     screen = (
@@ -2618,7 +3040,53 @@ def record_dict(record: Record) -> dict[str, Any]:
             )
     if record.version >= LAUNCH_SCHEMA_VERSION:
         data["bundle_at_launch"] = record.bundle_at_launch
+    if record.version >= COORDINATED_SCHEMA_VERSION:
+        data["coordinated"] = (
+            None if record.coordinated is None else coordinated_dict(record.coordinated)
+        )
     return data
+
+
+def completion_dict(done: Completion) -> dict[str, Any]:
+    return {
+        "kind": done.kind,
+        "exit_status": done.exit_status,
+        "signal": done.signal,
+        "stdout_bytes": done.stdout_bytes,
+        "stdout_sha256": done.stdout_sha256,
+        "stderr_bytes": done.stderr_bytes,
+        "stderr_sha256": done.stderr_sha256,
+        "delivered_bytes": done.delivered_bytes,
+        "delivered_sha256": done.delivered_sha256,
+        "session_id": done.session_id,
+        "subtype": done.subtype,
+        "is_error": done.is_error,
+        "terminal_reason": done.terminal_reason,
+        "reasons": list(done.reasons),
+    }
+
+
+def coordinated_dict(section: Coordinated) -> dict[str, Any]:
+    verdict = section.verdict
+    return {
+        "protocol_version": COORDINATED_VERSION,
+        "descriptor": section.descriptor.as_dict(),
+        "descriptor_sha256": section.descriptor.sha256,
+        "source_bundle": section.source_bundle,
+        "process": section.process,
+        "completion": (
+            None if section.completion is None else completion_dict(section.completion)
+        ),
+        "verdict": (
+            None
+            if verdict is None
+            else {
+                "status": verdict.status,
+                "findings": list(verdict.findings),
+                "verification_limits": list(verdict.verification_limits),
+            }
+        ),
+    }
 
 
 def _record_core(record: Record) -> dict[str, Any]:
@@ -2735,6 +3203,7 @@ def parse_record(raw: bytes) -> Record:
             BASELINE_SCHEMA_VERSION,
             BUNDLE_SCHEMA_VERSION,
             LAUNCH_SCHEMA_VERSION,
+            COORDINATED_SCHEMA_VERSION,
         )
     ):
         raise _bad("not a record of the supported schema and version")
@@ -2745,6 +3214,8 @@ def parse_record(raw: bytes) -> Record:
         expected |= {"bundle"}
     if version >= LAUNCH_SCHEMA_VERSION:
         expected |= {"bundle_at_launch"}
+    if version >= COORDINATED_SCHEMA_VERSION:
+        expected |= {"coordinated"}
     if set(data) != expected:
         raise _bad("the record has the wrong fields for its version")
     raw_key = data["key"]
@@ -2884,7 +3355,7 @@ def parse_record(raw: bytes) -> Record:
             raise _bad("a launched run has a baseline, and no other run has one")
         if (state in ENDED and baseline is not None) != (observation is not None):
             raise _bad("a launched run that ended has an observation, no other has")
-    return Record(
+    record = Record(
         key,
         run,
         _text(data, "package", PACKAGE_ID),
@@ -2913,6 +3384,211 @@ def parse_record(raw: bytes) -> Record:
         bundle,
         at_launch,
     )
+    if version >= COORDINATED_SCHEMA_VERSION:
+        return replace(
+            record, coordinated=_parse_coordinated(data["coordinated"], record)
+        )
+    if record.requested.route == HEADLESS.name:
+        raise _bad("a run of the headless route is a record of schema version 5")
+    return record
+
+
+def _runtime_text(value: object, what: str) -> str | None:
+    if value is None:
+        return None
+    if (
+        not isinstance(value, str)
+        or not 1 <= len(value) <= _RUNTIME_TEXT
+        or not value.isprintable()
+    ):
+        raise _bad(f"the completion's {what} is malformed")
+    return value
+
+
+def _count(value: object, what: str) -> int:
+    if type(value) is not int or value < 0:
+        raise _bad(f"the completion's {what} is malformed")
+    return value
+
+
+def _items(value: object, what: str) -> tuple[str, ...]:
+    items = _strings(value, what)
+    for item in items:
+        try:
+            item.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise _bad(f"{what} hold a character that is not text") from exc
+    return items
+
+
+def _parse_completion(raw: object) -> Completion:
+    names = {
+        "kind", "exit_status", "signal", "stdout_bytes", "stdout_sha256",
+        "stderr_bytes", "stderr_sha256", "delivered_bytes", "delivered_sha256",
+        "session_id", "subtype", "is_error", "terminal_reason", "reasons",
+    }  # fmt: skip
+    if not isinstance(raw, dict) or set(raw) != names:
+        raise _bad("the completion has the wrong fields")
+    if raw["kind"] not in COMPLETION_KINDS:
+        raise _bad("the completion's kind is unknown")
+    for name in ("exit_status", "signal"):
+        if raw[name] is not None and type(raw[name]) is not int:
+            raise _bad(f"the completion's {name} is malformed")
+    if raw["is_error"] is not None and type(raw["is_error"]) is not bool:
+        raise _bad("the completion's is_error is malformed")
+    reasons = _strings(raw["reasons"], "the completion's reasons")
+    if len(reasons) > _MAX_REASONS or any(
+        not 1 <= len(r) <= _REASON_TEXT or not r.isprintable() for r in reasons
+    ):
+        raise _bad("the completion's reasons are malformed")
+    return Completion(
+        raw["kind"],
+        raw["exit_status"],
+        raw["signal"],
+        _count(raw["stdout_bytes"], "stdout size"),
+        _text(raw, "stdout_sha256", SHA256),
+        _count(raw["stderr_bytes"], "stderr size"),
+        _text(raw, "stderr_sha256", SHA256),
+        _count(raw["delivered_bytes"], "delivered size"),
+        _text(raw, "delivered_sha256", SHA256),
+        _runtime_text(raw["session_id"], "session id"),
+        _runtime_text(raw["subtype"], "subtype"),
+        raw["is_error"],
+        _runtime_text(raw["terminal_reason"], "terminal reason"),
+        reasons,
+    )
+
+
+def _parse_coordinated(raw: object, record: Record) -> Coordinated:
+    """The coordinated section of a version 5 record, checked against the record.
+
+    The descriptor must be the one the record's key, comparison and handle name;
+    the completion and the verdict must agree with the state, so a hand-edited
+    record that claims a verdict without an attributed completion is refused.
+    """
+    names = {
+        "protocol_version", "descriptor", "descriptor_sha256", "source_bundle",
+        "process", "completion", "verdict",
+    }  # fmt: skip
+    if not isinstance(raw, dict) or set(raw) != names:
+        raise _bad("the coordinated section has the wrong fields")
+    if type(raw["protocol_version"]) is not int or (
+        raw["protocol_version"] != COORDINATED_VERSION
+    ):
+        raise _bad("the coordinated section is of an unsupported version")
+    try:
+        descriptor = descriptor_from(raw["descriptor"])
+    except OmnitientError as exc:
+        raise _bad("; ".join(d.message for d in exc.diagnostics)) from exc
+    if _text(raw, "descriptor_sha256", SHA256) != descriptor.sha256:
+        raise _bad("the descriptor does not match its digest")
+    key = record.key
+    if (
+        descriptor.package_revision,
+        descriptor.base_commit,
+        descriptor.candidate_commit,
+        descriptor.candidate_tree,
+        descriptor.packet_sha256,
+        descriptor.basis_mode,
+        descriptor.basis_commit,
+        descriptor.basis_tree,
+        descriptor.package_id,
+        descriptor.launch_id,
+    ) != (
+        key.package_revision,
+        key.base_commit,
+        key.candidate_commit,
+        key.candidate_tree,
+        key.request_sha256,
+        record.basis,
+        record.basis_commit,
+        record.basis_tree,
+        record.package_id,
+        record.handle,
+    ):
+        raise _bad(
+            "the descriptor is not the one this run's key, comparison and handle name"
+        )
+    if (
+        record.requested.route != HEADLESS.name
+        or record.baseline is None
+        or not record.bundle_at_launch
+        or record.state == "prepared"
+    ):
+        raise _bad("a coordinated run is a launched run of the headless route")
+    source = raw["source_bundle"]
+    if (
+        not isinstance(source, str)
+        or not source.startswith("/")
+        or len(source) > 4096
+        or not source.isprintable()
+    ):
+        raise _bad("the source bundle is not an absolute path")
+    process = raw["process"]
+    if process is not None and (type(process) is not int or process <= 0):
+        raise _bad("the process id is malformed")
+    completion = (
+        None if raw["completion"] is None else _parse_completion(raw["completion"])
+    )
+    kind = None if completion is None else completion.kind
+    allowed: Mapping[State, tuple[str | None, ...]] = {
+        "launching": (None,),
+        "dispatched": (None,),
+        "ambiguous": (None, "unattributed"),
+        "failed": (None, "unattributed", "runtime_failure"),
+        "returned": ("completed",),
+    }
+    if kind not in allowed.get(record.state, ()):
+        raise _bad(
+            f"a completion of kind {kind} does not belong to a {record.state} run"
+        )
+    verdict = None
+    raw_verdict = raw["verdict"]
+    if raw_verdict is not None:
+        if (
+            not isinstance(raw_verdict, dict)
+            or set(raw_verdict) != {"status", "findings", "verification_limits"}
+            or raw_verdict["status"] not in STATUSES
+        ):
+            raise _bad("the verdict is malformed")
+        verdict = Verdict(
+            raw_verdict["status"],
+            _items(raw_verdict["findings"], "the findings"),
+            _items(raw_verdict["verification_limits"], "the verification limits"),
+        )
+        if len(_canonical_text(coordinated_payload_items(verdict))) > MAX_PAYLOAD_BYTES:
+            raise _bad("the verdict is larger than a payload may be")
+    result = record.result
+    if (record.state == "returned") != (verdict is not None):
+        raise _bad("a coordinated run has a verdict exactly when it returned")
+    if (
+        verdict is not None
+        and result is not None
+        and result.outcome == "mismatched"
+        and (
+            verdict.status != "inconclusive"
+            or verdict.findings
+            or verdict.verification_limits
+        )
+    ):
+        raise _bad("an inconclusive result keeps no items of its own")
+    return Coordinated(descriptor, source, process, completion, verdict)
+
+
+def coordinated_payload_items(verdict: Verdict) -> dict[str, Any]:
+    """The part of a payload a verdict keeps, for its size bound."""
+    return {
+        "status": verdict.status,
+        "findings": list(verdict.findings),
+        "verification_limits": list(verdict.verification_limits),
+    }
+
+
+def _canonical_text(data: object) -> bytes:
+    """Canonical JSON in UTF-8, as a payload's size is measured."""
+    return json.dumps(
+        data, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
 
 
 def _snapshot(raw: object, what: str) -> Snapshot:
@@ -3258,8 +3934,140 @@ def bundle_source_text(record: Record) -> str:
     )
 
 
+COORDINATED_RECONCILE = (
+    "this coordinated launch may still be active, and only the adapter that owned "
+    "its process could record its completion: if that adapter is no longer "
+    "running, the run stays pending and blocks a second reviewer until it is "
+    "reconciled on independent evidence of this launch's session id ('omnitient "
+    "review coordinate reconcile'); the model call is never resumed to find out "
+    "whether it ended, and only the owner's explicit choice starts a new run"
+)
+
+
+def status_text(status: str) -> str:
+    """A payload status as the owner reads it (``changes_required`` as words)."""
+    return status.replace("_", " ").upper()
+
+
+def completion_lines(done: Completion) -> list[str]:
+    """The process-owned evidence of how a coordinated launch ended."""
+    ended = (
+        f"exit status {done.exit_status}"
+        if done.exit_status is not None
+        else (
+            f"ended by signal {done.signal}"
+            if done.signal is not None
+            else "no exit status"
+        )
+    )
+    envelope = {
+        "unattributed": "NOT ATTRIBUTED to this launch, so the launch stays pending",
+        "runtime_failure": (
+            "attributed to this launch (its session id), and a runtime failure"
+        ),
+        "completed": (
+            "attributed to this launch (its session id), and a successful completion"
+        ),
+    }[done.kind]
+    facts = ", ".join(
+        f"{name} {value}"
+        for name, value in (
+            ("session_id", done.session_id),
+            ("subtype", done.subtype),
+            ("is_error", None if done.is_error is None else str(done.is_error).lower()),
+            ("terminal_reason", done.terminal_reason),
+        )
+        if value is not None
+    )
+    lines = [
+        "  completion evidence (captured by the adapter that owned the process):",
+        f"    process: {ended}",
+        (
+            f"    standard output: {done.stdout_bytes} bytes, sha-256 "
+            f"{done.stdout_sha256}"
+        ),
+        (
+            f"    standard error: {done.stderr_bytes} bytes, sha-256 "
+            f"{done.stderr_sha256}"
+        ),
+        (
+            f"    standard input delivered: {done.delivered_bytes} bytes, sha-256 "
+            f"{done.delivered_sha256}"
+        ),
+        f"    terminal envelope: {envelope}" + (f" ({facts})" if facts else ""),
+    ]
+    lines += [f"      {reason}" for reason in done.reasons]
+    return lines
+
+
+def coordinated_lines(record: Record) -> list[str]:
+    """The coordinated part of a run: descriptor, completion and structured verdict.
+
+    The coordinator's observation of the checkout is shown before this and apart
+    from it, and the reviewer's items are quoted verbatim as data: their text,
+    Markdown, quotations or example verdicts included, never changes the status.
+    """
+    section = record.coordinated
+    if section is None:
+        return []
+    d = section.descriptor
+    lines = [
+        (
+            f"  coordinated review protocol {COORDINATED_VERSION} (dispatch protocol "
+            f"{COORDINATED_PROTOCOL}): launch descriptor sha-256 {d.sha256}"
+        ),
+        (
+            f"    launch id (the preassigned session id): {d.launch_id}; packet "
+            f"sha-256 {d.packet_sha256}, {d.packet_bytes} bytes"
+        ),
+        (
+            f"    reviewer: {d.reviewer.client} {d.reviewer.client_version}, model "
+            f"{d.reviewer.model}, effort {d.reviewer.effort}, route {d.reviewer.route}"
+        ),
+        f"    packet frozen from the bundle: {section.source_bundle}",
+        (
+            "    process: "
+            + (
+                f"{section.process}, started by the adapter in its own process group"
+                if section.process is not None
+                else "no start recorded"
+            )
+        ),
+    ]
+    if section.completion is not None:
+        lines += completion_lines(section.completion)
+    verdict = section.verdict
+    if verdict is not None:
+        if verdict.status == "inconclusive" and (
+            record.result is not None and record.result.outcome == "mismatched"
+        ):
+            lines.append(
+                "  structured verdict: INCONCLUSIVE (terminal): the attributed "
+                "completion did not establish a verdict for the reasons below; the "
+                "raw output is kept as returned"
+            )
+        else:
+            lines.append(
+                f"  structured verdict: {status_text(verdict.status)} (the payload's "
+                "status field, validated against the launch descriptor; nothing is "
+                "taken from prose)"
+            )
+        lines.append("  findings, verbatim in the reviewer's order (data):")
+        lines += [
+            f"    {n}. | {item}" for n, item in enumerate(verdict.findings, start=1)
+        ] or ["    none"]
+        lines.append("  verification limits, verbatim in the reviewer's order (data):")
+        lines += [
+            f"    {n}. | {item}"
+            for n, item in enumerate(verdict.verification_limits, start=1)
+        ] or ["    none"]
+    return lines
+
+
 def run_lines(record: Record) -> list[str]:
     """One recorded run, for reading, with the three kinds of fact apart."""
+    if record.coordinated is not None:
+        return _coordinated_run_lines(record)
     reported = record.reported
     models = ", ".join(record.selectable.models) or "none"
     efforts = ", ".join(record.selectable.efforts) or "none"
@@ -3293,6 +4101,40 @@ def run_lines(record: Record) -> list[str]:
         lines.append(f"  report sha-256: {r.report_sha256}")
         lines.append(f"  approved request, read again at the return: {r.request}")
     lines.append(f"  next: {STEP_TEXT[next_step(record)]}")
+    return lines
+
+
+def _coordinated_run_lines(record: Record) -> list[str]:
+    """A coordinated run: the observation first, then the completion and verdict."""
+    reported = record.reported
+    lines = [
+        f"run {record.run:02d}: state {record.state}, handle {record.handle or 'none'}",
+        (
+            f"  requested: route {record.requested.route}, "
+            f"model {record.requested.model}, effort {record.requested.effort}"
+        ),
+        (
+            "  runtime reported: model "
+            f"{reported.model or NOT_REPORTED} (as the envelope's modelUsage names "
+            f"it), effort {reported.effort or NOT_REPORTED}"
+        ),
+    ]
+    lines += [
+        f"  {e.at} {e.state}{': ' + e.note if e.note else ''}" for e in record.history
+    ]
+    lines += observation_lines(record)
+    lines += coordinated_lines(record)
+    if record.result is not None:
+        r = record.result
+        if r.outcome == "mismatched":
+            lines.append("  reasons the verdict is not established:")
+            lines += [f"    {reason}" for reason in r.reasons]
+        lines.append(f"  raw output sha-256 (as kept): {r.report_sha256}")
+        lines.append(f"  packet delivery check: {r.request}")
+    step = next_step(record)
+    lines.append(
+        f"  next: {COORDINATED_RECONCILE if step == 'reconcile' else STEP_TEXT[step]}"
+    )
     return lines
 
 

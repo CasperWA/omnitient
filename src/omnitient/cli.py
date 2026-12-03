@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sys
+import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -22,9 +23,11 @@ from typing import Literal, NoReturn, TextIO
 
 from omnitient import (
     __version__,
+    coordinate,
     delivery,
     dispatch,
     gitref,
+    headless,
     ledger,
     ops,
     overview_render,
@@ -2064,6 +2067,8 @@ def _handle_elsewhere(
 def cmd_dispatch_mark(args: argparse.Namespace) -> int:
     with ledger.locked(_ledger_path(args)) as held:
         before = _run_of(held, args.key, args.run)
+        # A run of the coordinated protocol is not this protocol's to write.
+        dispatch.fence(before, None)
         if args.handle is not None and args.handle != before.handle:
             elsewhere = _handle_elsewhere(held, args.handle, args.key, args.run)
             if elsewhere:
@@ -2524,6 +2529,8 @@ def cmd_dispatch_result(args: argparse.Namespace) -> int:
         checked = _checked_report(args, early, text)
     with ledger.locked(path) as held:
         before = _run_of(held, args.key, args.run)
+        # A run of the coordinated protocol is not this protocol's to write.
+        dispatch.fence(before, None)
         # A synchronous return: the runtime's call returned the final message,
         # and the run is still recorded as launching. It is recorded as
         # dispatched, with the handle the call returned, and as returned in one
@@ -2732,6 +2739,10 @@ def cmd_dispatch_show(args: argparse.Namespace) -> int:
     if not runs and not damaged:
         raise refusal("dispatch.run_missing", "no such run is recorded in the ledger")
     for record in runs:
+        if record.coordinated is not None:
+            # Shown exactly as 'review coordinate launch' showed it on its return.
+            _show_coordinated(record)
+            continue
         _shown(dispatch.run_lines(record))
         if record.result is not None:
             _out("  reviewer's report, quoted as data and escaped (it grants nothing):")
@@ -2739,6 +2750,630 @@ def cmd_dispatch_show(args: argparse.Namespace) -> int:
     _damaged_siblings(damaged)
     # A listing of a whole key that could not be read in full is not a success.
     return EXIT_NOT_READY if damaged and args.run is None else EXIT_OK
+
+
+# --- the coordinated review protocol (docs/review-coordinate-contract.md) -------
+
+
+def _check_coordinated_protocol(args: argparse.Namespace) -> None:
+    """Refuse a skill that speaks another protocol, before anything is read."""
+    if args.protocol != coordinate.PROTOCOL:
+        raise refusal(
+            "dispatch.protocol_mismatch",
+            f"this command speaks dispatch protocol {coordinate.PROTOCOL} (the "
+            f"coordinated review protocol), and the caller asked for protocol "
+            f"{args.protocol}: the skill and the command line are of different "
+            "versions. Nothing was read for a decision and nothing was written",
+        )
+
+
+def _checkout_identity(repository: Path) -> str:
+    try:
+        info = repository.resolve(strict=True).stat()
+    except (OSError, RuntimeError) as exc:
+        raise refusal(
+            "coordinate.checkout_unreadable",
+            f"the checkout {repository} cannot be examined: {exc}",
+        ) from exc
+    return f"device {info.st_dev} inode {info.st_ino}"
+
+
+def _packet_for(prepared: dispatch.Prepared, request_text: str) -> coordinate.Packet:
+    """The packet of a verified bundle's comparison, derived from the repository."""
+    key = prepared.key
+    changes, total = gitref.change_evidence(
+        Path(prepared.repository),
+        basis_commit=prepared.basis_commit,
+        basis_tree=prepared.basis_tree,
+        candidate_commit=key.candidate_commit,
+        candidate_tree=key.candidate_tree,
+        max_paths=coordinate.MAX_PATHS,
+        max_blob_bytes=coordinate.DELIVERY_BUDGET_BYTES,
+    )
+    return coordinate.build_packet(
+        package_id=prepared.package_id,
+        key=key,
+        basis=prepared.basis,
+        basis_commit=prepared.basis_commit,
+        basis_tree=prepared.basis_tree,
+        handoff=coordinate.handoff_of(request_text, key.candidate_commit),
+        changes=changes,
+        total_paths=total,
+        delivery_budget=coordinate.DELIVERY_BUDGET_BYTES,
+        context_budget=coordinate.CONTEXT_BUDGET_TOKENS,
+    )
+
+
+def _outside(path: Path, repository: Path, what: str) -> Path:
+    resolved = path.resolve()
+    root = repository.resolve()
+    if resolved == root or root in resolved.parents:
+        raise refusal(
+            "coordinate.inside_repository",
+            f"the {what} lies inside the repository under review; it must be "
+            "outside the checkout",
+        )
+    return resolved
+
+
+def _write_launch(out: Path, files: Mapping[str, bytes]) -> None:
+    """A new private directory holding exactly these files, each flushed."""
+    try:
+        out.mkdir(mode=0o700)
+    except FileExistsError as exc:
+        raise refusal(
+            "coordinate.launch_exists",
+            f"{out} already exists; a frozen launch is written to a new directory",
+        ) from exc
+    except OSError as exc:
+        raise refusal(
+            "coordinate.launch_unwritable", f"cannot create {out}: {exc}"
+        ) from exc
+    for name, data in files.items():
+        fd = os.open(
+            out / name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+        )
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+
+def _read_launch_file(launch: Path, name: str, limit: int) -> bytes:
+    try:
+        data = read_regular(launch / name, limit)
+    except (OSError, NotRegularFileError) as exc:
+        raise refusal(
+            "coordinate.launch_unreadable",
+            f"{name} of the frozen launch {launch} cannot be read: {exc}",
+        ) from exc
+    if len(data) > limit:
+        raise refusal("coordinate.launch_unreadable", f"{name} is too large")
+    return data
+
+
+@dataclass(frozen=True)
+class _Frozen:
+    """A frozen launch, read back and checked again against everything it names."""
+
+    launch: Path
+    descriptor: dispatch.Descriptor
+    coordinator: coordinate.CoordinatorFile
+    packet: bytes
+    prepared: dispatch.Prepared  # keyed by the packet, as the record is
+    again: coordinate.Packet | None
+    client: Path
+    inputs: coordinate.ClientInputs | None
+    problems: list[str]
+
+
+def _frozen(launch_arg: Path) -> _Frozen:
+    """The frozen launch, and every reason it may not be launched now.
+
+    The descriptor, the packet and the coordinator file must agree; the bundle
+    must still verify and name the same comparison; the packet derived again
+    from the repository must be the frozen bytes; the checkout must be the
+    directory the descriptor names; and the client must be the same program at
+    the qualified version, with no unbounded input source.
+    """
+    launch = launch_arg.resolve()
+    descriptor = dispatch.parse_descriptor(
+        _read_launch_file(launch, coordinate.DESCRIPTOR_FILE, 65_536)
+    )
+    coordinator = coordinate.parse_coordinator(
+        _read_launch_file(launch, coordinate.COORDINATOR_FILE, 65_536)
+    )
+    packet = _read_launch_file(
+        launch, coordinate.PACKET_FILE, coordinate.DELIVERY_BUDGET_BYTES + 1
+    )
+    problems: list[str] = []
+    if coordinator.descriptor_sha256 != descriptor.sha256:
+        problems.append(
+            "the descriptor is not the one this launch was frozen with (its digest "
+            "changed): freeze a new launch"
+        )
+    if (
+        len(packet) != descriptor.packet_bytes
+        or sha256_hex(packet) != descriptor.packet_sha256
+    ):
+        problems.append(
+            "the frozen packet changed after it was frozen (its bytes are not the "
+            "ones the descriptor names): freeze a new launch"
+        )
+    prepared, _, request_text = _verified_bundle(Path(coordinator.source_bundle))
+    key = coordinate.key_of(descriptor)
+    if (
+        prepared.key.package_revision,
+        prepared.key.base_commit,
+        prepared.key.candidate_commit,
+        prepared.key.candidate_tree,
+        prepared.basis,
+        prepared.basis_commit,
+        prepared.basis_tree,
+        prepared.package_id,
+        prepared.repository,
+    ) != (
+        key.package_revision,
+        key.base_commit,
+        key.candidate_commit,
+        key.candidate_tree,
+        descriptor.basis_mode,
+        descriptor.basis_commit,
+        descriptor.basis_tree,
+        descriptor.package_id,
+        coordinator.repository,
+    ):
+        problems.append(
+            "the bundle the packet was frozen from no longer names the comparison "
+            "the descriptor names: freeze a new launch"
+        )
+    repository = Path(prepared.repository)
+    if _checkout_identity(repository) != descriptor.checkout_identity:
+        problems.append(
+            f"the checkout {repository} is not the directory the descriptor names "
+            f"({descriptor.checkout_identity}): it was moved or replaced; freeze a "
+            "new launch"
+        )
+    again: coordinate.Packet | None = None
+    try:
+        again = _packet_for(prepared, request_text)
+    except OmnitientError as exc:
+        problems.append(
+            "the packet cannot be derived again from the repository: "
+            + "; ".join(d.message for d in exc.diagnostics)
+        )
+    else:
+        problems += list(again.problems)
+        if again.data != packet:
+            problems.append(
+                "the packet derived again from the bundle and the repository is not "
+                "the frozen packet: freeze a new launch"
+            )
+    client = headless.resolve_client(Path(coordinator.client), repository)
+    inputs: coordinate.ClientInputs | None = None
+    if str(client) != coordinator.client:
+        problems.append(
+            f"the client program is now {client}, not {coordinator.client}: freeze "
+            "a new launch"
+        )
+    else:
+        inputs = headless.client_inputs(client)
+        problems += coordinate.client_problems(inputs, descriptor)
+    keyed = dispatch.Prepared(
+        key,
+        descriptor.package_id,
+        descriptor.basis_mode,
+        descriptor.basis_commit,
+        descriptor.basis_tree,
+        prepared.repository,
+        prepared.known_ids,
+    )
+    return _Frozen(
+        launch, descriptor, coordinator, packet, keyed, again, client, inputs, problems
+    )
+
+
+def cmd_coordinate_freeze(args: argparse.Namespace) -> int:
+    _check_coordinated_protocol(args)
+    prepared, _, request_text = _verified_bundle(args.bundle)
+    repository = Path(prepared.repository)
+    packet = _packet_for(prepared, request_text)
+    client = headless.resolve_client(args.client, repository)
+    inputs = headless.client_inputs(client)
+    problems = list(packet.problems) + coordinate.client_problems(inputs, None)
+    base = coordinate.declared_base(request_text, prepared.key.base_commit)
+    if base is None:
+        problems.append(
+            "the request's generated header does not state the base as it was given"
+        )
+    key = prepared.key
+    _shown(
+        [
+            "omnitient review coordinate: freeze",
+            f"package: {prepared.package_id}",
+            f"package revision (content digest, not a Git identity): {key.package_revision}",
+            f"base commit: {key.base_commit}",
+            f"candidate commit: {key.candidate_commit}",
+            f"candidate tree: {key.candidate_tree}",
+            (
+                f"comparison basis: {prepared.basis}: commit {prepared.basis_commit}, "
+                f"tree {prepared.basis_tree}"
+            ),
+            *coordinate.coverage_lines(packet),
+            *coordinate.client_input_lines(inputs, None),
+        ]
+    )
+    if problems:
+        _shown(f"launch withheld: {reason}" for reason in problems)
+        _out("nothing was frozen, nothing was written and nothing was launched")
+        return EXIT_NOT_READY
+    out = _outside(args.out, repository, "launch directory")
+    descriptor = coordinate.make_descriptor(
+        launch_id=str(uuid.uuid4()),
+        package_id=prepared.package_id,
+        key=key,
+        basis=prepared.basis,
+        basis_commit=prepared.basis_commit,
+        basis_tree=prepared.basis_tree,
+        checkout_identity=_checkout_identity(repository),
+        base_declared=base or "",
+        packet=packet,
+        client_version=inputs.version or "",
+    )
+    record = coordinate.CoordinatorFile(
+        descriptor.sha256,
+        str(args.bundle.resolve()),
+        prepared.repository,
+        str(client),
+    )
+    _write_launch(
+        out,
+        {
+            coordinate.PACKET_FILE: packet.data,
+            coordinate.DESCRIPTOR_FILE: descriptor.text().encode("ascii"),
+            coordinate.COORDINATOR_FILE: record.text().encode("utf-8"),
+        },
+    )
+    _shown(
+        [
+            f"frozen in: {out}",
+            f"packet sha-256: {packet.sha256} ({len(packet.data)} bytes)",
+            f"launch descriptor sha-256: {descriptor.sha256}",
+            f"launch id (the single-use session id): {descriptor.launch_id}",
+            "nothing was launched and no ledger was written",
+            (
+                "next: 'omnitient review coordinate preview' with this launch "
+                "directory, then the owner's confirmation"
+            ),
+        ]
+    )
+    return EXIT_OK
+
+
+@dataclass(frozen=True)
+class _CoordinatedLedger:
+    path: Path
+    identity: str
+    runs: list[dispatch.Record]
+    everything: list[dispatch.Record]
+    unreadable: list[str]
+
+
+def _coordinated_ledger(frozen: _Frozen, ledger_arg: Path) -> _CoordinatedLedger:
+    path = _dispatch_ledger(ledger_arg, frozen.prepared)
+    identity = ledger.identity(path)
+    everything, unreadable = ledger.read_all(path)
+    runs = sorted(
+        (r for r in everything if r.key_id == frozen.prepared.key.key_id),
+        key=lambda r: r.run,
+    )
+    return _CoordinatedLedger(path, identity, runs, everything, unreadable)
+
+
+def _coordinated_blockers(
+    frozen: _Frozen,
+    runs: Sequence[dispatch.Record],
+    everything: Sequence[dispatch.Record],
+    unreadable: Sequence[str],
+) -> list[str]:
+    """Why no launch may follow, from the whole ledger."""
+    found = _ledger_blockers(dispatch.siblings(everything, frozen.prepared), unreadable)
+    if _active_here(runs):
+        found.append(_active_here_text(_active_here(runs)))
+    used = coordinate.handle_users(everything, frozen.descriptor.launch_id)
+    if used:
+        found.append(
+            f"the launch id {frozen.descriptor.launch_id} is single-use and is "
+            "already recorded ("
+            + "; ".join(f"run {r.run:02d} under dispatch key {r.key_id}" for r in used)
+            + "): this frozen launch, or a copy of it, was launched before. Freeze "
+            "a new one"
+        )
+    return found
+
+
+def _coordinated_token(
+    frozen: _Frozen,
+    path: Path,
+    runs: Sequence[dispatch.Record],
+    everything: Sequence[dispatch.Record],
+    identity: str,
+) -> str:
+    return coordinate.token(
+        frozen.descriptor,
+        str(frozen.client),
+        runs,
+        dispatch.history_elsewhere(everything, frozen.prepared),
+        str(path),
+        identity,
+        len(runs) + 1,
+    )
+
+
+def cmd_coordinate_preview(args: argparse.Namespace) -> int:
+    _check_coordinated_protocol(args)
+    frozen = _frozen(args.launch)
+    held = _coordinated_ledger(frozen, args.ledger)
+    _shown(
+        coordinate.preview_lines(
+            frozen.descriptor, str(frozen.client), str(frozen.launch), str(held.path)
+        )
+    )
+    if frozen.again is not None:
+        _shown(coordinate.coverage_lines(frozen.again))
+    if frozen.inputs is not None:
+        _shown(coordinate.client_input_lines(frozen.inputs, frozen.descriptor))
+    _shown(
+        [
+            (
+                f"dispatch protocol: {coordinate.PROTOCOL} (the coordinated review "
+                "protocol; checked again by 'launch', and a confirmation of another "
+                "version is not accepted)"
+            ),
+            f"ledger identity: {held.identity}",
+        ]
+    )
+    empty = not held.everything and not held.unreadable
+    if empty:
+        _shown([dispatch.LEDGER_CONTINUITY])
+    problems = list(frozen.problems)
+    if args.ledger_identity != held.identity:
+        problems.append(
+            "the ledger directory is not the one recovery read (recovery: "
+            f"{args.ledger_identity}; now: {held.identity}): run 'omnitient review "
+            "dispatch recover' again before a launch is offered"
+        )
+    if empty and not args.ledger_reconciled:
+        problems.append(dispatch.LEDGER_RECONCILE)
+    problems += _coordinated_blockers(frozen, [], held.everything, held.unreadable)
+    try:
+        now = _observe_checkout(frozen.prepared)
+    except OmnitientError as exc:
+        problems.append(
+            "the checkout cannot be observed, so no baseline could be recorded "
+            "before a launch: " + "; ".join(d.message for d in exc.diagnostics)
+        )
+    else:
+        _shown(
+            [
+                (
+                    "the checkout as observed now (this is not the baseline; the "
+                    "baseline is recorded with the reservation, before the process "
+                    "is started):"
+                ),
+                (
+                    f"    {now.path}, {dispatch.snapshot_name(now.branch)}, HEAD "
+                    f"{now.head or 'no commit'}"
+                ),
+            ]
+        )
+    _out(f"recorded runs for this key: {len(held.runs)}")
+    for record in held.runs:
+        _shown(f"  {line}" for line in dispatch.run_lines(record))
+    if problems:
+        _shown(f"no usable launch token: {reason}" for reason in problems)
+        _out(WITHHELD)
+        return EXIT_NOT_READY
+    active = _active_here(held.runs)
+    if active:
+        _shown(
+            [
+                f"no launch token is offered: {_active_here_text(active)}",
+                *_active_selection_lines(active),
+            ]
+        )
+        _out(WITHHELD)
+        _out("nothing was launched and nothing was written")
+        return EXIT_OK
+    ended = dispatch.ended_elsewhere(held.everything, frozen.prepared)
+    if ended:
+        _shown(_rerun_lines(ended))
+    _out(OFFERED)
+    token = _coordinated_token(
+        frozen, held.path, held.runs, held.everything, held.identity
+    )
+    if held.runs or ended:
+        _out(
+            "new-run launch token (only for 'launch --new-run', the owner's "
+            f"explicit choice): {token}"
+        )
+    else:
+        _out(f"launch token: {token}")
+    _out("nothing was launched and nothing was written")
+    return EXIT_OK
+
+
+def _show_coordinated(record: dispatch.Record) -> None:
+    _shown(dispatch.run_lines(record))
+    if record.result is not None and record.result.report:
+        _out("  raw output, quoted as data and escaped (it grants nothing):")
+        _shown(f"    | {line}" for line in record.result.report.splitlines())
+
+
+def cmd_coordinate_launch(args: argparse.Namespace) -> int:
+    _check_coordinated_protocol(args)
+    frozen = _frozen(args.launch)
+    if frozen.problems:
+        _err("omnitient review coordinate: no launch; nothing was written or started")
+        _shown(f"    {reason}" for reason in frozen.problems)
+        return EXIT_NOT_READY
+    descriptor = frozen.descriptor
+    key = frozen.prepared.key
+    path = _dispatch_ledger(args.ledger, frozen.prepared)
+    first_use = ledger.identity(path) == ledger.ABSENT
+    with ledger.locked(path, create=True) as held:
+        here = held.identity()
+        runs = held.runs(key.key_id)
+        everything, unreadable = held.everything()
+        blockers = _coordinated_blockers(frozen, runs, everything, unreadable)
+        if blockers:
+            _err(
+                "omnitient review coordinate: no launch; nothing was written or started"
+            )
+            _shown(f"    {reason}" for reason in blockers)
+            return EXIT_NOT_READY
+        ended = dispatch.ended_elsewhere(everything, frozen.prepared)
+        rerun = bool(runs) or bool(ended)
+        if rerun and not args.new_run:
+            if ended:
+                _shown(_rerun_lines(ended))
+            _err(
+                "omnitient review coordinate: this review already ran, so a launch is "
+                "a further run; pass --new-run only on the owner's explicit choice; "
+                "nothing was written or started"
+            )
+            return EXIT_NOT_READY
+        if args.new_run and not rerun:
+            _err(
+                "omnitient review coordinate: error: --new-run asks for a run after "
+                "an earlier one, and none is recorded"
+            )
+            return EXIT_USAGE
+        accepted = {_coordinated_token(frozen, path, runs, everything, here)}
+        if first_use and not everything and not unreadable:
+            accepted.add(
+                _coordinated_token(frozen, path, runs, everything, ledger.ABSENT)
+            )
+        if args.expect_token not in accepted:
+            raise refusal(
+                "dispatch.changed",
+                "what the owner confirmed (the descriptor, the packet, the client, "
+                "the ledger directory, or the runs recorded for this review) is not "
+                "what would be launched; nothing was written or started. Show a new "
+                "preview",
+            )
+        baseline = _observe_checkout(frozen.prepared)
+        record = coordinate.reserve(
+            descriptor=descriptor,
+            source_bundle=frozen.coordinator.source_bundle,
+            launch_dir=str(frozen.launch),
+            run=len(runs) + 1,
+            at=ops.timestamp(_now()),
+            established=here,
+            baseline=baseline,
+        )
+        held.create(record)
+    _out("omnitient review coordinate: launch reserved before the process is started")
+    _out(f"dispatch key: {record.key_id}")
+    _out(f"run: {record.run}")
+    _shown(
+        [f"launch id (session id): {descriptor.launch_id}", f"ledger identity: {here}"]
+    )
+    notes: list[str] = []
+
+    def on_started(pid: int) -> None:
+        try:
+            with ledger.locked(path) as start_held:
+                current = start_held.run(key.key_id, record.run)
+                if start_held.identity() == here and current.state == "launching":
+                    start_held.replace(
+                        current,
+                        coordinate.started(current, pid, ops.timestamp(_now())),
+                    )
+        except OmnitientError as exc:
+            notes.append(
+                "the start of the process was not recorded ("
+                + "; ".join(d.message for d in exc.diagnostics)
+                + "); the run stays reserved as launching"
+            )
+
+    evidence = headless.run_client(
+        coordinate.arguments(str(frozen.client), descriptor),
+        packet=frozen.packet,
+        expected_sha256=descriptor.packet_sha256,
+        on_started=on_started,
+    )
+    _shown(notes)
+    decision = coordinate.decide(descriptor, evidence)
+    try:
+        with ledger.locked(path) as held:
+            before = held.run(key.key_id, record.run)
+            if held.identity() != here:
+                raise refusal(
+                    "dispatch.changed",
+                    f"the ledger directory at {path} is now {held.identity()}, not "
+                    f"the directory {here} the launch was reserved in",
+                )
+            if (
+                before.coordinated is None
+                or before.coordinated.descriptor != descriptor
+                or before.handle != descriptor.launch_id
+            ):
+                raise refusal(
+                    "dispatch.changed",
+                    f"run {record.run:02d} is no longer the reserved launch",
+                )
+            observation = (
+                None if decision.kind == "unattributed" else _observation_after(before)
+            )
+            after = coordinate.finalize(
+                before, decision, at=ops.timestamp(_now()), observation=observation
+            )
+            if after != before:
+                held.replace(before, after)
+    except OmnitientError as exc:
+        _err(
+            "omnitient review coordinate: the process ended and its evidence was NOT "
+            "recorded; the run stays pending in the ledger it was reserved in"
+        )
+        _shown(f"    {d.message}" for d in exc.diagnostics)
+        _shown(
+            [
+                *dispatch.completion_lines(decision.completion),
+                (
+                    "    keep this output: it is the only record of the process's "
+                    "end, and reconciliation needs evidence of this launch"
+                ),
+            ]
+        )
+        return EXIT_REFUSED
+    _out(f"omnitient review coordinate: run {after.run:02d} is now {after.state}")
+    _show_coordinated(after)
+    matched = after.result is not None and after.result.outcome == "matched"
+    return EXIT_OK if after.state == "returned" and matched else EXIT_NOT_READY
+
+
+def cmd_coordinate_reconcile(args: argparse.Namespace) -> int:
+    with ledger.locked(_ledger_path(args)) as held:
+        before = _run_of(held, args.key, args.run)
+        observation = _observation_after(before)
+        after = coordinate.reconcile(
+            before,
+            session_id=args.session_id,
+            note=args.note,
+            at=ops.timestamp(_now()),
+            observation=observation,
+        )
+        held.replace(before, after)
+    _out(f"omnitient review coordinate: run {after.run:02d} is now {after.state}")
+    _show_coordinated(after)
+    _out(
+        "a new run follows only the owner's explicit choice: freeze a new launch, "
+        "preview it and launch it with --new-run"
+    )
+    return EXIT_OK
 
 
 def cmd_approve(args: argparse.Namespace) -> int:
@@ -3566,6 +4201,119 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run", type=int, metavar="N")
     _escape_usage_errors(p)
     p.set_defaults(func=cmd_dispatch_show)
+
+    coordinate_parser = review_sub.add_parser(
+        "coordinate",
+        help="the coordinated regular-review protocol (dispatch protocol 3): freeze "
+        "a packet, preview it, and launch one headless reviewer through omnitient's "
+        "own adapter",
+    )
+    _escape_usage_errors(coordinate_parser)
+    coordinate_sub = coordinate_parser.add_subparsers(
+        dest="coordinate_command", required=True, metavar="STEP"
+    )
+
+    def coordinated_options(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument(
+            "--protocol",
+            required=True,
+            metavar="N",
+            help="the dispatch protocol the skill speaks; another one is refused "
+            f"before anything is read (this command line: {coordinate.PROTOCOL})",
+        )
+
+    def launch_option(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument(
+            "--launch",
+            required=True,
+            type=Path,
+            metavar="DIR",
+            help="the directory 'review coordinate freeze' wrote",
+        )
+
+    p = coordinate_sub.add_parser(
+        "freeze",
+        help="freeze the self-contained packet and the launch descriptor of a "
+        "verified regular bundle; launches nothing and writes no ledger",
+    )
+    bundle_option(p)
+    p.add_argument(
+        "--out",
+        required=True,
+        type=Path,
+        metavar="DIR",
+        help="a new directory outside the repository for the frozen launch",
+    )
+    p.add_argument(
+        "--client",
+        type=Path,
+        metavar="PROGRAM",
+        help="the headless client program (default: the first 'claude' on PATH)",
+    )
+    coordinated_options(p)
+    _escape_usage_errors(p)
+    p.set_defaults(func=cmd_coordinate_freeze)
+
+    p = coordinate_sub.add_parser(
+        "preview", help="show what one launch would do; writes nothing"
+    )
+    launch_option(p)
+    ledger_option(p)
+    p.add_argument(
+        "--ledger-identity",
+        required=True,
+        metavar="ID",
+        help="the 'ledger identity' line that 'review dispatch recover' printed",
+    )
+    p.add_argument(
+        "--ledger-reconciled",
+        action="store_true",
+        help="for a ledger without any record: the owner confirmed in this action "
+        "that it was never used for a review, or independent evidence shows that "
+        "no reviewer of this review may still be active",
+    )
+    coordinated_options(p)
+    _escape_usage_errors(p)
+    p.set_defaults(func=cmd_coordinate_preview)
+
+    p = coordinate_sub.add_parser(
+        "launch",
+        help="reserve the launch in the ledger, run the one headless client "
+        "process, and record what its own output establishes",
+    )
+    launch_option(p)
+    ledger_option(p)
+    p.add_argument("--expect-token", required=True, metavar="TOKEN")
+    p.add_argument(
+        "--new-run",
+        action="store_true",
+        help="launch a further run of a review that already ran (the owner's "
+        "explicit choice; the earlier records are kept)",
+    )
+    coordinated_options(p)
+    _escape_usage_errors(p)
+    p.set_defaults(func=cmd_coordinate_launch)
+
+    p = coordinate_sub.add_parser(
+        "reconcile",
+        help="record a pending coordinated launch as failed, on independent "
+        "evidence of that launch",
+    )
+    run_options(p)
+    p.add_argument(
+        "--session-id",
+        required=True,
+        metavar="UUID",
+        help="the launch's session id, as the independent evidence names it",
+    )
+    p.add_argument(
+        "--note",
+        required=True,
+        metavar="TEXT",
+        help="what the independent evidence of the launch's end was",
+    )
+    _escape_usage_errors(p)
+    p.set_defaults(func=cmd_coordinate_reconcile)
 
     p = sub.add_parser(
         "approve", parents=[host], help="record approval of the present revision"

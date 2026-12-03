@@ -22,7 +22,11 @@ too old to know ``GIT_NO_LAZY_FETCH`` and whatever the repository's own
 ``version``, ``rev-parse``, ``symbolic-ref``, ``merge-base`` and
 ``for-each-ref``, plus ``status`` and ``check-ref-format`` for the commit mode of
 ``omnitient start`` (docs/start-contract.md), and ``config --local --list`` and
-``ls-files --stage`` for the snapshot of a review dispatch. ``status`` runs with
+``ls-files --stage`` for the snapshot of a review dispatch, and ``diff-tree`` and
+``cat-file`` for the change evidence of a coordinated review packet
+(docs/review-coordinate-contract.md): they compare two commits' trees and read
+blobs, with external diff programs and text conversion switched off, so they
+start no configured helper and never look at the working tree. ``status`` runs with
 optional locks off, so it never rewrites the index, and with hooks and the file system
 monitor switched off. The repository's own ``.git/config`` still applies, so
 this is not a defence against a repository a hostile party prepared. Review
@@ -54,6 +58,7 @@ import subprocess  # nosec B404 - fixed argument vectors, never a shell
 from pathlib import Path
 
 from omnitient import dispatch, start
+from omnitient.coordinate import RawChange
 from omnitient.errors import OmnitientError, refusal
 from omnitient.review import PINNED_GIT_CONFIG, PINNED_GIT_ENV, Basis, Comparison
 
@@ -135,6 +140,14 @@ def _trusted_chain(path: Path) -> bool:
         ):
             return False
     return True
+
+
+def trusted_chain(path: Path) -> bool:
+    """Whether only the owner and root can change ``path`` (:func:`_trusted_chain`).
+
+    For another program this module does not run, such as the coordinated
+    review's client (:mod:`omnitient.headless`)."""
+    return _trusted_chain(path.resolve())
 
 
 def trusted_git(repo: Path) -> Path:
@@ -807,3 +820,128 @@ def observe_snapshot(checkout: Path) -> dispatch.Snapshot:
         untracked=untracked,
         refs=refs,
     )
+
+
+# --- the change evidence of a coordinated review packet -------------------------
+
+# The diff is asked for in one fixed form, whatever the repository's own diff
+# settings say, so that the packet frozen before the confirmation is the packet
+# derived again at the launch: no external diff program, no text conversion, no
+# colour, no rename detection (a rename is a deletion and an addition, each in
+# full), full object ids and fixed prefixes.
+_DIFF_FORM = (
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--no-renames",
+    "--full-index",
+    "--no-relative",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--unified=3",
+)
+_RAW_ENTRY = re.compile(
+    rb":(\d{6}) (\d{6}) ([0-9a-f]{40,64}) ([0-9a-f]{40,64}) ([ADMT])"
+)
+_SOURCE_MODES = ("100644", "100755", "120000")
+
+
+def _evidence_failed(why: str) -> OmnitientError:
+    return refusal(
+        "coordinate.git_failed", f"the change evidence could not be read: {why}"
+    )
+
+
+def change_evidence(
+    repo: Path,
+    *,
+    basis_commit: str,
+    basis_tree: str,
+    candidate_commit: str,
+    candidate_tree: str,
+    max_paths: int,
+    max_blob_bytes: int,
+) -> tuple[list[RawChange], int]:
+    """Every changed path from the basis commit to the candidate commit.
+
+    For each path: its status, modes and blobs, its complete diff, and its
+    complete content at the candidate when it is a file or a link there and is at
+    most ``max_blob_bytes`` long (otherwise only its size). The commits must
+    still have the trees the comparison was resolved to. At most ``max_paths``
+    paths are read; the count of all of them is returned beside, so a comparison
+    that is too large is shown as such and never cut short silently.
+    """
+    try:
+        root = repo.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise _evidence_failed(f"cannot resolve {repo}: {exc}") from exc
+    git = _Git(trusted_git(root), root)
+    major, minor, version = git.version()
+    if (major, minor) < MIN_GIT_VERSION:
+        raise _evidence_failed(f"this Git is too old ({version})")
+    for commit, tree, what in (
+        (basis_commit, basis_tree, "basis"),
+        (candidate_commit, candidate_tree, "candidate"),
+    ):
+        if git.commit_or_tree(commit, "commit") != commit or (
+            git.commit_or_tree(commit, "tree") != tree
+        ):
+            raise refusal(
+                "coordinate.comparison_changed",
+                f"the {what} commit {commit} is no longer in this repository with "
+                f"the tree {tree}, so the comparison the bundle names cannot be "
+                "read again; prepare again",
+            )
+    code, raw, err = git.run_bytes(
+        "diff-tree", "-r", "-z", "--no-renames", "--no-abbrev", "--raw",
+        basis_commit, candidate_commit,
+    )  # fmt: skip
+    if code != 0 or err.strip():
+        raise _evidence_failed(_text(err).strip() or "Git did not list the changes")
+    fields = raw.split(b"\0")
+    if fields and fields[-1] == b"":
+        fields.pop()
+    if len(fields) % 2:
+        raise _evidence_failed("the listing of the changes ended in the middle")
+    entries: list[tuple[str, str, str, str, str, bytes]] = []
+    for meta, name in zip(fields[::2], fields[1::2], strict=True):
+        match = _RAW_ENTRY.fullmatch(meta)
+        if match is None or not name:
+            raise _evidence_failed("Git listed a change that cannot be read")
+        old_mode, new_mode, old_blob, new_blob, status = (
+            g.decode("ascii") for g in match.groups()
+        )
+        entries.append((status, old_mode, new_mode, old_blob, new_blob, name))
+    changes: list[RawChange] = []
+    for status, old_mode, new_mode, old_blob, new_blob, name in entries[:max_paths]:
+        path = os.fsdecode(name)
+        code, diff, err = git.run_bytes(
+            "--literal-pathspecs", "diff-tree", "-p", "-r", *_DIFF_FORM,
+            basis_commit, candidate_commit, "--", path,
+        )  # fmt: skip
+        if code != 0 or err.strip():
+            raise _evidence_failed(
+                _text(err).strip() or f"Git did not give the diff of {path!r}"
+            )
+        source: bytes | None = None
+        size: int | None = None
+        if status != "D" and new_mode in _SOURCE_MODES:
+            code, out, err_text = git.run("cat-file", "-s", new_blob)
+            if code != 0 or not out.strip().isdigit():
+                raise _evidence_failed(
+                    err_text.strip() or f"Git did not give the size of {path!r}"
+                )
+            size = int(out.strip())
+            if size <= max_blob_bytes:
+                code, source, err = git.run_bytes("cat-file", "blob", new_blob)
+                if code != 0 or err.strip() or len(source) != size:
+                    raise _evidence_failed(
+                        _text(err).strip()
+                        or f"Git did not give the content of {path!r}"
+                    )
+        changes.append(
+            RawChange(
+                path, status, old_mode, new_mode, old_blob, new_blob, diff, source, size
+            )
+        )
+    return changes, len(entries)

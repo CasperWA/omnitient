@@ -13,6 +13,7 @@ It reuses `omnitient review prepare` and its verified bundle unchanged ([review-
 It adds no readiness rule, records no approval, accepts nothing and closes no package.
 No reviewer was launched while this was built: the tests use a fixture dispatcher (section 8), and the live exercise needs the owner's separate authorization (section 9).
 The owner has resolved the two decisions of the package for the first pilot (section 7): the reviewer is requested by the model alias `opus` at high effort (D1), and read-only work is instructed and checked by the coordinator before and after the run (D2, section 4.2).
+The opt-in coordinated review protocol (dispatch protocol 3, decisions D3 and D4) is a separate route through the headless client, specified in [review-coordinate-contract.md](review-coordinate-contract.md). Its runs are records of schema version 5 in the same ledgers: this protocol reads and shows them, counts them in every whole-ledger check (so a coordinated run of the same review that may be active blocks a launch here, and the other way round), and never writes them (`dispatch.protocol_fenced`).
 
 ## 1. What is Omnitient's and what is the session's
 
@@ -87,7 +88,7 @@ Each run is one file, `KEY.run-NN.json`, mode 0600. It is written whole to a tem
 An earlier run is never changed except by those transitions or removed: a further run is a further file.
 A run that is missing from the numbering is a changed ledger and is refused: under the key being launched, and, by the whole-ledger scan, under every other key the ledger holds (section 4.4), because the missing record could be a run that is still active under a request key that a new preparation no longer gives. The problem names the missing run numbers and the records that are there, and it is told apart from a record that is there and cannot be read; what the ledger can and cannot detect, and what the owner does about either, is section 4.5.
 
-A record is schema version 4. Versions 3, 2 (the baseline and the observation) and 1 are still read and shown (section 4.2).
+A record is schema version 4. Versions 3, 2 (the baseline and the observation) and 1 are still read and shown (section 4.2). Version 5 is a run of the coordinated protocol ([review-coordinate-contract.md](review-coordinate-contract.md) section 8): it is read, listed and shown, and `mark` and `result` refuse to write it (`dispatch.protocol_fenced`, nothing changed).
 A record of version 3 or later holds the tree of the comparison basis and the directory of a bundle, so a run can be recovered, and its report checked, without preparing again. `begin` records the directory it was given. A run that is resumed may be launched from a bundle prepared again (the same key and so the same request bytes, in another directory), so `mark --to launching --bundle DIR` records the directory it names, which the launch token binds through the instruction the reviewer is given.
 Version 4 adds `bundle_at_launch`, which is true when the directory was captured with that transition. Only then is the request read again at the return the one the reviewer was pointed to. A version 3 record holds the directory of the preparation whether or not the run was launched, and nothing in it shows which, because a writer before this change launched without replacing it: its launch bundle is reported as `NOT VERIFIED` (section 5.1) and is not read as if it were the reviewer's, so a report returned for such a run is recorded with an `INCONCLUSIVE request check` and is not a verdict (owner decision R12).
 A run of version 1, 2 or 3 that is still `prepared` and is launched by this version becomes a version 4 record with the launch bundle: `mark --to launching` verifies the bundle it names against the record's key, basis and basis commit, and a record of version 1 or 2, which holds no bundle and no tree of the basis, takes both from that verified bundle. So every run this version launches is a version 4 record, whatever version it was prepared under.
@@ -349,6 +350,7 @@ These codes are part of the command-line interface; each is printed on standard 
 | `dispatch.handle_in_use` | The handle is already recorded for another run of the ledger (section 4) | `mark` |
 | `dispatch.handle_unverifiable` | A record of the ledger cannot be read or is missing, so it is not established that the handle is not recorded for another run; no handle is attached and the run stays pending (section 4, adversarial T-7) | `mark` |
 | `dispatch.report_unreadable` | The report file cannot be used (section 5.2) | `result` |
+| `dispatch.protocol_fenced` | The run is a run of the coordinated protocol (schema version 5), which only `omnitient review coordinate` writes; nothing is changed | `mark`, `result` |
 
 Review completion accepts nothing: it does not record an approval, mark the candidate accepted or close the package, and the package file is not touched.
 
