@@ -741,3 +741,31 @@ def preserve_evidence(
         handle.flush()
         os.fsync(handle.fileno())
     return path
+
+
+def preserve_not_started(
+    launch_dir: Path, *, key_id: str, run: int, descriptor: Descriptor, reason: str
+) -> Path:
+    """Write the proof that no process was started beside the frozen launch.
+
+    Used when the ledger could not record the reservation as failed after a check
+    immediately before the start refused, or the system refused to create the
+    process: a new private file, exclusively created and flushed, which
+    ``omnitient review coordinate reconcile --evidence`` records once the launch
+    lock shows that the adapter is gone. Without it, the reservation could not be
+    told from a launch whose start and capture were lost, and would stay pending.
+    """
+    path = launch_dir / coordinate.not_started_file_name(run)
+    data = coordinate.not_started_text(
+        key_id=key_id, run=run, descriptor=descriptor, reason=reason
+    ).encode("ascii")
+    fd = os.open(
+        path,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+    )
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    return path

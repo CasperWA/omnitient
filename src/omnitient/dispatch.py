@@ -69,6 +69,15 @@ LEGACY_SCHEMA_VERSION = 1
 # (``dispatch.protocol_fenced``), as every writer before version 5 does through
 # its strict reader. Protocol 2 still writes version 4.
 COORDINATED_SCHEMA_VERSION = 5
+# Version 6 is what the coordinated protocol writes now: a completion records
+# whether the adapter captured the output whole (``capture_complete``), and the
+# reservation records the coordinator's inspection of the frozen packet that the
+# launch was confirmed on (``vetting``). A run whose capture was incomplete, or
+# that records no completion, is never settled by its launch lock alone, so a
+# writer of version 5, which would settle it so, must not read these runs: its
+# strict reader refuses version 6. A record of version 5 is read and shown as
+# written, and the coordinated commands do not rewrite it.
+COORDINATED_RECORD_VERSION = 6
 # The protocol the skill and the command line speak. The skill passes it to the
 # preview and to ``begin``, which refuse another one, so a skill and a command
 # line of different versions stop before any run is recorded (adversarial T-8 of
@@ -842,6 +851,40 @@ class Completion:
     is_error: bool | None
     terminal_reason: str | None
     reasons: tuple[str, ...]
+    # Whether the adapter read the process's output until every pipe closed
+    # (record version 6). ``False``: a pipe was still held, by a process that had
+    # left the group, when the adapter stopped reading, so the end of the launch
+    # is uncertain. ``None``: a record of version 5, which does not say.
+    capture_complete: bool | None = None
+
+    @property
+    def end_observed(self) -> bool:
+        """Whether the adapter observed this process's end: reaped, and captured whole.
+
+        Only then is the end of the launch the adapter's own evidence; otherwise
+        a descendant may still run, and nothing seen afterwards (a free launch
+        lock, an empty process group, a session id or a note) establishes that
+        it ended (docs/review-coordinate-contract.md section 6.3).
+        """
+        return self.capture_complete is True and (
+            self.exit_status is not None or self.signal is not None
+        )
+
+
+@dataclass(frozen=True)
+class Vetting:
+    """The coordinator's inspection of the frozen packet a launch was confirmed on.
+
+    Recorded with the reservation (record version 6): the SHA-256 of the
+    coordinator's vetting file, the packet SHA-256 it names, and what it states.
+    A reservation is made only on a complete inspection with an eligible
+    determination of the descriptor's packet, so a record holds no other.
+    """
+
+    sha256: str
+    packet_sha256: str
+    inspection: str
+    determination: str
 
 
 @dataclass(frozen=True)
@@ -874,6 +917,9 @@ class Coordinated:
     process: int | None = None
     completion: Completion | None = None
     verdict: Verdict | None = None
+    # The coordinator's inspection the launch was confirmed on (version 6);
+    # ``None`` in a record of version 5, written before it was required.
+    vetting: Vetting | None = None
 
 
 @dataclass(frozen=True)
@@ -1474,7 +1520,7 @@ def fence(record: Record, coordinated: Coordinated | None) -> None:
             PROTOCOL_FENCED,
             f"run {record.run:02d} is a run of the coordinated review protocol "
             f"(dispatch protocol {COORDINATED_PROTOCOL}, a record of schema version "
-            f"{COORDINATED_SCHEMA_VERSION}), and a command of dispatch protocol "
+            f"{COORDINATED_SCHEMA_VERSION} or later), and a command of dispatch protocol "
             f"{PROTOCOL} does not write it; nothing was changed. Only 'omnitient "
             "review coordinate' records its launch, its completion or its "
             "reconciliation",
@@ -3060,13 +3106,15 @@ def record_dict(record: Record) -> dict[str, Any]:
         data["bundle_at_launch"] = record.bundle_at_launch
     if record.version >= COORDINATED_SCHEMA_VERSION:
         data["coordinated"] = (
-            None if record.coordinated is None else coordinated_dict(record.coordinated)
+            None
+            if record.coordinated is None
+            else coordinated_dict(record.coordinated, record.version)
         )
     return data
 
 
 def completion_dict(done: Completion) -> dict[str, Any]:
-    return {
+    data: dict[str, Any] = {
         "kind": done.kind,
         "exit_status": done.exit_status,
         "signal": done.signal,
@@ -3082,11 +3130,16 @@ def completion_dict(done: Completion) -> dict[str, Any]:
         "terminal_reason": done.terminal_reason,
         "reasons": list(done.reasons),
     }
+    if done.capture_complete is not None:  # record version 6
+        data["capture_complete"] = done.capture_complete
+    return data
 
 
-def coordinated_dict(section: Coordinated) -> dict[str, Any]:
+def coordinated_dict(
+    section: Coordinated, version: int = COORDINATED_RECORD_VERSION
+) -> dict[str, Any]:
     verdict = section.verdict
-    return {
+    data: dict[str, Any] = {
         "protocol_version": COORDINATED_VERSION,
         "descriptor": section.descriptor.as_dict(),
         "descriptor_sha256": section.descriptor.sha256,
@@ -3106,6 +3159,19 @@ def coordinated_dict(section: Coordinated) -> dict[str, Any]:
             }
         ),
     }
+    if version >= COORDINATED_RECORD_VERSION:
+        vetting = section.vetting
+        data["vetting"] = (
+            None
+            if vetting is None
+            else {
+                "vetting_sha256": vetting.sha256,
+                "packet_sha256": vetting.packet_sha256,
+                "inspection": vetting.inspection,
+                "determination": vetting.determination,
+            }
+        )
+    return data
 
 
 def _record_core(record: Record) -> dict[str, Any]:
@@ -3223,6 +3289,7 @@ def parse_record(raw: bytes) -> Record:
             BUNDLE_SCHEMA_VERSION,
             LAUNCH_SCHEMA_VERSION,
             COORDINATED_SCHEMA_VERSION,
+            COORDINATED_RECORD_VERSION,
         )
     ):
         raise _bad("not a record of the supported schema and version")
@@ -3438,14 +3505,19 @@ def _items(value: object, what: str) -> tuple[str, ...]:
     return items
 
 
-def _parse_completion(raw: object) -> Completion:
+def _parse_completion(raw: object, version: int) -> Completion:
     names = {
         "kind", "exit_status", "signal", "stdout_bytes", "stdout_sha256",
         "stderr_bytes", "stderr_sha256", "delivered_bytes", "delivered_sha256",
         "session_id", "subtype", "is_error", "terminal_reason", "reasons",
     }  # fmt: skip
+    if version >= COORDINATED_RECORD_VERSION:
+        names |= {"capture_complete"}
     if not isinstance(raw, dict) or set(raw) != names:
         raise _bad("the completion has the wrong fields")
+    capture = raw.get("capture_complete")
+    if version >= COORDINATED_RECORD_VERSION and type(capture) is not bool:
+        raise _bad("the completion's capture_complete is malformed")
     if raw["kind"] not in COMPLETION_KINDS:
         raise _bad("the completion's kind is unknown")
     for name in ("exit_status", "signal"):
@@ -3473,7 +3545,31 @@ def _parse_completion(raw: object) -> Completion:
         raw["is_error"],
         _runtime_text(raw["terminal_reason"], "terminal reason"),
         reasons,
+        capture,
     )
+
+
+def _parse_vetting(raw: object, descriptor: Descriptor) -> Vetting:
+    """The inspection a version 6 reservation was confirmed on, checked.
+
+    A reservation is made only on a complete inspection with an eligible
+    determination of the descriptor's packet, so a record that names another
+    packet, an incomplete inspection or another determination is refused.
+    """
+    names = {"vetting_sha256", "packet_sha256", "inspection", "determination"}
+    if not isinstance(raw, dict) or set(raw) != names:
+        raise _bad("the coordinator's inspection has the wrong fields")
+    vetting = Vetting(
+        _text(raw, "vetting_sha256", SHA256),
+        _text(raw, "packet_sha256", SHA256),
+        _text(raw, "inspection", re.compile(r"^complete$")),
+        _text(raw, "determination", re.compile(r"^eligible$")),
+    )
+    if vetting.packet_sha256 != descriptor.packet_sha256:
+        raise _bad(
+            "the coordinator's inspection names another packet than the descriptor's"
+        )
+    return vetting
 
 
 def _parse_coordinated(raw: object, record: Record) -> Coordinated:
@@ -3487,6 +3583,8 @@ def _parse_coordinated(raw: object, record: Record) -> Coordinated:
         "protocol_version", "descriptor", "descriptor_sha256", "source_bundle",
         "launch_lock", "process", "completion", "verdict",
     }  # fmt: skip
+    if record.version >= COORDINATED_RECORD_VERSION:
+        names |= {"vetting"}
     if not isinstance(raw, dict) or set(raw) != names:
         raise _bad("the coordinated section has the wrong fields")
     if type(raw["protocol_version"]) is not int or (
@@ -3548,8 +3646,13 @@ def _parse_coordinated(raw: object, record: Record) -> Coordinated:
     if process is not None and (type(process) is not int or process <= 0):
         raise _bad("the process id is malformed")
     completion = (
-        None if raw["completion"] is None else _parse_completion(raw["completion"])
+        None
+        if raw["completion"] is None
+        else _parse_completion(raw["completion"], record.version)
     )
+    vetting = None
+    if record.version >= COORDINATED_RECORD_VERSION:
+        vetting = _parse_vetting(raw["vetting"], descriptor)
     kind = None if completion is None else completion.kind
     allowed: Mapping[State, tuple[str | None, ...]] = {
         "launching": (None,),
@@ -3596,7 +3699,7 @@ def _parse_coordinated(raw: object, record: Record) -> Coordinated:
         raise _bad("an inconclusive result keeps no items of its own")
     if completion is not None and result is not None and verdict is not None:
         _check_returned(completion, result, verdict, descriptor)
-    return Coordinated(descriptor, source, lock, process, completion, verdict)
+    return Coordinated(descriptor, source, lock, process, completion, verdict, vetting)
 
 
 def _attributed_success(done: Completion, launch_id: str) -> bool:
@@ -3634,6 +3737,13 @@ def _check_completion(done: Completion, descriptor: Descriptor) -> None:
     if done.session_id != descriptor.launch_id:
         raise _bad(
             "an attributed completion names another session than the launch's id"
+        )
+    if done.capture_complete is False or (
+        done.exit_status is None and done.signal is None
+    ):
+        raise _bad(
+            "an attributed completion needs the process's end observed and its "
+            "output captured whole"
         )
     success = _attributed_success(done, descriptor.launch_id)
     if done.kind == "completed" and not success:
@@ -4054,11 +4164,16 @@ COORDINATED_RECONCILE = (
     "its process could record its completion: it is never waited for, and the "
     "model call is never resumed to find out whether it ended. It stays pending "
     "and blocks a second reviewer until 'omnitient review coordinate reconcile "
-    "--protocol 3' records it, which needs independent evidence of this launch: "
-    "its launch lock free (no process of the launch holds it any more), and with "
-    "--evidence the completion evidence the adapter preserved beside the launch. "
-    "Its session id and a note are never enough alone, 'omnitient review dispatch "
-    "mark' does not write it, and only the owner's explicit choice starts a new run"
+    "--protocol 3' records it from independent, process-owned evidence of this "
+    "launch: with --evidence, the completion evidence the adapter preserved beside "
+    "the launch (or its evidence that no process was started); without it, only "
+    "for a run whose recorded completion shows that the adapter observed the "
+    "process's end and captured its output whole, and then with its launch lock "
+    "free and its process group gone. A run with no recorded completion, or whose "
+    "capture was incomplete, has no such evidence: a free launch lock, an empty "
+    "process group, its session id and a note do not establish that it ended, so "
+    "it stays pending with its baseline. 'omnitient review dispatch mark' does not "
+    "write it, and only the owner's explicit choice starts a new run"
 )
 
 
@@ -4113,9 +4228,50 @@ def completion_lines(done: Completion) -> list[str]:
             f"{done.delivered_sha256}"
         ),
         f"    terminal envelope: {envelope}" + (f" ({facts})" if facts else ""),
+        f"    capture: {_capture_text(done)}",
     ]
     lines += [f"      {reason}" for reason in done.reasons]
     return lines
+
+
+def _capture_text(done: Completion) -> str:
+    if done.capture_complete is None:
+        return (
+            "not recorded (a record of version 5), so the end of this launch is not "
+            "established by its record"
+        )
+    if done.end_observed:
+        return (
+            "complete: the adapter read the output until every pipe closed and "
+            "reaped the process, so it observed the process's end"
+        )
+    if not done.capture_complete:
+        return (
+            "INCOMPLETE: a pipe was still held, by a process that had left the "
+            "group, when the adapter stopped reading, so the end of this launch is "
+            "UNCERTAIN"
+        )
+    return "complete, but the process was not reaped, so its end is UNCERTAIN"
+
+
+def vetting_lines(section: Coordinated) -> list[str]:
+    """The coordinator's inspection a coordinated launch was confirmed on."""
+    vetting = section.vetting
+    if vetting is None:
+        return [
+            (
+                "    coordinator's inspection of the packet: not recorded (a record "
+                "of version 5, before the inspection was required)"
+            )
+        ]
+    return [
+        (
+            f"    coordinator's inspection of the packet: {vetting.inspection}, "
+            f"determination {vetting.determination}, of packet sha-256 "
+            f"{vetting.packet_sha256} (vetting record sha-256 {vetting.sha256}); "
+            "the coordinator's statement, beside the screens, and not a verdict"
+        )
+    ]
 
 
 def coordinated_lines(record: Record) -> list[str]:
@@ -4143,6 +4299,7 @@ def coordinated_lines(record: Record) -> list[str]:
             f"{d.reviewer.model}, effort {d.reviewer.effort}, route {d.reviewer.route}"
         ),
         f"    packet frozen from the bundle: {section.source_bundle}",
+        *vetting_lines(section),
         (
             "    process: "
             + (

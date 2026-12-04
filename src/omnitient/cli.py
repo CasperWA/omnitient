@@ -1489,11 +1489,13 @@ def _active_here_text(runs: Sequence[dispatch.Record]) -> str:
     if any(r.coordinated is not None for r in runs):
         return (
             f"a run of this review may still be active ({listed}). A coordinated "
-            "launch is never waited for: reconcile it with 'omnitient review "
-            "coordinate reconcile --protocol 3' once its launch lock shows that no "
-            "process of it runs (with --evidence when the adapter preserved its "
-            "completion evidence). An explicit --new-run does not start a second "
-            "reviewer while one may be active"
+            "launch is never waited for: 'omnitient review coordinate reconcile "
+            "--protocol 3' records it only from process-owned evidence (with "
+            "--evidence when the adapter preserved some; without it only when its "
+            "recorded completion shows that the adapter observed the end, and its "
+            "launch lock and process group show that nothing of it runs); a run "
+            "whose end is uncertain stays pending. An explicit --new-run does not "
+            "start a second reviewer while one may be active"
         )
     return (
         f"a run of this review may still be active ({listed}). Recover or "
@@ -2965,21 +2967,22 @@ class _Frozen:
     client: Path
     inputs: coordinate.ClientInputs | None
     problems: list[str]
+    # The coordinator's inspection of the packet, as read now, or why it cannot be.
+    vetting: coordinate.VettingFile | None = None
+    vetting_unreadable: str | None = None
+
+    @property
+    def vetting_sha256(self) -> str:
+        """The digest the token binds: the vetting record, or that there is none."""
+        if self.vetting is not None:
+            return self.vetting.sha256
+        return "unreadable" if self.vetting_unreadable is not None else "absent"
 
 
-def _frozen(launch_arg: Path, client_arg: Path | None) -> _Frozen:
-    """The frozen launch, and every reason it may not be launched now.
-
-    The descriptor, the packet and the coordinator file must agree, and the
-    descriptor must name the qualified route; the bundle must still verify and
-    name the same comparison; the packet derived again from the repository must
-    be the frozen bytes; the checkout must be the directory the descriptor names;
-    and the client, established again from the command line or ``PATH`` (never
-    from the frozen launch), must be the same file at the qualified version, with
-    the same derived environment and no unbounded input source. A client that is
-    not the frozen one is not run at all, not even to ask its version.
-    """
-    launch = launch_arg.resolve()
+def _frozen_files(
+    launch: Path,
+) -> tuple[dispatch.Descriptor, coordinate.CoordinatorFile, bytes, list[str]]:
+    """The descriptor, the coordinator file and the packet, and how they disagree."""
     descriptor = dispatch.parse_descriptor(
         _read_launch_file(launch, coordinate.DESCRIPTOR_FILE, 65_536)
     )
@@ -2995,7 +2998,6 @@ def _frozen(launch_arg: Path, client_arg: Path | None) -> _Frozen:
             "the descriptor is not the one this launch was frozen with (its digest "
             "changed): freeze a new launch"
         )
-    problems += coordinate.route_problems(descriptor)
     if (
         len(packet) != descriptor.packet_bytes
         or sha256_hex(packet) != descriptor.packet_sha256
@@ -3004,6 +3006,40 @@ def _frozen(launch_arg: Path, client_arg: Path | None) -> _Frozen:
             "the frozen packet changed after it was frozen (its bytes are not the "
             "ones the descriptor names): freeze a new launch"
         )
+    return descriptor, coordinator, packet, problems
+
+
+def _read_vetting(launch: Path) -> tuple[coordinate.VettingFile | None, str | None]:
+    """The coordinator's vetting file beside the launch, or why it cannot be read."""
+    path = launch / coordinate.VETTING_FILE
+    if not os.path.lexists(path):
+        return None, None
+    try:
+        raw = _read_launch_file(
+            launch, coordinate.VETTING_FILE, coordinate.MAX_VETTING_BYTES
+        )
+        return coordinate.parse_vetting(raw), None
+    except OmnitientError as exc:
+        return None, "; ".join(d.message for d in exc.diagnostics)
+
+
+def _frozen(launch_arg: Path, client_arg: Path | None) -> _Frozen:
+    """The frozen launch, and every reason it may not be launched now.
+
+    The descriptor, the packet and the coordinator file must agree, and the
+    descriptor must name the qualified route; the bundle must still verify and
+    name the same comparison; the packet derived again from the repository must
+    be the frozen bytes; the checkout must be the directory the descriptor names;
+    and the client, established again from the command line or ``PATH`` (never
+    from the frozen launch), must be the same file at the qualified version, with
+    the same derived environment and no unbounded input source. A client that is
+    not the frozen one is not run at all, not even to ask its version. The
+    coordinator's inspection must be recorded beside the launch, of the frozen
+    bytes, complete and eligible, and the screens must pass.
+    """
+    launch = launch_arg.resolve()
+    descriptor, coordinator, packet, problems = _frozen_files(launch)
+    problems += coordinate.route_problems(descriptor)
     prepared, request_text, host_roots = _bundle_for_packet(
         Path(coordinator.source_bundle)
     )
@@ -3072,6 +3108,10 @@ def _frozen(launch_arg: Path, client_arg: Path | None) -> _Frozen:
         inputs = headless.client_inputs(client, repository)
         problems += coordinate.client_problems(inputs, descriptor)
         problems += coordinate.frozen_client_problems(coordinator, inputs)
+    vetting, unreadable = _read_vetting(launch)
+    problems += coordinate.vetting_problems(
+        vetting, unreadable, descriptor=descriptor, packet=packet, again=again
+    )
     keyed = dispatch.Prepared(
         key,
         descriptor.package_id,
@@ -3082,8 +3122,9 @@ def _frozen(launch_arg: Path, client_arg: Path | None) -> _Frozen:
         prepared.known_ids,
     )
     return _Frozen(
-        launch, descriptor, coordinator, packet, keyed, again, client, inputs, problems
-    )
+        launch, descriptor, coordinator, packet, keyed, again, client, inputs,
+        problems, vetting, unreadable,
+    )  # fmt: skip
 
 
 def cmd_coordinate_freeze(args: argparse.Namespace) -> int:
@@ -3146,6 +3187,7 @@ def cmd_coordinate_freeze(args: argparse.Namespace) -> int:
             coordinate.PACKET_FILE: packet.data,
             coordinate.DESCRIPTOR_FILE: descriptor.text().encode("ascii"),
             coordinate.COORDINATOR_FILE: record.text().encode("utf-8"),
+            coordinate.PROBE_FILE: start.probe_document(),
         },
     )
     _shown(
@@ -3156,8 +3198,88 @@ def cmd_coordinate_freeze(args: argparse.Namespace) -> int:
             f"launch id (the single-use session id): {descriptor.launch_id}",
             "nothing was launched and no ledger was written",
             (
-                "next: 'omnitient review coordinate preview' with this launch "
-                "directory (and the same --client), then the owner's confirmation"
+                "next: 'omnitient review coordinate inspect' with this launch "
+                "directory, the coordinator's complete reading of the packet and "
+                "'omnitient review coordinate vet'; then 'omnitient review "
+                "coordinate preview' (with the same --client) and the owner's "
+                "confirmation"
+            ),
+        ]
+    )
+    return EXIT_OK
+
+
+def cmd_coordinate_inspect(args: argparse.Namespace) -> int:
+    """How the coordinator reads the frozen packet in full; writes nothing."""
+    _check_coordinated_protocol(args)
+    launch = args.launch.resolve()
+    _, _, packet, problems = _frozen_files(launch)
+    try:
+        probe = _read_launch_file(launch, coordinate.PROBE_FILE, 65_536)
+    except OmnitientError as exc:
+        problems.append("; ".join(d.message for d in exc.diagnostics))
+    else:
+        if probe != start.probe_document():
+            problems.append("the reader probe file is not the one freeze wrote")
+    try:
+        packet.decode("utf-8")
+    except UnicodeDecodeError:
+        problems.append("the frozen packet is not UTF-8 text")
+    if problems:
+        _err("omnitient review coordinate: no inspection plan for this launch")
+        _shown(f"    {reason}" for reason in problems)
+        return EXIT_NOT_READY
+    lines, establishable = coordinate.inspection_lines(packet, str(launch))
+    _shown(lines)
+    return EXIT_OK if establishable else EXIT_NOT_READY
+
+
+def cmd_coordinate_vet(args: argparse.Namespace) -> int:
+    """Record the coordinator's determination about the frozen packet, once."""
+    _check_coordinated_protocol(args)
+    launch = args.launch.resolve()
+    descriptor, _, packet, problems = _frozen_files(launch)
+    if problems:
+        raise refusal(
+            "coordinate.launch_invalid",
+            "; ".join(problems) + "; nothing was written",
+        )
+    vetting = coordinate.make_vetting(
+        descriptor=descriptor,
+        packet=packet,
+        packet_sha256=args.packet_sha256,
+        inspection=args.inspection,
+        determination=args.determination,
+        note=args.note,
+    )
+    try:
+        fd = os.open(
+            launch / coordinate.VETTING_FILE,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+        )
+    except FileExistsError as exc:
+        raise refusal(
+            "coordinate.vetting_exists",
+            "the coordinator's determination for this frozen launch is already "
+            "recorded, and it is recorded once: a changed determination needs a new "
+            "freeze; nothing was written",
+        ) from exc
+    except OSError as exc:
+        raise refusal(
+            "coordinate.launch_unwritable", f"cannot record the determination: {exc}"
+        ) from exc
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(vetting.text().encode("ascii"))
+        handle.flush()
+        os.fsync(handle.fileno())
+    _shown(
+        [
+            "omnitient review coordinate: the coordinator's determination is recorded",
+            *coordinate.vetting_lines(vetting, None, packet),
+            (
+                "nothing was launched and no ledger was written; the preview checks "
+                "it again and binds it to its token"
             ),
         ]
     )
@@ -3222,6 +3344,7 @@ def _coordinated_token(
         str(path),
         identity,
         len(runs) + 1,
+        frozen.vetting_sha256,
     )
 
 
@@ -3236,6 +3359,11 @@ def cmd_coordinate_preview(args: argparse.Namespace) -> int:
     )
     if frozen.again is not None:
         _shown(coordinate.coverage_lines(frozen.again))
+    _shown(
+        coordinate.vetting_lines(
+            frozen.vetting, frozen.vetting_unreadable, frozen.packet
+        )
+    )
     if frozen.inputs is not None:
         _shown(coordinate.client_input_lines(frozen.inputs, frozen.descriptor))
     _shown(
@@ -3406,11 +3534,12 @@ def _launch_locked(
                 raise refusal(
                     "dispatch.changed",
                     "what the owner confirmed (the descriptor, the packet, the "
-                    "client and its file, its environment and working directory, "
-                    "the ledger directory, or the runs recorded for this review) is "
-                    "not what would be launched; nothing was written or started. "
-                    "Show a new preview",
+                    "coordinator's inspection of it, the client and its file, its "
+                    "environment and working directory, the ledger directory, or "
+                    "the runs recorded for this review) is not what would be "
+                    "launched; nothing was written or started. Show a new preview",
                 )
+            vetting = _vetting_again(frozen)
             baseline = _observe_checkout(frozen.prepared)
             record = coordinate.reserve(
                 descriptor=descriptor,
@@ -3421,6 +3550,7 @@ def _launch_locked(
                 established=here,
                 baseline=baseline,
                 launch_lock=lock_identity,
+                vetting=vetting.record(),
             )
             held.create(record)
     except OSError as exc:
@@ -3488,6 +3618,38 @@ def _launch_locked(
     return EXIT_OK if after.state == "returned" and matched else EXIT_NOT_READY
 
 
+def _vetting_again(frozen: _Frozen) -> coordinate.VettingFile:
+    """The coordinator's inspection, read again immediately before the reservation.
+
+    It must still be the record the preview showed and the token binds, and still
+    a complete, eligible determination of the frozen bytes; otherwise nothing is
+    written or started.
+    """
+    vetting, unreadable = _read_vetting(frozen.launch)
+    problems = coordinate.vetting_problems(
+        vetting,
+        unreadable,
+        descriptor=frozen.descriptor,
+        packet=frozen.packet,
+        again=frozen.again,
+    )
+    if (
+        problems
+        or vetting is None
+        or frozen.vetting is None
+        or vetting.sha256 != frozen.vetting.sha256
+    ):
+        raise refusal(
+            "dispatch.changed",
+            "the coordinator's inspection of the frozen packet changed after it was "
+            "checked, or is no longer a complete, eligible determination of the "
+            "frozen bytes"
+            + (": " + "; ".join(problems) if problems else "")
+            + "; nothing was written or started. Show a new preview",
+        )
+    return vetting
+
+
 def _reserved_again(
     held: ledger.Ledger, here: str, key_id: str, record: dispatch.Record
 ) -> dispatch.Record:
@@ -3552,11 +3714,39 @@ def _record_not_started(
     except _WRITE_FAILURES as exc:
         _err(
             "omnitient review coordinate: the reservation could not be recorded as "
-            "failed and stays pending; no process exists, so its launch lock is free "
-            "once this command ends, and 'omnitient review coordinate reconcile' "
-            "records it"
+            "failed and stays pending; no process exists"
         )
         _shown([f"    {_failure_text(exc)}"])
+        try:
+            kept = headless.preserve_not_started(
+                Path(record.bundle or ""),
+                key_id=key_id,
+                run=record.run,
+                descriptor=coordinate.section_of(record).descriptor,
+                reason=reason,
+            )
+        except OSError as error:
+            _shown(
+                [
+                    (
+                        f"    the proof could not be kept beside the launch either "
+                        f"({error}): without it the reservation cannot be told from "
+                        "a launch whose start was lost, and it stays pending"
+                    )
+                ]
+            )
+        else:
+            _shown(
+                [
+                    (
+                        f"    the proof that no process was started is kept in "
+                        f"{kept}; once the ledger can be written, 'omnitient review "
+                        "coordinate reconcile --evidence' with that file records the "
+                        "reservation as failed, after the launch lock shows that "
+                        "this adapter is gone"
+                    )
+                ]
+            )
         return EXIT_REFUSED
     _out(f"omnitient review coordinate: run {after.run:02d} is now {after.state}")
     _show_coordinated(after)
@@ -3608,17 +3798,30 @@ def cmd_coordinate_reconcile(args: argparse.Namespace) -> int:
         before = _run_of(held, args.key, args.run)
         section = coordinate.section_of(before)  # the protocol fence
         decision = None
+        never_started: str | None = None
         if args.evidence is not None:
             raw = _read_launch_file(
                 args.evidence.parent, args.evidence.name, coordinate.MAX_EVIDENCE_BYTES
             )
-            decision = coordinate.decide(
-                section.descriptor, coordinate.parse_evidence(raw, before)
-            )
+            if coordinate.preserved_schema(raw) == coordinate.NOT_STARTED_SCHEMA:
+                never_started = coordinate.parse_not_started(raw, before)
+            else:
+                decision = coordinate.decide(
+                    section.descriptor, coordinate.parse_evidence(raw, before)
+                )
         at = ops.timestamp(_now())
         launch = Path(before.bundle) if before.bundle else None
         with headless.probe_lock(launch, section.process) as lock:
-            if decision is not None:
+            if never_started is not None:
+                after = coordinate.recovered_not_started(
+                    before,
+                    never_started,
+                    session_id=args.session_id,
+                    at=at,
+                    observation=_observation_after(before),
+                    lock=lock,
+                )
+            elif decision is not None:
                 after = coordinate.recovered(
                     before,
                     decision,
@@ -4537,6 +4740,53 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_coordinate_freeze)
 
     p = coordinate_sub.add_parser(
+        "inspect",
+        help="print the reading plan by which the coordinator reads the frozen "
+        "packet in full, as untrusted data; writes nothing",
+    )
+    launch_option(p)
+    coordinated_options(p)
+    _escape_usage_errors(p)
+    p.set_defaults(func=cmd_coordinate_inspect)
+
+    p = coordinate_sub.add_parser(
+        "vet",
+        help="record, once, the coordinator's determination about the frozen packet "
+        "it inspected; launches nothing and writes no ledger",
+    )
+    launch_option(p)
+    p.add_argument(
+        "--packet-sha256",
+        required=True,
+        metavar="HEX",
+        help="the SHA-256 of the packet the coordinator inspected, as 'inspect' "
+        "printed it",
+    )
+    p.add_argument(
+        "--inspection",
+        required=True,
+        choices=coordinate.INSPECTIONS,
+        help="whether the coordinator read the whole packet under the reading plan",
+    )
+    p.add_argument(
+        "--determination",
+        required=True,
+        choices=coordinate.DETERMINATIONS,
+        help="whether the coordinator found the packet free of earlier review "
+        "material and other excluded input (eligible), found such material "
+        "(ineligible), or could not tell (uncertain)",
+    )
+    p.add_argument(
+        "--note",
+        required=True,
+        metavar="TEXT",
+        help="what the determination rests on, in one line",
+    )
+    coordinated_options(p)
+    _escape_usage_errors(p)
+    p.set_defaults(func=cmd_coordinate_vet)
+
+    p = coordinate_sub.add_parser(
         "preview", help="show what one launch would do; writes nothing"
     )
     launch_option(p)
@@ -4580,9 +4830,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = coordinate_sub.add_parser(
         "reconcile",
-        help="record a pending coordinated launch, once its launch lock shows that "
-        "no process of it runs: from the adapter's preserved completion evidence, "
-        "or as failed",
+        help="record a pending coordinated launch from process-owned evidence, once "
+        "its launch lock shows that no process of it runs: from the adapter's "
+        "preserved evidence, or as failed when its recorded completion shows that "
+        "the adapter observed the end; a run whose end is uncertain stays pending",
     )
     run_options(p)
     p.add_argument(
@@ -4602,8 +4853,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--evidence",
         type=Path,
         metavar="FILE",
-        help="the completion evidence the adapter preserved in the launch directory "
-        "when the ledger could not record it",
+        help="the completion evidence, or the proof that no process was started, "
+        "that the adapter preserved in the launch directory when the ledger could "
+        "not record it",
     )
     coordinated_options(p)
     _escape_usage_errors(p)

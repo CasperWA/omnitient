@@ -13,7 +13,7 @@ It reuses `omnitient review prepare` and its verified bundle unchanged ([review-
 It adds no readiness rule, records no approval, accepts nothing and closes no package.
 No reviewer was launched while this was built: the tests use a fixture dispatcher (section 8), and the live exercise needs the owner's separate authorization (section 9).
 The owner has resolved the two decisions of the package for the first pilot (section 7): the reviewer is requested by the model alias `opus` at high effort (D1), and read-only work is instructed and checked by the coordinator before and after the run (D2, section 4.2).
-The opt-in coordinated review protocol (dispatch protocol 3, decisions D3 and D4) is a separate route through the headless client, specified in [review-coordinate-contract.md](review-coordinate-contract.md). Its runs are records of schema version 5 in the same ledgers: this protocol reads and shows them, counts them in every whole-ledger check (so a coordinated run of the same review that may be active blocks a launch here, and the other way round), and never writes them (`dispatch.protocol_fenced`).
+The opt-in coordinated review protocol (dispatch protocol 3, decisions D3 and D4) is a separate route through the headless client, specified in [review-coordinate-contract.md](review-coordinate-contract.md). Its runs are records of schema version 6 (version 5 before its correction) in the same ledgers: this protocol reads and shows them, counts them in every whole-ledger check (so a coordinated run of the same review that may be active blocks a launch here, and the other way round), and never writes them (`dispatch.protocol_fenced`).
 
 ## 1. What is Omnitient's and what is the session's
 
@@ -350,7 +350,7 @@ These codes are part of the command-line interface; each is printed on standard 
 | `dispatch.handle_in_use` | The handle is already recorded for another run of the ledger (section 4) | `mark` |
 | `dispatch.handle_unverifiable` | A record of the ledger cannot be read or is missing, so it is not established that the handle is not recorded for another run; no handle is attached and the run stays pending (section 4, adversarial T-7) | `mark` |
 | `dispatch.report_unreadable` | The report file cannot be used (section 5.2) | `result` |
-| `dispatch.protocol_fenced` | The run is a run of the coordinated protocol (schema version 5), which only `omnitient review coordinate` writes; nothing is changed | `mark`, `result` |
+| `dispatch.protocol_fenced` | The run is a run of the coordinated protocol (schema version 5 or 6), which only `omnitient review coordinate` writes; nothing is changed | `mark`, `result` |
 
 Review completion accepts nothing: it does not record an approval, mark the candidate accepted or close the package, and the package file is not touched.
 

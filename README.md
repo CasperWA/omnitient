@@ -158,7 +158,7 @@ A package that is not ready for review, a ref that does not resolve or is ambigu
 Nothing is launched, fetched or changed in Git.
 See [docs/review-handoff-contract.md](docs/review-handoff-contract.md).
 Dispatching one regular review from a Claude Code session, with a durable record that prevents a second reviewer, is the project skill `/omnitient-review-dispatch`, specified in [docs/review-dispatch-contract.md](docs/review-dispatch-contract.md).
-The opt-in coordinated review protocol (dispatch protocol 3) freezes a complete inline review packet and a launch descriptor before the owner confirms, runs one headless reviewer through omnitient's own adapter, and records an attributed completion and a strict structured verdict; it is the project skill `/omnitient-review-coordinate`, specified in [docs/review-coordinate-contract.md](docs/review-coordinate-contract.md).
+The opt-in coordinated review protocol (dispatch protocol 3) freezes a complete inline review packet and a launch descriptor before the owner confirms, has the coordinator inspect the frozen packet in full and records that determination against its SHA-256, runs one headless reviewer through omnitient's own adapter, and records an attributed completion and a strict structured verdict; it is the project skill `/omnitient-review-coordinate`, specified in [docs/review-coordinate-contract.md](docs/review-coordinate-contract.md).
 
 ```bash
 omnitient review prepare --root repo=$HOME/src/my-repo --repo $HOME/src/my-repo --base origin/main --candidate my-branch --track regular --out /tmp/review-1 -- work/my-package

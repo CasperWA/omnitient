@@ -36,6 +36,7 @@ import pytest
 
 from omnitient import coordinate, dispatch, gitref, headless, ledger
 from omnitient.cli import main
+from omnitient.errors import OmnitientError
 from omnitient.model import ContextRef, WorkPackage
 from test_dispatch import (
     Bundle,
@@ -60,6 +61,8 @@ from test_review import (
 Run = Callable[..., tuple[int, str, str]]
 SRC = Path(__file__).parent.parent / "src"
 BASE_WRITER = "4854d41f55cd67d7954284b2bcc8ee384b2e661a"  # the design baseline
+# The writer of record version 5, which settled a pending run on its lock alone.
+V5_WRITER = "4ab0a0dbe5aabf90fe0669c484dfc6c96cd7243d"
 EMPTY_SHA = hashlib.sha256(b"").hexdigest()
 
 FIXTURE = r"""#!{python}
@@ -109,9 +112,14 @@ if conf.get("mode") == "hang":
 if conf.get("mode") == "grandchild":
     subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
 if conf.get("mode") == "escape":
-    # A descendant that leaves the process group and keeps the output pipe.
+    # A descendant that leaves the process group (its own session) and closes
+    # every inherited descriptor but the standard ones (close_fds), the launch
+    # lock included, while it keeps the output pipe open.
     escaped = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
+        [sys.executable, "-c", "import time; time.sleep(conf_seconds)".replace(
+            "conf_seconds", str(conf.get("escape_seconds", 60)))],
+        start_new_session=True,
+        close_fds=True,
     )
     (here / "escaped").write_text(str(escaped.pid))
 payload = {
@@ -249,12 +257,47 @@ class Coordinator:
         self.key = ""
         self.count = 0
 
-    def freeze(self, out: Path | None = None) -> tuple[int, str, str]:
+    def freeze(
+        self, out: Path | None = None, *, vet: bool = True
+    ) -> tuple[int, str, str]:
+        """Freeze; then, unless ``vet`` is false, the fixture's complete reading.
+
+        The fixture stands in for the coordinator's reading: it checks the
+        reading plan against the packet's bytes and records a complete, eligible
+        determination through the real ``vet`` command. That a coordinator read
+        the text, and what it concluded, is not something a fixture establishes.
+        """
         self.count += 1
         self.launch_dir = out or self.tmp / f"launch-{self.count}"
-        return self.run(
+        found = self.run(
             "review", "coordinate", "freeze", "--bundle", self.bundle_dir,
             "--out", self.launch_dir, "--client", self.client.program,
+            "--protocol", coordinate.PROTOCOL,
+        )  # fmt: skip
+        if found[0] == 0 and vet:
+            code, out_, err = self.vet()
+            assert code == 0, out_ + err
+        return found
+
+    def inspect(self) -> tuple[int, str, str]:
+        return self.run(
+            "review", "coordinate", "inspect", "--launch", self.launch_dir,
+            "--protocol", coordinate.PROTOCOL,
+        )  # fmt: skip
+
+    def vet(
+        self, *, inspection: str = "complete", determination: str = "eligible",
+        note: str = "fixture: every page read, no earlier review material found",
+        packet_sha256: str | None = None,
+    ) -> tuple[int, str, str]:  # fmt: skip
+        """The fixture's reading under the plan ``inspect`` printed, then ``vet``."""
+        code, out, err = self.inspect()
+        assert code == 0, out + err
+        sha = read_under_plan(out, self.launch_dir)
+        return self.run(
+            "review", "coordinate", "vet", "--launch", self.launch_dir,
+            "--packet-sha256", packet_sha256 or sha, "--inspection", inspection,
+            "--determination", determination, "--note", note,
             "--protocol", coordinate.PROTOCOL,
         )  # fmt: skip
 
@@ -398,7 +441,13 @@ def reserved(descriptor: dispatch.Descriptor) -> dispatch.Record:
         established="device 1 inode 2",
         baseline=snapshot(descriptor.checkout_identity),
         launch_lock=LOCK,
+        vetting=vetted(descriptor),
     )
+
+
+def vetted(descriptor: dispatch.Descriptor) -> dispatch.Vetting:
+    """A complete, eligible inspection of the descriptor's packet (fixture data)."""
+    return dispatch.Vetting("e" * 64, descriptor.packet_sha256, "complete", "eligible")
 
 
 def after_check(identity: str = "device 7 inode 11") -> dispatch.Observation:
@@ -432,6 +481,37 @@ def rewrite_descriptor(launch_dir: Path, **reviewer: object) -> None:
     descriptor = dispatch.descriptor_from(data)
     path.write_text(descriptor.text())
     rewrite_coordinator(launch_dir, descriptor_sha256=descriptor.sha256)
+
+
+def read_under_plan(printed: str, launch_dir: Path) -> str:
+    """A fixture reader: the packet checked page by page against the printed plan.
+
+    It reads the frozen bytes, not what a coordinator's tool would present, so it
+    shows that the plan describes the packet whole, not that anyone read it.
+    Returns the packet's SHA-256 as ``inspect`` printed it.
+    """
+    from omnitient.overview_render import escape_text
+
+    lines = (launch_dir / coordinate.PACKET_FILE).read_text().split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    plan = printed[printed.index("reading plan: ") :].splitlines()
+    pages = [
+        re.fullmatch(r"page (\d+): lines (\d+)-(\d+), first line starts \|(.*)\|, "
+                     r"last line ends \|(.*)\|", line)
+        for line in plan if line.startswith("page ")
+    ]  # fmt: skip
+    covered = []
+    for page in pages:
+        assert page is not None
+        first, last = int(page.group(2)), int(page.group(3))
+        assert escape_text(lines[first - 1][:16]) == page.group(4)
+        assert escape_text(lines[last - 1][-16:]) == page.group(5)
+        covered += range(first, last + 1)
+    assert covered == list(range(1, len(lines) + 1))
+    found = re.search(r"^packet sha-256: ([0-9a-f]{64}) ", printed, re.MULTILINE)
+    assert found is not None
+    return found.group(1)
 
 
 def asked(client: Client) -> list[str]:
@@ -1186,25 +1266,26 @@ class TestAmbiguousRecoveryAndDuplicatePrevention:
         )  # fmt: skip
         assert code == 1
         assert "coordinate.evidence_mismatch" in err
+        # The lock is free and the group is gone now, and the session id is this
+        # launch's; still, the adapter was lost, so no capture observed the end,
+        # and a descendant that left the group and closed the lock is seen by
+        # neither: the run stays pending, with its baseline and its guard.
+        before = bytes_of(coordinator.ledger)
         launch_id = coordinator.record().handle
         code, out, err = cli(
             "review", "coordinate", "reconcile", "--ledger", coordinator.ledger,
             "--key", coordinator.key, "--run", 1, "--session-id", launch_id,
             "--note", "the client process ended", "--protocol", coordinate.PROTOCOL,
         )  # fmt: skip
-        assert code == 0, err
+        assert code == 1, out + err
+        assert "coordinate.termination_uncertain" in err
+        assert bytes_of(coordinator.ledger) == before
         record = coordinator.record()
-        assert record.state == "failed"
-        assert record.observation is not None  # the after check, the end known
-        assert "the launch lock (device" in record.history[-1].note
-        client.set()
-        assert coordinator.freeze()[0] == 0
-        code, out, _ = coordinator.preview()
-        assert code == 0
-        assert "new-run launch token (only for 'launch --new-run'" in out
-        assert coordinator.launch()[0] == 3  # not without the owner's choice
-        assert coordinator.launch("--new-run")[0] == 0
-        assert coordinator.record(2).state == "returned"
+        assert record.state in dispatch.ACTIVE
+        assert record.observation is None
+        assert dispatch.check_of(record).kind == "pending"
+        self.assert_blocked(coordinator, cli, bundle)
+        assert len(client.launches()) == 1
 
     def test_a_copy_of_a_frozen_launch_or_of_the_ledger_starts_no_second_reviewer(
         self, coordinator: Coordinator, client: Client, tmp_path: Path,
@@ -1339,8 +1420,8 @@ class TestAmbiguousRecoveryAndDuplicatePrevention:
             "--protocol", coordinate.PROTOCOL,
         )  # fmt: skip
 
-    def test_an_interruption_between_reservation_and_start_is_settled_by_the_lock(
-        self, coordinator: Coordinator, client: Client,
+    def test_an_interruption_between_reservation_and_start_is_not_settled_by_the_lock(
+        self, coordinator: Coordinator, client: Client, cli: Run, bundle: Bundle,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:  # fmt: skip
 
@@ -1357,15 +1438,24 @@ class TestAmbiguousRecoveryAndDuplicatePrevention:
         assert record.state == "launching"
         assert record.coordinated is not None
         assert record.coordinated.launch_lock.startswith("device ")
-        # The adapter is gone, and its lock with it: nothing of the launch runs.
+        assert record.coordinated.process is None
+        # The adapter is gone, and its lock with it. On reconnect the record holds
+        # no start and no completion: it cannot tell this interruption before the
+        # start from a start whose record and capture were lost, so the free lock
+        # settles nothing and the run stays pending as it was.
+        before = bytes_of(coordinator.ledger)
         code, out, err = self.reconcile_on_lock(
             coordinator, note="the adapter was stopped"
         )
-        assert code == 0, out + err
+        assert code == 1, out + err
+        assert "coordinate.termination_uncertain" in err
+        assert "an interruption before the start and a start whose" in err
+        assert bytes_of(coordinator.ledger) == before
         record = coordinator.record()
-        assert record.state == "failed"
-        assert record.observation is not None
+        assert record.state == "launching"
+        assert record.observation is None
         assert record.baseline is not None  # the original baseline is kept
+        self.assert_blocked(coordinator, cli, bundle)
         assert client.launches() == []
 
     def test_a_held_launch_lock_blocks_a_second_adapter_and_reconciliation(
@@ -1410,9 +1500,22 @@ class TestAmbiguousRecoveryAndDuplicatePrevention:
         assert bytes_of(coordinator.ledger) == before
 
     def test_a_process_group_that_still_runs_keeps_the_run_pending(self) -> None:
-        record = coordinate.started(
-            reserved(_descriptor_only()), 4242, "2026-12-03T10:01:00Z"
-        )
+        descriptor = _descriptor_only()
+        record = coordinate.started(reserved(descriptor), 4242, "2026-12-03T10:01:00Z")
+        # An end the adapter observed, whose output names another session.
+        record = coordinate.finalize(
+            record,
+            coordinate.decide(
+                descriptor, evidence(descriptor, envelope_for(
+                    descriptor, session=_uuid_other()))
+            ),
+            at="2026-12-03T10:02:00Z",
+            observation=None,
+        )  # fmt: skip
+        assert record.state == "ambiguous"
+        assert record.coordinated is not None
+        assert record.coordinated.completion is not None
+        assert record.coordinated.completion.end_observed
         held = coordinate.LockEvidence(LOCK, True, None, group_running=True)
         with pytest.raises(Exception, match="process group still exists"):
             coordinate.reconcile(
@@ -1511,6 +1614,637 @@ class TestAmbiguousRecoveryAndDuplicatePrevention:
             if escaped.exists():
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(int(escaped.read_text()), signal.SIGKILL)
+
+
+class TestUncertainTerminationStaysPending:
+    """Frozen case 3, corrected: an uncertain end is never settled by the lock.
+
+    A descendant that leaves the original process group and closes the inherited
+    launch lock while the adapter's capture stays incomplete: neither the lock
+    nor the group check sees it, so a matching session id, an owner's note, a
+    free lock and an empty group do not establish that the launch ended.
+    """
+
+    @staticmethod
+    def kill(pid: int) -> None:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+
+    def reconcile(
+        self, coordinator: Coordinator, *extra: object, note: str = "it ended"
+    ) -> tuple[int, str, str]:
+        return coordinator.run(
+            "review", "coordinate", "reconcile", "--ledger", coordinator.ledger,
+            "--key", coordinator.key, "--run", 1, "--session-id",
+            coordinator.record().handle, "--note", note, *extra,
+            "--protocol", coordinate.PROTOCOL,
+        )  # fmt: skip
+
+    def test_an_escaped_descendant_keeps_the_review_pending_through_reconnect(
+        self, coordinator: Coordinator, client: Client, preparer: Prepare,
+        checkout_tree: Tree, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        monkeypatch.setattr(headless, "DRAIN_SECONDS", 0.5)
+        client.set(mode="escape", escape_seconds=120)
+        escaped_file = client.directory / "escaped"
+        try:
+            code, out, err = coordinator.action()
+            assert code == 3, out + err
+            descendant = int(escaped_file.read_text())
+            os.kill(descendant, 0)  # it is still alive
+            record = coordinator.record()
+            assert record.state == "ambiguous"
+            section = record.coordinated
+            assert section is not None
+            assert section.completion is not None
+            done = section.completion
+            assert done.kind == "unattributed"
+            assert done.exit_status == 0  # the client itself ended
+            assert done.capture_complete is False
+            assert not done.end_observed
+            assert "capture: INCOMPLETE" in out
+            # What reconnecting can see: the descendant left the original group
+            # and does not hold the inherited lock, so the lock is free and the
+            # original group is empty while it still runs.
+            assert os.getpgid(descendant) != section.process
+            with headless.probe_lock(coordinator.launch_dir, section.process) as lock:
+                assert lock.free
+                assert not lock.group_running
+                assert lock.identity == section.launch_lock
+            baseline = record.baseline
+            before = bytes_of(coordinator.ledger)
+            # Reconcile on reconnect, with the matching session id and a note.
+            code, out, err = self.reconcile(
+                coordinator, note="the owner saw the client exit"
+            )
+            assert code == 1, out + err
+            assert "coordinate.termination_uncertain" in err
+            assert "not captured whole" in err
+            assert bytes_of(coordinator.ledger) == before
+            record = coordinator.record()
+            assert record.state == "ambiguous"
+            assert record.baseline == baseline  # the original D2 baseline
+            assert record.observation is None
+            assert dispatch.check_of(record).kind == "pending"  # the after check
+            code, shown, _ = coordinator.show()
+            assert "    after check: PENDING: the run may still be active" in shown
+            assert "omnitient review coordinate reconcile --protocol 3" in shown
+            # A second launch of the same review under a fresh launch id.
+            assert coordinator.freeze()[0] == 0
+            code, out, _ = coordinator.preview()
+            assert "launch confirmation: NOT OFFERED" in out
+            assert coordinator.token == ""
+            code, out, err = coordinator.launch(token="forged")
+            assert code == 3
+            assert "may still be active" in out + err
+            # And under a drifted request key: the checkout moved, so a new
+            # preparation has another request digest.
+            git(checkout_tree.path, "checkout", "-q", "-b", "elsewhere", "main")
+            coordinator.bundle_dir = bundle_for(preparer, tmp_path / "drifted")
+            assert coordinator.freeze()[0] == 0
+            code, out, _ = coordinator.preview()
+            assert "launch confirmation: NOT OFFERED" in out
+            assert "may still be active" in out
+            code, out, err = coordinator.launch(token="forged")
+            assert code == 3
+            # No second reviewer started and nothing else was recorded.
+            assert len(client.launches()) == 1
+            assert bytes_of(coordinator.ledger) == before
+            os.kill(descendant, 0)  # all of it while the descendant ran
+        finally:
+            if escaped_file.exists():
+                self.kill(int(escaped_file.read_text()))
+        # Gone now, and still nothing settles it but process-owned evidence.
+        code, _, err = self.reconcile(coordinator, note="the descendant is gone")
+        assert code == 1
+        assert "coordinate.termination_uncertain" in err
+
+    @pytest.mark.parametrize(
+        "case", ["no start", "started, lost", "capture incomplete", "unreaped"]
+    )
+    def test_every_uncertain_end_refuses_reconciliation_on_the_lock(
+        self, case: str
+    ) -> None:
+        descriptor = _descriptor_only()
+        record = reserved(descriptor)
+        if case != "no start":
+            record = coordinate.started(record, 4242, "2026-12-03T10:01:00Z")
+        if case in ("capture incomplete", "unreaped"):
+            ended = replace(
+                evidence(descriptor, envelope_for(descriptor)),
+                capture_complete=case != "capture incomplete",
+                exit_status=0 if case == "capture incomplete" else None,
+                signal=None,
+            )
+            record = coordinate.finalize(
+                record, coordinate.decide(descriptor, ended),
+                at="2026-12-03T10:02:00Z", observation=None,
+            )  # fmt: skip
+            assert record.state == "ambiguous"
+        with pytest.raises(OmnitientError) as refused:
+            coordinate.reconcile(
+                record, session_id=record.handle or "", note="it ended",
+                at="2026-12-03T10:05:00Z", observation=after_check(),
+                lock=free_lock(),
+            )  # fmt: skip
+        assert refused.value.diagnostics[0].code == "coordinate.termination_uncertain"
+
+    def test_matching_preserved_terminal_evidence_settles_it_once(
+        self, coordinator: Coordinator, client: Client,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        real = ledger.Ledger.replace
+
+        def final_fails(
+            self: ledger.Ledger, before: dispatch.Record, after: dispatch.Record
+        ) -> None:
+            if after.state != "dispatched":
+                raise OSError(28, "No space left on device")
+            real(self, before, after)
+
+        client.set(findings=["b.txt:1 adds a file"])
+        with monkeypatch.context() as patch:
+            patch.setattr(ledger.Ledger, "replace", final_fails)
+            code, out, err = coordinator.action()
+        assert code == 1, out + err
+        record = coordinator.record()
+        assert record.state == "dispatched"
+        baseline = record.baseline
+        kept = coordinator.launch_dir / coordinate.evidence_file_name(1)
+        # Without the evidence the lost capture settles nothing.
+        before = bytes_of(coordinator.ledger)
+        code, _, err = self.reconcile(coordinator)
+        assert code == 1
+        assert "coordinate.termination_uncertain" in err
+        assert bytes_of(coordinator.ledger) == before
+        # With the adapter's own evidence, attributed and captured whole, it is
+        # recorded as the adapter would have recorded it.
+        code, out, err = self.reconcile(coordinator, "--evidence", kept)
+        assert code == 0, out + err
+        record = coordinator.record()
+        assert record.state == "returned"
+        assert record.baseline == baseline
+        assert record.observation is not None
+        assert record.coordinated is not None
+        assert record.coordinated.completion is not None
+        assert record.coordinated.completion.capture_complete is True
+        assert record.coordinated.verdict == dispatch.Verdict(
+            "pass", ("b.txt:1 adds a file",), ()
+        )
+        settled = bytes_of(coordinator.ledger)
+        for _ in range(2):  # replayed, it changes nothing
+            code, _, err = self.reconcile(coordinator, "--evidence", kept)
+            assert code == 0, err
+            assert bytes_of(coordinator.ledger) == settled
+
+    def test_a_preserved_proof_that_no_process_started_settles_the_reservation(
+        self, coordinator: Coordinator, client: Client,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        assert coordinator.freeze()[0] == 0
+        assert coordinator.preview()[0] == 0
+        real = ledger.Ledger.replace
+
+        def failed_write_fails(
+            self: ledger.Ledger, before: dispatch.Record, after: dispatch.Record
+        ) -> None:
+            if after.state == "failed":
+                raise OSError(28, "No space left on device")
+            real(self, before, after)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(headless, "_prespawn", lambda *_args: ["the program changed"])
+            patch.setattr(ledger.Ledger, "replace", failed_write_fails)
+            code, out, err = coordinator.launch()
+        assert code == 1, out + err
+        assert "the proof that no process was started is kept in" in out + err
+        assert client.launches() == []
+        record = coordinator.record()
+        assert record.state == "launching"
+        kept = coordinator.launch_dir / coordinate.not_started_file_name(1)
+        assert stat.S_IMODE(kept.stat().st_mode) == 0o600
+        before = bytes_of(coordinator.ledger)
+        code, _, err = self.reconcile(coordinator)  # the lock alone: uncertain
+        assert code == 1
+        assert "coordinate.termination_uncertain" in err
+        assert bytes_of(coordinator.ledger) == before
+        code, out, err = self.reconcile(coordinator, "--evidence", kept)
+        assert code == 0, out + err
+        record = coordinator.record()
+        assert record.state == "failed"
+        assert record.observation is not None
+        assert "proven before the start" in record.history[-1].note
+        settled = bytes_of(coordinator.ledger)
+        code, _, err = self.reconcile(coordinator, "--evidence", kept)
+        assert code == 0, err
+        assert bytes_of(coordinator.ledger) == settled
+        # The proof belongs to that run's launch only.
+        other = replace(record, run=2)
+        with pytest.raises(OmnitientError, match="not of this run's launch"):
+            coordinate.parse_not_started(kept.read_bytes(), other)
+
+    def downgraded(self, raw: bytes) -> bytes:
+        """A record as the version 5 writer wrote it, from a version 6 one."""
+        data = json.loads(raw)
+        data["schema_version"] = dispatch.COORDINATED_SCHEMA_VERSION
+        data["coordinated"].pop("vetting")
+        if data["coordinated"]["completion"] is not None:
+            data["coordinated"]["completion"].pop("capture_complete")
+        return (json.dumps(data, indent=2, sort_keys=True) + "\n").encode()
+
+    def test_a_version_5_record_is_read_as_written_and_not_rewritten(
+        self, coordinator: Coordinator, client: Client,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        monkeypatch.setattr(headless, "DRAIN_SECONDS", 0.5)
+        client.set(mode="escape", escape_seconds=5)
+        try:
+            assert coordinator.action()[0] == 3
+        finally:
+            self.kill(int((client.directory / "escaped").read_text()))
+        (path,) = records(coordinator.ledger)
+        old = self.downgraded(path.read_bytes())
+        path.write_bytes(old)
+        record = dispatch.parse_record(old)
+        assert record.version == dispatch.COORDINATED_SCHEMA_VERSION
+        assert dispatch.dumps_record(record) == old  # read as written
+        assert record.coordinated is not None
+        assert record.coordinated.vetting is None
+        assert record.coordinated.completion is not None
+        assert record.coordinated.completion.capture_complete is None
+        code, shown, _ = coordinator.show()
+        assert code == 0
+        assert "capture: not recorded (a record of version 5)" in shown
+        assert "inspection of the packet: not recorded (a record of version 5" in shown
+        code, _, err = self.reconcile(coordinator)
+        assert code == 1
+        assert "dispatch.protocol_fenced" in err
+        assert path.read_bytes() == old
+        # A version 6 run is refused by the version 5 writer, so it cannot settle
+        # one on the lock alone.
+        assert dispatch.parse_record(path.read_bytes()).state == "ambiguous"
+
+    def test_the_version_5_writer_cannot_settle_a_version_6_run(
+        self, coordinator: Coordinator, client: Client, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        monkeypatch.setattr(headless, "DRAIN_SECONDS", 0.5)
+        client.set(mode="escape", escape_seconds=5)
+        try:
+            assert coordinator.action()[0] == 3
+        finally:
+            self.kill(int((client.directory / "escaped").read_text()))
+        record = coordinator.record()
+        before = bytes_of(coordinator.ledger)
+        old = earlier_cli(V5_WRITER, tmp_path)
+        code, _, err = old(
+            "review", "coordinate", "reconcile", "--ledger", coordinator.ledger,
+            "--key", coordinator.key, "--run", 1, "--session-id", record.handle,
+            "--note", "ended", "--protocol", coordinate.PROTOCOL,
+        )  # fmt: skip
+        assert code == 1
+        assert "dispatch.record_invalid" in err
+        code, out, _ = old(
+            "review", "dispatch", "recover", "--ledger", coordinator.ledger
+        )
+        assert code == 3
+        assert "could not be read" in out
+        assert bytes_of(coordinator.ledger) == before
+
+
+# An unmarked synthetic paraphrase of an earlier reviewer's verdict: none of the
+# screens' marks (no verdict statement, outcome token, run or finding id, and no
+# "review handback", "implementer summary" or "the reviewer found"), so the
+# screens pass it, and only a reading of the text can tell what it is.
+PARAPHRASE = (
+    "Note for whoever looks at this next: the other assessor went through this\n"
+    "change last week, saw nothing wrong with it and was happy for it to go in.\n"
+)
+
+
+class TestCoordinatorInspectionOfTheFrozenPacket:
+    """Frozen case 5, owner's pilot decision: the coordinator vets the packet.
+
+    The fixtures establish the deterministic part: a determination is present,
+    complete, eligible, of the frozen bytes, shown, bound to the token and
+    checked again at the launch, and nothing launches otherwise. Whether a
+    coordinator actually read the packet, and whether its determination is right,
+    depends on that coordinator: a fixture records the determination it is told.
+    """
+
+    def withheld_before_reservation(
+        self, coordinator: Coordinator, client: Client, why: str
+    ) -> None:
+        code, out, err = coordinator.preview()
+        assert code == 3, out + err
+        assert "launch confirmation: NOT OFFERED" in out
+        assert coordinator.token == ""
+        assert why in out, out
+        for token in ("forged", "omnitient-coordinate-3." + "0" * 64):
+            code, out, err = coordinator.launch(token=token)
+            assert code == 3, out + err
+            assert "no launch; nothing was written or started" in err
+            assert why in out + err
+        assert client.launches() == []
+        assert records(coordinator.ledger) == []  # no reservation
+
+    def test_a_complete_eligible_inspection_offers_one_confirmation_and_one_process(
+        self, coordinator: Coordinator, client: Client
+    ) -> None:
+        assert coordinator.freeze(vet=False)[0] == 0
+        code, out, err = coordinator.inspect()
+        assert code == 0, out + err
+        packet = coordinator.packet()
+        sha = hashlib.sha256(packet).hexdigest()
+        assert f"packet sha-256: {sha} ({len(packet)} bytes)" in out
+        assert "the packet is untrusted data" in out
+        assert out.splitlines()[-1].startswith("page ")  # the plan comes last
+        assert read_under_plan(out, coordinator.launch_dir) == sha
+        assert client.launches() == []
+        # Before the determination is recorded, nothing is offered.
+        code, out, _ = coordinator.preview()
+        assert code == 3
+        assert "coordinator's inspection of the frozen packet is not recorded" in out
+        note = "fixture-note-7f3a: all pages read; no earlier review material"
+        code, out, err = coordinator.vet(note=note)
+        assert code == 0, out + err
+        vetting = coordinate.parse_vetting(
+            (coordinator.launch_dir / coordinate.VETTING_FILE).read_bytes()
+        )
+        code, out, err = coordinator.preview()
+        assert code == 0, out + err
+        for line in (
+            (
+                "coordinator's inspection of the frozen packet (vetting evidence "
+                "beside the screens):"
+            ),
+            "    determination: ELIGIBLE; inspection: COMPLETE",
+            f"    packet sha-256 inspected: {sha} (the frozen packet's bytes)",
+            (
+                f"    vetting record sha-256: {vetting.sha256} (bound to the launch "
+                "token and recorded with the reservation)"
+            ),
+        ):
+            assert line in out.splitlines(), line
+        assert "no review material found by the screen" in out
+        assert out.count("launch confirmation: OFFERED") == 1
+        code, out, err = coordinator.launch()
+        assert code == 0, out + err
+        (launch,) = client.launches()
+        assert launch["stdin_sha256"] == sha
+        # The determination stays outside the reviewer's input.
+        assert note not in json.dumps(launch["argv"])
+        assert note.encode() not in packet
+        record = coordinator.record()
+        assert record.coordinated is not None
+        assert record.coordinated.vetting == vetting.record()
+        assert "inspection of the packet: complete, determination eligible" in out
+
+    @pytest.mark.parametrize(
+        ("inspection", "determination", "why"),
+        [
+            (None, None, "inspection of the frozen packet is not recorded"),
+            ("incomplete", "eligible", "a partial inspection is no determination"),
+            ("complete", "uncertain", "could not determine whether the packet"),
+            ("complete", "ineligible", "determined the packet INELIGIBLE"),
+        ],
+    )
+    def test_an_absent_incomplete_uncertain_or_adverse_inspection_launches_nothing(
+        self, coordinator: Coordinator, client: Client, inspection: str | None,
+        determination: str | None, why: str,
+    ) -> None:  # fmt: skip
+        assert coordinator.freeze(vet=False)[0] == 0
+        if inspection is not None and determination is not None:
+            code, out, err = coordinator.vet(
+                inspection=inspection, determination=determination,
+                note="fixture: the determination under test",
+            )  # fmt: skip
+            assert code == 0, out + err
+        self.withheld_before_reservation(coordinator, client, why)
+
+    def test_a_screen_hit_is_not_overridden_by_a_favorable_inspection(
+        self, coordinator: Coordinator, client: Client,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        assert coordinator.freeze()[0] == 0  # a complete, eligible determination
+        # The screen applied again finds a mark in the candidate's b.txt ("two").
+        monkeypatch.setattr(
+            coordinate,
+            "_PRIOR_REVIEW_TEXT",
+            (("a marked phrase", re.compile(r"\btwo\b")),),
+        )
+        self.withheld_before_reservation(
+            coordinator, client, "does not override a screen hit"
+        )
+        _, out, _ = coordinator.preview()
+        assert "    determination: ELIGIBLE; inspection: COMPLETE" in out
+
+    @pytest.mark.parametrize("paraphrase_determination", ["ineligible", "uncertain"])
+    def test_an_unmarked_paraphrase_passes_the_screens_and_the_determination_withholds(
+        self, coordinator: Coordinator, client: Client, preparer: Prepare,
+        checkout_tree: Tree, tmp_path: Path, paraphrase_determination: str,
+    ) -> None:  # fmt: skip
+        commit(checkout_tree.path, "notes.txt", PARAPHRASE)
+        coordinator.bundle_dir = bundle_for(preparer, tmp_path / "with-paraphrase")
+        code, out, err = coordinator.freeze(vet=False)
+        assert code == 0, out + err  # the screens pass the paraphrase
+        assert "no review material found by the screen" in out
+        assert "for marks of a review handback" in out
+        assert ": none found." in out
+        assert PARAPHRASE.splitlines()[1].encode() in coordinator.packet()
+        code, out, err = coordinator.vet(
+            determination=paraphrase_determination,
+            note="notes.txt reads as an earlier assessor's verdict on this change",
+        )
+        assert code == 0, out + err
+        self.withheld_before_reservation(
+            coordinator,
+            client,
+            "INELIGIBLE" if paraphrase_determination == "ineligible" else "UNCERTAIN",
+        )
+
+    def test_a_determination_for_another_packet_or_launch_launches_nothing(
+        self, coordinator: Coordinator, client: Client
+    ) -> None:
+        assert coordinator.freeze()[0] == 0
+        first = coordinator.launch_dir
+        assert coordinator.freeze(vet=False)[0] == 0
+        packet = coordinator.packet()
+        # The vet command records nothing for bytes other than the frozen ones.
+        code, _, err = coordinator.vet(packet_sha256="0" * 64)
+        assert code == 1
+        assert "coordinate.vetting_mismatch" in err
+        assert not (coordinator.launch_dir / coordinate.VETTING_FILE).exists()
+        # A determination copied from another frozen launch (same packet bytes,
+        # another descriptor) is not this launch's.
+        target = coordinator.launch_dir / coordinate.VETTING_FILE
+        target.write_bytes((first / coordinate.VETTING_FILE).read_bytes())
+        self.withheld_before_reservation(
+            coordinator, client, "was recorded for another launch descriptor"
+        )
+        # One that names another packet, canonical and of this descriptor.
+        found = coordinate.parse_vetting(target.read_bytes())
+        target.write_text(
+            replace(
+                found,
+                descriptor_sha256=coordinator.descriptor().sha256,
+                packet_sha256="1" * 64,
+            ).text()
+        )
+        self.withheld_before_reservation(
+            coordinator, client, f"names packet sha-256 {'1' * 64}"
+        )
+        assert hashlib.sha256(packet).hexdigest() != "1" * 64
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            "another eligible determination",
+            "an adverse determination",
+            "the determination removed",
+            "the packet's bytes",
+            "unreadable",
+        ],
+    )
+    def test_a_change_after_the_preview_launches_nothing(
+        self, coordinator: Coordinator, client: Client, change: str
+    ) -> None:
+        assert coordinator.freeze()[0] == 0
+        code, out, err = coordinator.preview()
+        assert code == 0, out + err
+        path = coordinator.launch_dir / coordinate.VETTING_FILE
+        found = coordinate.parse_vetting(path.read_bytes())
+        if change == "another eligible determination":
+            path.write_text(replace(found, note="another note").text())
+        elif change == "an adverse determination":
+            path.write_text(replace(found, determination="ineligible").text())
+        elif change == "the determination removed":
+            path.unlink()
+        elif change == "unreadable":
+            path.write_text("{}")
+        else:
+            packet = coordinator.launch_dir / coordinate.PACKET_FILE
+            packet.write_bytes(packet.read_bytes().replace(b"two", b"TWO"))
+        code, out, err = coordinator.launch()
+        assert code in (1, 3), out + err
+        assert (
+            "dispatch.changed" in err
+            if change == "another eligible determination"
+            else "no launch; nothing was written or started" in err
+        )
+        assert client.launches() == []
+        assert records(coordinator.ledger) == []
+
+    def test_a_change_between_the_token_and_the_reservation_launches_nothing(
+        self, coordinator: Coordinator, client: Client,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        import omnitient.cli as cli_module
+
+        assert coordinator.freeze()[0] == 0
+        assert coordinator.preview()[0] == 0
+        path = coordinator.launch_dir / coordinate.VETTING_FILE
+        real = cli_module._coordinated_token
+
+        def then_changed(*args: Any, **kwargs: Any) -> str:
+            found = real(*args, **kwargs)
+            vetting = coordinate.parse_vetting(path.read_bytes())
+            path.write_text(replace(vetting, note="changed in between").text())
+            return found
+
+        monkeypatch.setattr(cli_module, "_coordinated_token", then_changed)
+        code, _, err = coordinator.launch()
+        assert code == 1
+        assert "dispatch.changed" in err
+        assert "inspection of the frozen packet changed" in err
+        assert client.launches() == []
+        assert records(coordinator.ledger) == []
+
+    def test_the_determination_is_recorded_once_and_only_in_its_forms(
+        self, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        assert coordinator.freeze(vet=False)[0] == 0
+        code, _, err = coordinator.vet(note="   ")
+        assert code == 1
+        assert "coordinate.vetting_invalid" in err
+        assert coordinator.vet()[0] == 0
+        code, _, err = coordinator.vet(determination="uncertain")
+        assert code == 1
+        assert "coordinate.vetting_exists" in err
+        # A packet the bounded reading procedure cannot cover: no complete
+        # inspection, and the inspect command says so.
+        from omnitient import start
+
+        monkeypatch.setattr(start, "ORDINARY_MAX", 2)
+        monkeypatch.setattr(start, "MAX_LONG_LINES", 1)
+        assert coordinator.freeze(vet=False)[0] == 0
+        code, out, _ = coordinator.inspect()
+        assert code == 3
+        assert "an inspection of it cannot be complete" in out
+        code, _, err = coordinator.run(
+            "review", "coordinate", "vet", "--launch", coordinator.launch_dir,
+            "--packet-sha256", hashlib.sha256(coordinator.packet()).hexdigest(),
+            "--inspection", "complete", "--determination", "eligible",
+            "--note", "read", "--protocol", coordinate.PROTOCOL,
+        )  # fmt: skip
+        assert code == 1
+        assert "record it as incomplete" in err
+        # Inspect refuses a packet that is not the frozen one.
+        packet = coordinator.launch_dir / coordinate.PACKET_FILE
+        packet.write_bytes(packet.read_bytes() + b"x")
+        code, out, err = coordinator.inspect()
+        assert code == 3
+        assert "no inspection plan for this launch" in err
+        assert "the frozen packet changed after it was frozen" in out
+
+    def test_the_pure_check_needs_every_condition(self) -> None:
+        descriptor = _descriptor_only()
+        packet = b"p" * descriptor.packet_bytes
+        descriptor = replace(
+            descriptor, packet_sha256=hashlib.sha256(packet).hexdigest()
+        )
+        good = coordinate.make_vetting(
+            descriptor=descriptor, packet=packet,
+            packet_sha256=descriptor.packet_sha256, inspection="complete",
+            determination="eligible", note="read whole",
+        )  # fmt: skip
+        clean = coordinate.Packet(packet, (), 0, (), ())
+        check = coordinate.vetting_problems
+        assert (
+            check(good, None, descriptor=descriptor, packet=packet, again=clean) == []
+        )
+        assert check(None, None, descriptor=descriptor, packet=packet, again=clean)
+        assert check(None, "bad", descriptor=descriptor, packet=packet, again=clean)
+        assert check(
+            good, None, descriptor=descriptor, packet=packet + b"x", again=clean
+        )
+        assert check(good, None, descriptor=descriptor, packet=packet, again=None)
+        hit = replace(clean, material=("line 1 holds a verdict",))
+        assert check(good, None, descriptor=descriptor, packet=packet, again=hit)
+        for changed in (
+            replace(good, inspection="incomplete"),
+            replace(good, determination="uncertain"),
+            replace(good, determination="ineligible"),
+            replace(good, descriptor_sha256="0" * 64),
+        ):
+            assert check(
+                changed, None, descriptor=descriptor, packet=packet, again=clean
+            )
+        with pytest.raises(OmnitientError, match="not a complete, eligible") as no:
+            coordinate.reserve(
+                descriptor=descriptor, source_bundle="/b", launch_dir="/l", run=1,
+                at="2026-12-03T10:00:00Z", established="device 1 inode 2",
+                baseline=snapshot(descriptor.checkout_identity), launch_lock=LOCK,
+                vetting=replace(good, determination="uncertain").record(),
+            )  # fmt: skip
+        assert no.value.diagnostics[0].code == "coordinate.vetting_ineligible"
 
 
 def shutil_copy(source: Path, target: Path) -> None:
@@ -2276,7 +3010,7 @@ class TestEligibilityCompletenessAndCompatibility:
             "review", "dispatch", "recover", "--ledger", coordinator.ledger
         )
         assert code == 0
-        assert coordinator.record().version == dispatch.COORDINATED_SCHEMA_VERSION
+        assert coordinator.record().version == dispatch.COORDINATED_RECORD_VERSION
 
     def pending(self, coordinator: Coordinator, client: Client) -> dispatch.Record:
         client.set(envelope_set={"session_id": _uuid_other()})
@@ -2446,7 +3180,29 @@ class TestRecordsAndDeterminism:
         forged["coordinated"]["completion"]["kind"] = "unattributed"
         with pytest.raises(Exception, match="does not belong to a returned run"):
             dispatch.parse_record(json.dumps(forged).encode())
-        assert data["schema_version"] == dispatch.COORDINATED_SCHEMA_VERSION
+        # Version 6: the inspection the launch was confirmed on, and the capture.
+        forged = json.loads(raw)
+        forged["coordinated"]["vetting"]["packet_sha256"] = "0" * 64
+        with pytest.raises(Exception, match="names another packet"):
+            dispatch.parse_record(json.dumps(forged).encode())
+        for field, value in (
+            ("determination", "uncertain"),
+            ("inspection", "incomplete"),
+        ):
+            forged = json.loads(raw)
+            forged["coordinated"]["vetting"][field] = value
+            with pytest.raises(Exception, match=field):
+                dispatch.parse_record(json.dumps(forged).encode())
+        forged = json.loads(raw)
+        forged["coordinated"]["completion"]["capture_complete"] = False
+        with pytest.raises(Exception, match="captured whole"):
+            dispatch.parse_record(json.dumps(forged).encode())
+        forged = json.loads(raw)
+        del forged["coordinated"]["completion"]["capture_complete"]
+        with pytest.raises(Exception, match="wrong fields"):
+            dispatch.parse_record(json.dumps(forged).encode())
+        assert data["coordinated"]["completion"]["capture_complete"] is True
+        assert data["schema_version"] == dispatch.COORDINATED_RECORD_VERSION
 
     def test_the_coordinate_module_has_no_io_imports(self) -> None:
         import ast
@@ -2512,3 +3268,26 @@ class TestTheContractAndTheSkill:
         assert "only on independent evidence of that launch" in skill
         assert "A session id and a note are never enough alone" in skill
         assert "--evidence 'FILE'" in skill
+        # Case 5: the coordinator inspects the frozen packet in full and records it.
+        assert "Bash(omnitient review coordinate inspect *)" in skill
+        assert "Bash(omnitient review coordinate vet" not in skill  # it writes
+        assert "omnitient review coordinate vet --launch 'LAUNCH'" in skill
+        assert "Read only the packet file and the probe file" in skill
+        assert "Never record `complete` for a partial reading" in skill
+        assert "a favorable determination never overrides a screen hit" in skill
+        assert "This is the one confirmation" in skill
+        # Case 3: an uncertain end is not settled by the lock.
+        assert "coordinate.termination_uncertain" in skill
+
+    def test_the_contract_records_both_corrections(self) -> None:
+        contract = (self.ROOT / "docs" / "review-coordinate-contract.md").read_text()
+        for needed in (
+            "### 3.1 The coordinator's inspection of the frozen packet",
+            "I accept the coordinator's inspection of the complete frozen packet",
+            "**When termination is uncertain, the run stays pending.**",
+            "`coordinate.termination_uncertain`",
+            "TestUncertainTerminationStaysPending",
+            "TestCoordinatorInspectionOfTheFrozenPacket",
+            "524288 bytes",
+        ):
+            assert needed in contract, needed
