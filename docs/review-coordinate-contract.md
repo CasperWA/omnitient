@@ -37,14 +37,14 @@ Validation, adjudication and wording stay offline and free of CLI I/O (`tests/te
 
 0. **Recover first.** `omnitient review dispatch recover --ledger DIR`, unchanged: it lists every run of the ledger that may still be active, coordinated runs included, and prints the ledger's identity, which the preview compares.
 1. **Prepare.** `omnitient review prepare --track regular --out NEW_DIR`, unchanged.
-2. **Freeze.** `omnitient review coordinate freeze --bundle DIR --out NEW_DIR [--client PROGRAM] --protocol 3` verifies the bundle, reads the change evidence from the repository, builds the packet, checks the client's inputs and writes, to a new private directory outside the repository, the packet (`packet.md`), the launch descriptor (`descriptor.json`) and the coordinator's own file (`coordinator.json`, which holds the local paths).
+2. **Freeze.** `omnitient review coordinate freeze --bundle DIR --out NEW_DIR [--client PROGRAM] --protocol 3` verifies the bundle, reads the change evidence from the repository, builds the packet, checks the client's inputs and writes, to a new private directory outside the repository, the packet (`packet.md`), the launch descriptor (`descriptor.json`) and the coordinator's own file (`coordinator.json`, which holds the local paths, the client program's file identity and the digest of the environment derived for it).
    A packet that cannot be delivered whole, or a client input that is not bounded, freezes nothing (exit 3, section 3).
-3. **Preview.** `omnitient review coordinate preview --launch DIR --ledger DIR --ledger-identity ID [--ledger-reconciled] --protocol 3` writes nothing.
-   It checks the frozen launch again (section 4), shows the comparison, the coverage, the descriptor, the requested reviewer, the exact process, the client's input sources, what is enforced, instructed and observed, the checkout as it is now and the recorded runs, and ends with `launch confirmation: OFFERED` and a token, or `NOT OFFERED` and every reason.
+3. **Preview.** `omnitient review coordinate preview --launch DIR --ledger DIR --ledger-identity ID [--ledger-reconciled] [--client PROGRAM] --protocol 3` writes nothing, and is safe on restored data: it runs no program a frozen launch names (section 4).
+   It checks the frozen launch again (section 4), shows the comparison, the coverage, the descriptor, the requested reviewer, the exact process, the client's input sources with the environment's values and the working directory's place, what is enforced, instructed and observed, the checkout as it is now and the recorded runs, and ends with `launch confirmation: OFFERED` and a token, or `NOT OFFERED` and every reason.
 4. **Confirm.** Only the owner's confirmation of that preview authorizes the launch.
-5. **Launch.** `omnitient review coordinate launch --launch DIR --ledger DIR --expect-token TOKEN [--new-run] --protocol 3` checks the frozen launch again, takes the ledger's lock, checks the token and the whole ledger, observes the checkout and records the reservation with its baseline (section 6); then, with the lock released, the adapter starts the one client process, records its start, delivers the packet and waits for the process to end; then the command decides what the process's own output establishes (sections 6 and 7) and records it under the lock, with the after check of the checkout when the end is confirmed.
+5. **Launch.** `omnitient review coordinate launch --launch DIR --ledger DIR --expect-token TOKEN [--new-run] [--client PROGRAM] --protocol 3` checks the frozen launch again, takes the launch lock (section 6.1), takes the ledger's lock, checks the token and the whole ledger, observes the checkout and records the reservation with its baseline (section 6); then, with the ledger's lock released, the adapter checks the process's inputs once more, starts the one client process, records its start, delivers the packet and waits, within bounds, for the process to end; then the command decides what the process's own output establishes (sections 6 and 7) and records it under the lock, with the after check of the checkout when the end is confirmed.
 6. **Report.** The launch prints the run as every later `omnitient review dispatch show --key KEY --run N` prints it: the coordinator's observation of the checkout first and apart, then the completion evidence, then the structured verdict with the findings and verification limits verbatim.
-   A run that stays pending is reconciled only on independent evidence of that launch (`omnitient review coordinate reconcile`, section 6.3).
+   A run that stays pending is reconciled only on independent evidence of that launch (`omnitient review coordinate reconcile --protocol 3`, section 6.3).
 
 The skill passes `--protocol=3` to every coordinated command; another value, or a command line that does not know the commands, stops before anything is read or written.
 The confirmation token is tagged `omnitient-coordinate-3`, so no confirmation of protocol 2 is accepted here and none of this protocol there.
@@ -60,26 +60,34 @@ One self-contained UTF-8 Markdown document, frozen before the owner's confirmati
 | C | The package's review-stage handoff, read from section D of the verified request at the place `review prepare` writes it, without the request's own lead paragraph (which points to the files beside it). It holds the objective, scope, exclusions, acceptance criteria and decisions with their rationale. |
 | D | The complete diff from the basis commit to the candidate commit, path by path, in one fixed form (no external diff, no text conversion, no rename detection, full object ids, fixed prefixes, three lines of context), whatever the repository's own settings say. |
 | E | The complete content at the candidate of every changed path that exists there. |
-| F | The coverage, and the end marker `End of coordinated review packet CANDIDATE12.` |
+| F | The complete content at the candidate of every required context the package handoff gives by reference (mode `reference`, required) that section E does not already hold: read from the candidate commit with Git, at the path its root names inside the repository, and checked against the SHA-256 the package pinned. |
+| G | The coverage, and the end marker `End of coordinated review packet CANDIDATE12.` |
 
 Every quoted part is in a fence longer than any run of backticks in it.
 The packet names no local path and asks for no file to be opened: it is the whole review input.
-It holds no earlier verdict and no implementer summary that the screen finds (below).
+It holds no earlier verdict and no implementer summary that the screens find (below).
+
+The required references are read from section C's context entries as the renderer writes them, outside every fenced block, so an embedded file cannot add one; an entry that does not say whether it is required, or does not name its file and SHA-256, makes the completeness of the packet impossible to establish and withholds the launch.
 
 **A launch is withheld**, and nothing is frozen, when any of these holds; each is shown with its place:
 
 | Reason | Shown as |
 | --- | --- |
 | The handoff is not where the verified request must hold it | the approved package content is missing |
-| More paths changed than can be read (2000) | `truncated comparison` |
+| More paths changed than can be read (2000), or more than their listing can hold | `truncated comparison` |
 | A changed path cannot be given as text: a binary change, a submodule, content that is not UTF-8, or content larger than the delivery budget | `required evidence omitted: PATH (STATUS): why` |
-| The screen of review material finds a mark of an earlier review in the handoff, a diff or a content: a verdict statement, a review outcome token, a review run identifier, or a finding or threat identifier | `excluded review material: line N of WHERE holds WHAT` |
+| A changed path, added, modified or deleted, that the credential exclusions of [o1-contract.md](o1-contract.md) section 6.1 name: neither its diff nor its content is read, so nothing of it reaches the packet, the coverage or the client | `required evidence omitted: PATH (STATUS): a credential path (why)` |
+| A required reference that cannot be carried whole: its root is not mapped in the bundle, it lies outside the repository under review, it is not a file of the candidate commit, its content there is not the pinned one, or it is binary, not UTF-8, a credential path or larger than the delivery budget | `required evidence omitted: the required context ID (ROOT:PATH): why` |
+| The screen of review material finds a mark of an earlier review in the handoff, a diff, a content or a required source: a verdict statement, a review outcome token, a review run identifier, or a finding or threat identifier | `excluded review material: line N of WHERE holds WHAT` |
+| The ambiguity screen finds, in the change evidence, a path named like a record of an earlier review (a `session-summaries` directory, a handback, a review or implementer summary) or a line that reads as a review handback, an implementer's or session summary, or an earlier reviewer's outcome or conclusion: whether it is excluded review material cannot be established | `ambiguous prior-review material: WHERE reads as WHAT` |
+| The change evidence read so far already exceeds the delivery budget (each Git output is read only up to what is left of it, and Git is stopped beyond) | `over the delivery budget: the change evidence read up to PATH already exceeds the budget` |
 | The packet is larger than the delivery budget (524288 bytes) | `over the delivery budget` |
 | Its estimate is larger than the context budget (150000 tokens at three bytes a token, which leaves the client's own system prompt and the reply room) | `over the context budget` |
 | A client input source is not bounded (section 5.2) | the source and why |
 
 Nothing is filtered out, cut short or replaced by a path for the reviewer to open: a packet that is not complete is not a packet.
-The coverage (`freeze` and `preview`) lists every path with its status, the sizes of its diff and content and whether it is included, the packet's size against both budgets, the omissions, and the result of the screen, which is evidence and not proof.
+The budget is enforced while the evidence is collected, not after: the raw listing is read only up to the bytes that 2001 entries can take, each diff only up to what is left of the delivery budget, and each content only after its size is known to fit, so a comparison larger than the budget is never held in memory before it is reported.
+The coverage (`freeze` and `preview`) lists every path with its status, the sizes of its diff and content and whether it is included, every required reference and where the packet holds it, the packet's size against both budgets, the omissions, and the results of both screens, which are evidence and not proof.
 
 ## 4. The launch descriptor
 
@@ -95,11 +103,16 @@ Frozen with the packet, before the owner's confirmation; canonical JSON (sorted 
 | `basis_mode`, `basis_commit`, `basis_tree` | `merge-base` or `exact`, and the resolved basis |
 | `candidate_commit`, `candidate_tree` | The candidate |
 | `packet_sha256`, `packet_bytes` | The frozen packet |
-| `reviewer` | Route `headless`, client `claude` and its version, model `opus`, effort `high`, the fixed client arguments, the environment variable names, and the SHA-256 of the payload's JSON Schema |
+| `reviewer` | Route `headless`, client `claude` and its version, model `opus`, effort `high`, the qualified argument vector (section 5.1, with the places of the launch id, the schema and the descriptor channel named `{launch_id}`, `{json_schema}` and `{descriptor_channel}`), the environment variable names, and the SHA-256 of the payload's JSON Schema |
 
-The local paths (the source bundle, the repository and the client program) are in `coordinator.json` and in the coordinator's records, and not in the descriptor.
+The reviewer configuration is not a choice the descriptor makes: it must be exactly the qualified one, field for field, or the launch is withheld as an `unqualified route` (when the descriptor is frozen, by the preview, by the launch and by the adapter immediately before the start), and the adapter builds the argument vector from the qualified one, never from a descriptor.
+So a descriptor that was restored or edited cannot remove a restriction, add an option such as an MCP configuration, add an environment variable, or name another client, version, model or effort.
 
-**Revalidation.** The preview and the launch read the frozen launch again and withhold it when the descriptor is not the one the coordinator file names, the packet's bytes are not the descriptor's, the bundle no longer verifies or names another comparison, the checkout is another directory, the packet derived again from the bundle and the repository is not the frozen packet, the client program is another one or another version, or an input source is no longer bounded.
+The local paths (the source bundle, the repository and the client program), the client program's file identity and the digest of its environment are in `coordinator.json` and in the coordinator's records, and not in the descriptor.
+
+**Revalidation.** The preview and the launch read the frozen launch again and withhold it when the descriptor is not the one the coordinator file names or does not name the qualified route, the packet's bytes are not the descriptor's, the bundle no longer verifies or names another comparison, the checkout is another directory, the packet derived again from the bundle and the repository is not the frozen packet, the client program is another one, another file or another version, the environment derived for it is another one, or an input source is no longer bounded.
+The client is established again from the command line's `--client` or the caller's `PATH`, never from `coordinator.json`, and it is run (to ask its version) only when it is the very file the launch was frozen with: a restored or edited coordinator file can name a program, but no command runs it.
+The confirmation token binds the descriptor, the client program, its file identity, the digest of its environment and the working directory's parent, besides the ledger facts, so a change of any of them after the preview refuses the launch.
 A changed packet or descriptor needs a fresh freeze and preview.
 
 **Delivery.** The adapter compares the packet's digest with the descriptor's before it starts anything, and hashes the exact bytes it writes to standard input.
@@ -112,15 +125,21 @@ The expected digest and ids reach the client in a second channel, independently 
 One synchronous print process of Claude Code 2.1.335, started by the adapter:
 
 ```text
-claude --print --safe-mode --restricted --setting-sources '' --tools '' --strict-mcp-config --mcp-config '{"mcpServers":{}}' --disable-slash-commands --permission-prompts none --model opus --effort high --output-format json --session-id LAUNCH_ID --json-schema SCHEMA --append-system-prompt DESCRIPTOR_CHANNEL
+claude -p --safe-mode --restricted --setting-sources '' --tools '' --strict-mcp-config --disable-slash-commands --model opus --effort high --session-id LAUNCH_ID --output-format json --json-schema SCHEMA --permission-prompts none --append-system-prompt DESCRIPTOR_CHANNEL
 ```
 
+This is the vector of the D3 qualification handback, option for option and in its order.
+The implementation before this correction also passed `--mcp-config '{"mcpServers":{}}'` and the variables `LOGNAME` and `USER`, which the qualification did not; they are removed, so the route that runs is the route that was qualified (`--strict-mcp-config` alone gave no MCP server there).
+
 - Standard input: the frozen packet, and nothing else.
-- Working directory: a new, empty, private directory outside every repository, removed afterwards if the client left nothing in it.
-- Environment: only `HOME`, `LANG`, `LOGNAME`, `PATH` and `USER`.
-- The process is the leader of its own session and process group (`start_new_session`); its standard output and standard error are read whole, hashed in full and kept up to a bound, and its end is awaited.
-  When it has ended and a descendant still holds a pipe, the adapter ends what is left of the group, so the adapter does not hang.
-- The client program is resolved to its real path, and refused when it lies inside the repository under review or when someone other than its owner and root can change it or a directory above it, as the Git program is.
+- Working directory: a new, empty, private directory, removed afterwards if the client left nothing in it, made in the system's temporary directory only when that directory is neutral: outside the repository under review, changeable only by its owner and root (a sticky directory included), and with no `.git`, `.claude`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` or `.mcp.json` in it or in any directory above it. `TMPDIR` can move it; a place that is not neutral withholds the launch, and the new directory is checked again (empty, private, in that place) before the start.
+- Environment: only `HOME`, `LANG` and `PATH`, derived from the caller's: `HOME` when it is absolute and outside the repository, `LANG` when it is set, and `PATH` with only the absolute directories that exist, lie outside the repository and that only their owner and root can change, in their order and once each. The values are shown, bound to the confirmation and derived again immediately before the start; the entries left out are shown with the reason.
+- The launch lock of the frozen launch (section 6.1) is the one descriptor the process inherits besides its pipes; it carries no data.
+- The process is the leader of its own session and process group (`start_new_session`). One loop delivers the packet, reads standard output and standard error whole (hashed in full, kept up to a bound) and awaits the end, and every wait in it is bounded:
+  at the time bound (3600 seconds) the group is asked to end and, 5 seconds later, ended;
+  after the process has ended, what is left of its group is ended when a pipe stays open beyond 5 seconds;
+  and a pipe still held 5 seconds after that, by a process that left the group, is no longer read, so the capture is incomplete (section 6.2). The adapter never hangs, and the time bound alone never establishes an end.
+- The client program is the one `--client` names, or the first `claude` in an absolute directory of the caller's `PATH`; it is resolved to its real path, refused when it lies inside the repository under review or when someone other than its owner and root can change it or a directory above it, as the Git program is, and identified by its file (device, inode, size, modification and change times, mode and owner), which must be the same at the freeze, the preview, the launch and immediately before the start.
 
 ### 5.2 Its input sources
 
@@ -133,9 +152,9 @@ Each source the client can receive is shown by `freeze` and `preview`, and each 
 | Structured output schema | Generated; its digest is in the descriptor |
 | Settings files of the user, project and local scope | None (`--setting-sources ''`, `--restricted`) |
 | CLAUDE.md, skills, plugins, hooks, custom agents and commands, automatic memory | Switched off (`--safe-mode`, `--disable-slash-commands`) |
-| MCP servers; built-in tools | None (`--strict-mcp-config` with an empty `--mcp-config`; `--tools ''`, `--restricted`) |
-| Project context | None: an empty working directory |
-| Environment | The five names above |
+| MCP servers; built-in tools | None (`--strict-mcp-config`, with no `--mcp-config`; `--tools ''`, `--restricted`) |
+| Project context | None: an empty working directory in a neutral place (section 5.1); a place that is not neutral is **unbounded** and withholds the launch |
+| Environment | The three names above, with the derived values shown; a `HOME` that is not absolute or lies in the repository, or a `PATH` with no trusted entry, is **unbounded** and withholds the launch |
 | Managed (policy) settings and managed plugins' hooks, which `--safe-mode` and `--restricted` leave in place | Checked before every freeze, preview and launch at `/etc/claude-code/` (`managed-settings.json`, `managed-settings.d`, `managed-mcp.json`, `CLAUDE.md`): present is **unbounded** and withholds the launch |
 | The client's own system prompt and the account-email reminder it adds | Accepted under D3; not controlled here |
 | The client's version | Asked with `--version` in a neutral directory with the same environment; any version other than 2.1.335 withholds the launch until eligibility is re-established for it |
@@ -148,35 +167,56 @@ Nothing reported is inferred from the request.
 
 ### 6.1 The reservation and the process
 
-Under the ledger's lock, before any process exists, the launch writes one record (schema version 5) in the state `launching`, with the D2 baseline of the checkout and the launch id as its handle, and with the ledger directory's identity as the note of its first event.
+Before anything else the launch takes the **launch lock**: an exclusive lock (`flock`) on the file `launch.lock` in the frozen launch's directory, taken without waiting; a lock that is held means another adapter has this launch, and nothing is written or started (`coordinate.launch_active`).
+The adapter holds it until the outcome is recorded, and the client process inherits it, so it stays held as long as the adapter or the client runs, even after the adapter is gone.
+
+Under the ledger's lock, before any process exists, the launch writes one record (schema version 5) in the state `launching`, with the D2 baseline of the checkout, the launch id as its handle and the launch lock's identity (`device D inode I`), and with the ledger directory's identity as the note of its first event.
 Every check of the whole ledger is made there first: the token, a run of the same review that may still be active under any key or protocol, a record that cannot be read or a gap in a numbering, and whether the launch id is already recorded.
-The process is started only after that write.
-When it exists, its start is recorded (`dispatched`, with its process id); a start that could not be recorded (the ledger busy) leaves the reservation as `launching`, which is pending all the same.
+The baseline must be of the directory the descriptor names: a checkout replaced at the same path after the checks (same path, same content, another directory) is refused there (`coordinate.checkout_replaced`), and nothing is written or started.
+A reservation that cannot be written (the ledger refuses it, or the file system fails) starts nothing (`coordinate.ledger_unwritable`), and the launch lock is free again.
+The process is started only after that write, and only when the checks immediately before the start hold (section 5.1).
+When it exists, its start is recorded (`dispatched`, with its process id); a start that could not be recorded (the ledger busy, or a failed write) leaves the reservation as `launching`, which is pending all the same, and the process is still seen to its end.
+When a check immediately before the start fails, or the system refuses to create the process, no process exists, and that is a **proven pre-spawn failure**: the reservation is recorded as `failed`, with the after check and the reason, and no completion.
 
 ### 6.2 The process-owned evidence
 
-When the process has ended, the adapter holds its exit status (or signal), the SHA-256 and size of everything it wrote to standard output and standard error, the first megabyte of its standard output, and the SHA-256 and count of the bytes delivered to its standard input.
+When the process has ended, the adapter holds its exit status (or signal), the SHA-256 and size of everything it wrote to standard output and standard error, the first megabyte of its standard output, the SHA-256 and count of the bytes delivered to its standard input, whether it ended the group at the time bound, and whether the output was captured whole.
 That evidence exists only in the adapter that started the process: no command takes pasted output, a process id, a session listing or an echoed id instead.
 It is attributed to the launch before anything in it is read:
 
 | The evidence | Decided | Recorded |
 | --- | --- | --- |
-| The output is larger than the adapter reads, is not UTF-8, does not begin with a JSON value, is not an object, repeats a key at the top, is not a terminal envelope (`type` `result`), or names another session id | **unattributed** | `ambiguous`: pending, the baseline kept, no after check, the completion evidence and its reasons kept, nothing taken from the output |
+| **Uncertain termination**: the output was not captured whole (a pipe was still held by a process that left the group), or the adapter could not reap the process | **unattributed** | `ambiguous`: pending, as below |
+| The output is larger than the adapter reads, is not UTF-8, nests JSON deeper than 200 levels, does not begin with a JSON value, is not an object, repeats a key at the top, is not a terminal envelope (`type` `result`), or names another session id | **unattributed** | `ambiguous`: pending, the baseline kept, no after check, the completion evidence and its reasons kept, nothing taken from the output |
 | A terminal envelope with this launch's session id, and the exit status is not 0, or `is_error` is not `false`, or `subtype` is not `success`, or `terminal_reason` is not `completed` (or not reported); `subtype` alone is not enough | **attributed runtime failure** | `failed`, with the after check of the checkout and the reasons |
 | A terminal envelope with this launch's session id, exit status 0, `is_error` false, `subtype` `success` and `terminal_reason` `completed` | **attributed successful completion** | its payload is checked (section 7), and `returned` with the after check |
 
-An unattributed response, a substituted envelope, a lost adapter (interrupted after the reservation or after the start) and a client that survives its adapter all leave the launch pending.
+An unattributed response, a substituted envelope, a lost adapter (interrupted after the reservation or after the start), a client that survives its adapter, and a client that is ended at the time bound without a correlated envelope all leave the launch pending; the time bound alone never establishes the end.
 A pending launch blocks a second reviewer of the same review across reconnects, under new launch ids, under drifted request keys and under protocol 2, through the whole-ledger checks of [review-dispatch-contract.md](review-dispatch-contract.md) section 4.1, which read coordinated runs.
 
 ### 6.3 Reconnect and reconciliation
 
 Only the adapter that owned the process can record its completion, and nothing resumes the model call to find out whether it ended.
-So a pending coordinated run is never waited for: `recover`, `show` and the preview say that it is reconciled on independent evidence.
-`omnitient review coordinate reconcile --ledger DIR --key KEY --run N --session-id LAUNCH_ID --note TEXT` records it as `failed`, with the after check against the original baseline, only when the evidence names this launch's session id; evidence of another launch is refused (`coordinate.evidence_mismatch`), and nothing verifies the evidence itself.
+So a pending coordinated run is never waited for: `recover`, `show` and the preview say that it is reconciled with `omnitient review coordinate reconcile`, never with a command of protocol 2.
+
+`omnitient review coordinate reconcile --ledger DIR --key KEY --run N --session-id LAUNCH_ID --note TEXT [--evidence FILE] --protocol 3` needs **independent, launch-specific evidence**, which the command establishes itself; the session id and the note are recorded and are never enough alone:
+
+1. The launch lock the run records must be the same file (its identity) and free: the probe takes it, so neither the adapter nor the client process holds it any more. A held lock refuses (`coordinate.launch_active`); a lock file that is missing, or another file at that path (a launch directory replaced or restored), is no evidence and refuses (`coordinate.evidence_unavailable`).
+2. No process of the client's process group may remain (the group's id is the client's recorded process id); one that may remain refuses (`coordinate.launch_active`).
+3. The session id must be this launch's (`coordinate.evidence_mismatch` otherwise).
+
+With those, the run is recorded as `failed`, with the after check against the original baseline, because its end is then known.
+When the adapter could not record the completion in the ledger (section 6.4), `--evidence` names the file it kept: the file must be canonical and of this run's key, number, descriptor and process, and its standard output must have the digest it states; it is then decided and recorded exactly as the adapter would have recorded it (`returned`, `failed` or still `ambiguous`), and delivered again it changes nothing.
+Where that evidence is unavailable, the run keeps its original baseline and pending state, and the duplicate guard holds.
 After that, a new run follows only the owner's explicit choice: a new freeze, a preview that offers only a `new-run launch token`, and `launch --new-run`.
 
 The ledger keeps the documented continuity limit of owner decision R11 ([review-dispatch-contract.md](review-dispatch-contract.md) section 4.5): a lost newest record, a lost key or a lost ledger is not detected, `recover` says so, and an absent or empty ledger gives no token without the owner's stated first use or reconciliation.
-A ledger directory replaced while the process runs is not written: the launch records nothing in the replacement, prints the completion evidence with the advice to keep it, exits 1, and the reserved run stays pending in the directory it was reserved in.
+A ledger directory replaced while the process runs is not written: the launch records nothing in the replacement and the reserved run stays pending in the directory it was reserved in (section 6.4).
+
+### 6.4 When the outcome cannot be recorded
+
+A final write that fails, for any reason (the ledger replaced, busy or refusing, or a failed write of the file system), never loses the process-owned evidence: the launch prints it, writes it to a new private file `completion-NN.json` in the frozen launch's directory (exclusively created and flushed, with the kept standard output in base64 and the bounded facts beside it), exits 1, and the run stays pending until `reconcile --evidence` records it (section 6.3).
+If even that file cannot be written, the printed evidence is the only record, and the run stays pending.
 
 ## 7. What verdict did it return?
 
@@ -191,7 +231,8 @@ The envelope's `structured_output` must be one JSON object with exactly these fi
 | `status` | `pass`, `changes_required` or `inconclusive` |
 | `findings`, `verification_limits` | Arrays of strings, in the reviewer's order; at most 500 items of at most 16384 characters each |
 
-Refused: a missing or unknown field, another version, a wrong type, a repeated key anywhere in the payload, data after the envelope, a value that is not JSON text, and a payload larger than 65536 bytes.
+Refused: a missing or unknown field, another version, a wrong type, a repeated key anywhere in the payload, data after the envelope, a value that is not JSON text (NaN, an infinity, or an integer longer than 40 digits, which are read as markers and never as numbers), nesting deeper than 8 levels, and a payload whose raw text in the output is larger than 65536 bytes (measured in the output itself, not after reserialization).
+None of these can raise out of the adjudication: the output's nesting is counted before it is parsed, and every value is shown escaped and bounded.
 The status is the `status` field and nothing else: no prose, no `result` text, no Markdown, quotation or example verdict in an item changes it, and nothing falls back to the textual report check of protocol 2.
 
 ### 7.2 The outcome
@@ -202,6 +243,8 @@ The status is the `status` field and nothing else: no prose, no `result` text, n
 | An invalid payload | `returned`, terminal **inconclusive**: `mismatched` with each reason (`INCONCLUSIVE payload: ...`), no items of its own; the raw output is kept as the report |
 | A valid payload, and the delivery not verified (fewer bytes, or another digest) | `returned`, inconclusive under owner decision R12: `mismatched` with the `INCONCLUSIVE request check` reason and the delivery check `NOT VERIFIED` |
 
+The delivery is verified by the count and the digest of the bytes written alone, which the record keeps, so every later reading decides it the same way.
+
 The raw output is kept byte for byte as the record's report when it is at most 262144 bytes, with its SHA-256; a larger one keeps only its digest and size (owner decision R13), and a valid verdict is kept beside it.
 A runtime failure keeps its evidence and reasons, and a confirmed end of every kind keeps its after check.
 The coordinator's D2 observation stays apart from the findings everywhere it is shown, also on a failure.
@@ -210,21 +253,26 @@ The coordinator's D2 observation stays apart from the findings everywhere it is 
 
 The outcome is recorded under the ledger's lock, after the run is read again: it must still be the reserved launch (its descriptor and handle), in the directory it was reserved in, in the state `launching` or `dispatched`.
 The same completion evidence delivered again changes nothing (the library's `finalize` returns the record as it is); other evidence for a launch that already has some is refused (`coordinate.completion_recorded`), because a recorded completion is never replaced.
-A repeated `launch` of the same frozen launch is refused before anything starts, because its launch id is single-use; the immediate output and every later `show` print the same lines.
+A repeated `launch` of the same frozen launch is refused before anything starts, because its launch id is single-use; the launch prints the record as it reads it back from the ledger, so the immediate output, every later `show` and a recovery from preserved evidence print the same lines.
+
+The same consistency checks apply when a record is persisted (every write reads its bytes back), restored and displayed (every reading): a record of version 5 whose completion names another session than its launch id, claims a successful completion with a nonzero exit status, a signal or another end, claims a matched verdict for a delivery that is not the descriptor's packet, keeps a raw output that is not the process's standard output, or whose kept raw output, decided again, does not give its completion and its verdict, is refused as unreadable: it is never shown as a validated verdict, and like every unreadable record it blocks a second reviewer.
+A raw output kept only by its digest (R13) cannot be decided again; its record is checked field by field.
 
 ## 8. The record and the fences
 
-A coordinated run is a record of schema version 5: the record of version 4 with a `coordinated` section that holds the descriptor and its digest, the source bundle's path, the process id, the completion evidence and the structured verdict.
-Its reader checks that the descriptor is the one the record's key, comparison and handle name, that a completion of each kind belongs only to the states above, that only a returned run has a verdict, and that an inconclusive result keeps no items of its own.
+A coordinated run is a record of schema version 5: the record of version 4 with a `coordinated` section that holds the descriptor and its digest, the source bundle's path, the launch lock's identity, the process id, the completion evidence and the structured verdict.
+Its reader checks that the descriptor is the one the record's key, comparison and handle name, that a completion of each kind belongs only to the states above and has the facts its kind needs, that only a returned run has a verdict, that an inconclusive result keeps no items of its own, and the consistency of section 7.3.
 Its key is that of protocol 2, with the packet's SHA-256 in the place of the request's: its comparison identity is the same, so the duplicate guard, the recovery listing and `show` of protocol 2 read it.
 
 **Incompatible writers are fenced on launch and recovery:**
 
-- every command of protocol 2 refuses to write a coordinated run (`dispatch.protocol_fenced`: `mark`, including a handle, and `result`), and the coordinated commands refuse to write a run of protocol 2;
+- every command of protocol 2 refuses to write a coordinated run (`dispatch.protocol_fenced`: `mark`, including a handle, and `result`), and the coordinated commands, `reconcile` included, refuse to write a run of protocol 2;
+- every coordinated command, `reconcile` included, needs `--protocol 3` and refuses another value before anything is read (`dispatch.protocol_mismatch`);
 - a writer before version 5 (the design baseline `4854d41f55cd` included) refuses a version 5 record as unreadable, so its `mark` changes nothing, its `recover` lists the record as one it cannot read, and its preview, `begin` and `mark --to launching` offer and launch nothing in that ledger;
 - in each case the record stays byte for byte as it was.
 
 Records of versions 1 to 4 are read and shown as written and are not rewritten; protocol 2 still writes version 4.
+That includes a record of protocol 2 whose requested route is named `headless`, which a writer before the coordinated route could record (a route nothing honoured): it is a run of protocol 2, and the headless route is not one protocol 2 can request.
 A ledger that a writer before version 5 must use again needs the procedure of [review-dispatch-contract.md](review-dispatch-contract.md) section 12.3 (quiesce, reconcile, and a new ledger for it).
 
 ## 9. Enforced, instructed and observed
@@ -253,19 +301,23 @@ Not built here; the fields of [review-dispatch-contract.md](review-dispatch-cont
 | --- | --- |
 | Protocol | `coordinated, protocol 1 (dispatch protocol 3)` for a record of version 5 |
 | Launch | The launch id, the descriptor's and the packet's SHA-256, and the coverage line of the preview |
-| Next action | For a pending coordinated run: reconcile on independent evidence of its launch id, never wait |
+| Next action | For a pending coordinated run: `omnitient review coordinate reconcile --protocol 3`, which needs its launch lock free and its process group gone (and preserved completion evidence when there is some); never wait |
 | Completion | Unattributed, attributed runtime failure or attributed completion, with the exit status and the output's digest |
 | Verdict | The structured status with the findings and verification limits verbatim, or `INCONCLUSIVE` with its reasons; never an acceptance |
 | Capacity | One packet's estimated tokens against the context budget, beside the scheduler's capacity, which is `observed` or `owner-supplied` and never inferred |
 
 ## 12. Limits and residuals
 
-- **The screen is evidence and not proof.** It reads the marks of an earlier review (verdict statements, outcome tokens, run identifiers, finding and threat identifiers) in the handoff, every diff and every content, so a change to a file that legitimately holds such text, such as this repository's own contracts, tests or this protocol's status names, is withheld; a summary or a verdict in other words is not recognised. Narrowing it for code is an owner decision.
+- **The screens are evidence and not proof.** The screen of review material reads the marks of an earlier review (verdict statements, outcome tokens, run identifiers, finding and threat identifiers) in the handoff, every diff, every content and every required source; the ambiguity screen reads the change evidence for paths named like review records and for plain-language marks of a review handback, an implementer's or session summary and an earlier reviewer's outcome, and withholds what it finds as ambiguous.
+  So a change to a file that legitimately holds such text, such as this repository's own contracts, tests or this protocol's status names, is withheld; a summary or a verdict in other words than those marks is still not recognised, and recognising every paraphrase cannot be established by a screen.
+  Narrowing either screen for code, or establishing eligibility by another means (such as an owner's attestation of the inputs), is an owner decision under the approved exclusion of earlier review material.
 - **The budgets withhold large comparisons.** A changed file larger than the delivery budget, or a comparison whose packet exceeds either budget, is not reviewed by this route; raising a budget, or splitting the comparison, is an owner decision.
 - **Binary and submodule changes** cannot be represented and withhold the launch.
 - **The client's behaviour is as qualified, not observed** (section 5.2); a changed client version or managed policy withholds a launch until the owner re-establishes eligibility.
 - **R11, R12 and R13 are kept** as [review-dispatch-contract.md](review-dispatch-contract.md) decides them: the ledger's continuity limit, an unverifiable request as inconclusive, and bounded records.
-- **A lost adapter loses the evidence.** The completion evidence is held by the adapter until it is recorded; an interruption leaves the launch pending, and only independent evidence of that launch settles it.
+- **A lost adapter loses the evidence.** The completion evidence is held by the adapter until it is recorded (or kept beside the launch when the ledger refuses it); an interruption leaves the launch pending, and only independent evidence of that launch settles it.
+- **The launch lock and the process group bound what reconciliation can see.** The lock is held as long as the adapter or a process that keeps the inherited descriptor runs, and the group check sees every process that stayed in the client's process group. A descendant that closes the inherited descriptor and also leaves the group (`setsid`) is seen by neither, so reconciliation can settle a launch while such a process still runs; the adapter itself reports the capture of a pipe held by such a process as incomplete. The lock is an advisory `flock` on the launch directory's file system, which must honour it (a local file system does), and a reused process group id refuses reconciliation rather than allowing it.
+- **The client's file identity is a stat identity.** Device, inode, size, modification and change times, mode and owner detect a replaced or rewritten program; they do not hash its content, and a process that runs as the owner can still change what the program does (residual R6).
 - **The ledger is trusted only as far as the current user**, as before (residual R6).
 - **The coordinator's code is the candidate's** when it runs from an editable install of the checkout under review (residual R9).
 
@@ -275,10 +327,10 @@ The five frozen cases of decision D4, with the tests that exercise them through 
 
 | Case | Tests |
 | --- | --- |
-| 1. Normal return and pinned delivery | `TestNormalReturnAndPinnedDelivery` |
-| 2. Substitution, replay and idempotence | `TestSubstitutionReplayAndIdempotence` |
-| 3. Ambiguous recovery and duplicate prevention | `TestAmbiguousRecoveryAndDuplicatePrevention` |
-| 4. Terminal completion and invalid data | `TestTerminalCompletionAndInvalidData` |
-| 5. Eligibility, completeness and compatibility | `TestEligibilityCompletenessAndCompatibility`, `TestRecordsAndDeterminism`, and the unchanged `tests/test_review.py` and `tests/test_dispatch.py` |
+| 1. Normal return and pinned delivery | `TestNormalReturnAndPinnedDelivery`, including the qualified vector (`test_the_process_runs_with_the_qualified_configuration`), the neutral working directory, a restored coordinator file, a restored descriptor, a substituted program, environment drift and a working directory that would not be neutral |
+| 2. Substitution, replay and idempotence | `TestSubstitutionReplayAndIdempotence`, including `test_a_mixed_record_never_shows_a_validated_pass` |
+| 3. Ambiguous recovery and duplicate prevention | `TestAmbiguousRecoveryAndDuplicatePrevention`, including the lock after an interruption, a held lock, the process group, a replaced checkout, a stalled client, a descendant that leaves the group, and recovery from preserved evidence |
+| 4. Terminal completion and invalid data | `TestTerminalCompletionAndInvalidData`, including failed reservation, start and final writes, a proven pre-spawn failure, and non-finite, overlong, deep and oversized output |
+| 5. Eligibility, completeness and compatibility | `TestEligibilityCompletenessAndCompatibility` (required references, credential paths, ambiguous material, the collection budget, a protocol 2 record of a route named `headless`, the reconcile fence), `TestRecordsAndDeterminism`, and `tests/test_review.py` and `tests/test_dispatch.py` |
 
 A fixture executable establishes the protocol and not that a reviewer ran; section 10 is that evidence.

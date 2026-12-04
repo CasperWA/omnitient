@@ -1185,7 +1185,15 @@ class TestDeterministicCode:
             for path in SRC.glob("*.py")
             if "fcntl" in path.read_text() or "ledger.locked" in path.read_text()
         }
-        assert users == {"ledger.py", "cli.py"}
+        # The coordinated adapter locks its own launch directory (the launch lock,
+        # docs/review-coordinate-contract.md section 6), never the ledger.
+        assert users == {"ledger.py", "cli.py", "headless.py"}
+        adapter = (SRC / "headless.py").read_text()
+        assert (
+            "ledger"
+            not in re.findall(r"^from omnitient import (.*)$", adapter, re.MULTILINE)[0]
+        )
+        assert "ledger." not in adapter
 
 
 def run_json(ledger_dir: Path, number: int = 1) -> dict[str, object]:

@@ -53,11 +53,14 @@ from __future__ import annotations
 
 import os
 import re
+import selectors
 import stat
 import subprocess  # nosec B404 - fixed argument vectors, never a shell
+import time
+from dataclasses import dataclass
 from pathlib import Path
 
-from omnitient import dispatch, start
+from omnitient import dispatch, rules, start
 from omnitient.coordinate import RawChange
 from omnitient.errors import OmnitientError, refusal
 from omnitient.review import PINNED_GIT_CONFIG, PINNED_GIT_ENV, Basis, Comparison
@@ -238,6 +241,65 @@ class _Git:
         except OSError as exc:
             raise refusal("review.git_failed", f"cannot run Git: {exc}") from exc
         return done.returncode, done.stdout, done.stderr
+
+    def run_bounded(self, limit: int, *args: str) -> tuple[int, bytes, bytes, bool]:
+        """Like :meth:`run_bytes`, but at most ``limit`` bytes of standard output.
+
+        Git's output is read as it is written, and Git is stopped as soon as it
+        writes more, so an output larger than the bound is never held in memory.
+        The last value says whether that happened (the output is then partial).
+        """
+        try:
+            process = subprocess.Popen(  # nosec B603 - allowlisted verbs
+                [*self._base, *args],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=self._env,
+            )
+        except OSError as exc:
+            raise refusal("review.git_failed", f"cannot run Git: {exc}") from exc
+        assert process.stdout is not None  # nosec B101
+        assert process.stderr is not None  # nosec B101
+        deadline = time.monotonic() + _TIMEOUT_SECONDS
+        out = bytearray()
+        err = bytearray()
+        exceeded = False
+        streams = {process.stdout.fileno(): out, process.stderr.fileno(): err}
+        selector = selectors.DefaultSelector()
+        for fd in streams:
+            selector.register(fd, selectors.EVENT_READ)
+        try:
+            while streams and not exceeded:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    process.kill()
+                    process.wait()
+                    raise refusal(
+                        "review.git_failed",
+                        f"Git did not answer within {_TIMEOUT_SECONDS} seconds",
+                    )
+                for event, _ in selector.select(min(left, 1.0)):
+                    fd = int(event.fd)
+                    chunk = os.read(fd, 65_536)
+                    if not chunk:
+                        selector.unregister(fd)
+                        del streams[fd]
+                        continue
+                    target = streams[fd]
+                    room = (limit + 1 if target is out else 65_536) - len(target)
+                    target += chunk[: max(room, 0)]
+                    if target is out and len(out) > limit:
+                        exceeded = True
+                        break
+        finally:
+            selector.close()
+            if exceeded:
+                process.kill()
+            code = process.wait()
+            process.stdout.close()
+            process.stderr.close()
+        return code, bytes(out[:limit]), bytes(err), exceeded
 
     def commit_or_tree(self, spec: str, kind: str) -> str | None:
         """The full id ``spec`` names as a ``kind`` ("commit" or "tree"), if any."""
@@ -844,12 +906,35 @@ _RAW_ENTRY = re.compile(
     rb":(\d{6}) (\d{6}) ([0-9a-f]{40,64}) ([0-9a-f]{40,64}) ([ADMT])"
 )
 _SOURCE_MODES = ("100644", "100755", "120000")
+_TREE_ENTRY = re.compile(rb"(\d{6}) (\w+) ([0-9a-f]{40,64})\t(.+)", re.DOTALL)
 
 
 def _evidence_failed(why: str) -> OmnitientError:
     return refusal(
         "coordinate.git_failed", f"the change evidence could not be read: {why}"
     )
+
+
+# The bytes of one entry of the raw listing at most: its metadata, a path of at
+# most 4096 bytes and the two NUL separators. The listing of ``max_paths`` paths
+# and one more is read, never more, so a huge comparison is counted as too large
+# without being held in memory.
+_RAW_ENTRY_BYTES = 200 + 4096
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """The change evidence of one comparison, as far as it could be read.
+
+    ``total`` is the number of changed paths, or ``None`` when there are more than
+    could be listed. ``over_budget`` says that the evidence read so far already
+    exceeds the delivery budget, so the rest was not read: nothing is cut short
+    silently, and a packet built from it is never offered.
+    """
+
+    changes: list[RawChange]
+    total: int | None
+    over_budget: str | None
 
 
 def change_evidence(
@@ -860,16 +945,18 @@ def change_evidence(
     candidate_commit: str,
     candidate_tree: str,
     max_paths: int,
-    max_blob_bytes: int,
-) -> tuple[list[RawChange], int]:
+    budget: int,
+) -> Evidence:
     """Every changed path from the basis commit to the candidate commit.
 
     For each path: its status, modes and blobs, its complete diff, and its
-    complete content at the candidate when it is a file or a link there and is at
-    most ``max_blob_bytes`` long (otherwise only its size). The commits must
-    still have the trees the comparison was resolved to. At most ``max_paths``
-    paths are read; the count of all of them is returned beside, so a comparison
-    that is too large is shown as such and never cut short silently.
+    complete content at the candidate when it is a file or a link there. The
+    commits must still have the trees the comparison was resolved to. A path the
+    credential exclusions name (:func:`omnitient.rules.forbidden_reason`), at
+    either end and also when it is deleted, is listed with the reason and nothing
+    of it is read. Every read is bounded as it happens: the listing, each diff and
+    each content stop at what is left of ``budget`` (the delivery budget), so no
+    comparison is held in memory beyond it before the budget is reported.
     """
     try:
         root = repo.resolve(strict=True)
@@ -892,10 +979,14 @@ def change_evidence(
                 f"the tree {tree}, so the comparison the bundle names cannot be "
                 "read again; prepare again",
             )
-    code, raw, err = git.run_bytes(
+    listing_limit = (max_paths + 1) * _RAW_ENTRY_BYTES
+    code, raw, err, exceeded = git.run_bounded(
+        listing_limit,
         "diff-tree", "-r", "-z", "--no-renames", "--no-abbrev", "--raw",
         basis_commit, candidate_commit,
     )  # fmt: skip
+    if exceeded:
+        return Evidence([], None, None)
     if code != 0 or err.strip():
         raise _evidence_failed(_text(err).strip() or "Git did not list the changes")
     fields = raw.split(b"\0")
@@ -913,35 +1004,113 @@ def change_evidence(
         )
         entries.append((status, old_mode, new_mode, old_blob, new_blob, name))
     changes: list[RawChange] = []
+    used = 0
     for status, old_mode, new_mode, old_blob, new_blob, name in entries[:max_paths]:
         path = os.fsdecode(name)
-        code, diff, err = git.run_bytes(
+        excluded = rules.forbidden_reason(path)
+        if excluded is not None:
+            changes.append(
+                RawChange(
+                    path, status, old_mode, new_mode, old_blob, new_blob, b"", None,
+                    None, excluded,
+                )
+            )  # fmt: skip
+            continue
+        left = budget - used
+        code, diff, err, exceeded = git.run_bounded(
+            max(left, 0),
             "--literal-pathspecs", "diff-tree", "-p", "-r", *_DIFF_FORM,
             basis_commit, candidate_commit, "--", path,
         )  # fmt: skip
+        if exceeded:
+            return Evidence(changes, len(entries), _over_budget(budget, path))
         if code != 0 or err.strip():
             raise _evidence_failed(
                 _text(err).strip() or f"Git did not give the diff of {path!r}"
             )
+        used += len(diff)
         source: bytes | None = None
         size: int | None = None
         if status != "D" and new_mode in _SOURCE_MODES:
-            code, out, err_text = git.run("cat-file", "-s", new_blob)
-            if code != 0 or not out.strip().isdigit():
-                raise _evidence_failed(
-                    err_text.strip() or f"Git did not give the size of {path!r}"
-                )
-            size = int(out.strip())
-            if size <= max_blob_bytes:
-                code, source, err = git.run_bytes("cat-file", "blob", new_blob)
-                if code != 0 or err.strip() or len(source) != size:
-                    raise _evidence_failed(
-                        _text(err).strip()
-                        or f"Git did not give the content of {path!r}"
-                    )
+            size, source = _blob(git, new_blob, path, budget - used)
+            if source is None and size is not None and size > budget - used:
+                return Evidence(changes, len(entries), _over_budget(budget, path))
+            used += len(source or b"")
         changes.append(
             RawChange(
                 path, status, old_mode, new_mode, old_blob, new_blob, diff, source, size
             )
         )
-    return changes, len(entries)
+    return Evidence(changes, len(entries), None)
+
+
+def _over_budget(budget: int, path: str) -> str:
+    return (
+        f"over the delivery budget: the change evidence read up to "
+        f"{_escaped_path(path)} already exceeds the budget of {budget} bytes, so the "
+        "rest was not read; nothing is cut short, so no launch is offered"
+    )
+
+
+def _escaped_path(path: str) -> str:
+    return path.encode("unicode_escape").decode("ascii")[:200]
+
+
+def _blob(git: _Git, blob: str, path: str, room: int) -> tuple[int, bytes | None]:
+    """A blob's size, and its content when it fits in ``room`` bytes."""
+    code, out, err_text = git.run("cat-file", "-s", blob)
+    if code != 0 or not out.strip().isdigit():
+        raise _evidence_failed(
+            err_text.strip() or f"Git did not give the size of {path!r}"
+        )
+    size = int(out.strip())
+    if size > room:
+        return size, None
+    code, source, err, exceeded = git.run_bounded(size, "cat-file", "blob", blob)
+    if exceeded or code != 0 or err.strip() or len(source) != size:
+        raise _evidence_failed(
+            _text(err).strip() or f"Git did not give the content of {path!r}"
+        )
+    return size, source
+
+
+def source_at(
+    repo: Path, *, commit: str, path: str, max_bytes: int
+) -> tuple[bytes | None, str | None]:
+    """The content of one file at ``commit``, or why it cannot be given.
+
+    For a required context the package gives by reference: a file or a link of
+    the commit's tree at exactly ``path`` (a literal path, never a pattern), at
+    most ``max_bytes`` long. A path the credential exclusions name is never read.
+    """
+    excluded = rules.forbidden_reason(path)
+    if excluded is not None:
+        return None, f"a credential path ({excluded}), which is never read or sent"
+    try:
+        root = repo.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise _evidence_failed(f"cannot resolve {repo}: {exc}") from exc
+    git = _Git(trusted_git(root), root)
+    code, out, err, exceeded = git.run_bounded(
+        _RAW_ENTRY_BYTES * 2,
+        "--literal-pathspecs", "ls-tree", "-z", "--full-tree", "--full-name",
+        "--no-abbrev", commit, "--", path,
+    )  # fmt: skip
+    if exceeded or code != 0 or err.strip():
+        raise _evidence_failed(
+            _text(err).strip() or f"Git did not list {path!r} at {commit}"
+        )
+    entries = [e for e in out.split(b"\0") if e]
+    match = _TREE_ENTRY.fullmatch(entries[0]) if len(entries) == 1 else None
+    if match is None or os.fsdecode(match.group(4)) != path:
+        return None, "it is not a file of the candidate commit at that path"
+    mode, kind, blob = (g.decode("ascii") for g in match.groups()[:3])
+    if kind != "blob" or mode not in _SOURCE_MODES:
+        return None, f"it is not a file at the candidate (mode {mode})"
+    size, content = _blob(git, blob, path, max_bytes)
+    if content is None:
+        return None, (
+            f"its content at the candidate is {size} bytes, more than can be "
+            "delivered whole"
+        )
+    return content, None

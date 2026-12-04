@@ -258,6 +258,11 @@ HEADLESS = Route(
     ),
 )
 ROUTES: Mapping[str, Route] = {SUBAGENT.name: SUBAGENT, HEADLESS.name: HEADLESS}
+# The routes dispatch protocol 2 can request. The headless route belongs to the
+# coordinated protocol alone: protocol 2 never offers or writes it, as before it
+# existed, and a record of version 1 to 4 that names a route called headless is
+# read as it was written (a request no route of protocol 2 honours).
+PROTOCOL2_ROUTES: Mapping[str, Route] = {SUBAGENT.name: SUBAGENT}
 
 # What the coordinator's skill instructs the coordinator to do. The runtime does
 # not check any of it, and what it does with its arguments is not observed.
@@ -860,6 +865,12 @@ class Coordinated:
     # The bundle 'review prepare' wrote, from which the packet was frozen: a
     # local path, kept in the coordinator's record and not in the descriptor.
     source_bundle: str
+    # The identity (``device D inode I``) of the launch lock the adapter held
+    # from before the reservation, and that the client process inherited. A free
+    # lock of this identity is the independent, launch-specific evidence that no
+    # process of the launch holds it any more (docs/review-coordinate-contract.md
+    # section 6.3).
+    launch_lock: str
     process: int | None = None
     completion: Completion | None = None
     verdict: Verdict | None = None
@@ -899,8 +910,15 @@ def _canonical(data: object) -> bytes:
     return json.dumps(data, sort_keys=True, separators=(",", ":")).encode("ascii")
 
 
-def selectable_for(requested: Requested) -> Selectable:
-    route = ROUTES.get(requested.route)
+def selectable_for(
+    requested: Requested, routes: Mapping[str, Route] = PROTOCOL2_ROUTES
+) -> Selectable:
+    """What the routes of a protocol could select for ``requested``.
+
+    Protocol 2 asks of its own routes (the default); the coordinated protocol
+    asks of :data:`ROUTES`, which lists its headless route.
+    """
+    route = routes.get(requested.route)
     if route is None:
         return Selectable(requested.route, (), (), False)
     return Selectable(
@@ -3073,6 +3091,7 @@ def coordinated_dict(section: Coordinated) -> dict[str, Any]:
         "descriptor": section.descriptor.as_dict(),
         "descriptor_sha256": section.descriptor.sha256,
         "source_bundle": section.source_bundle,
+        "launch_lock": section.launch_lock,
         "process": section.process,
         "completion": (
             None if section.completion is None else completion_dict(section.completion)
@@ -3388,8 +3407,6 @@ def parse_record(raw: bytes) -> Record:
         return replace(
             record, coordinated=_parse_coordinated(data["coordinated"], record)
         )
-    if record.requested.route == HEADLESS.name:
-        raise _bad("a run of the headless route is a record of schema version 5")
     return record
 
 
@@ -3468,7 +3485,7 @@ def _parse_coordinated(raw: object, record: Record) -> Coordinated:
     """
     names = {
         "protocol_version", "descriptor", "descriptor_sha256", "source_bundle",
-        "process", "completion", "verdict",
+        "launch_lock", "process", "completion", "verdict",
     }  # fmt: skip
     if not isinstance(raw, dict) or set(raw) != names:
         raise _bad("the coordinated section has the wrong fields")
@@ -3524,6 +3541,9 @@ def _parse_coordinated(raw: object, record: Record) -> Coordinated:
         or not source.isprintable()
     ):
         raise _bad("the source bundle is not an absolute path")
+    lock = raw["launch_lock"]
+    if not isinstance(lock, str) or not _IDENTITY.fullmatch(lock):
+        raise _bad("the launch lock's identity is malformed")
     process = raw["process"]
     if process is not None and (type(process) is not int or process <= 0):
         raise _bad("the process id is malformed")
@@ -3542,6 +3562,8 @@ def _parse_coordinated(raw: object, record: Record) -> Coordinated:
         raise _bad(
             f"a completion of kind {kind} does not belong to a {record.state} run"
         )
+    if completion is not None:
+        _check_completion(completion, descriptor)
     verdict = None
     raw_verdict = raw["verdict"]
     if raw_verdict is not None:
@@ -3572,7 +3594,100 @@ def _parse_coordinated(raw: object, record: Record) -> Coordinated:
         )
     ):
         raise _bad("an inconclusive result keeps no items of its own")
-    return Coordinated(descriptor, source, process, completion, verdict)
+    if completion is not None and result is not None and verdict is not None:
+        _check_returned(completion, result, verdict, descriptor)
+    return Coordinated(descriptor, source, lock, process, completion, verdict)
+
+
+def _attributed_success(done: Completion, launch_id: str) -> bool:
+    return (
+        done.session_id == launch_id
+        and done.exit_status == 0
+        and done.signal is None
+        and done.is_error is False
+        and done.subtype == "success"
+        and done.terminal_reason == "completed"
+    )
+
+
+def _check_completion(done: Completion, descriptor: Descriptor) -> None:
+    """The completion's kind must be what its own facts establish.
+
+    So a restored or mixed record cannot claim an attributed completion for
+    another session, or a successful one for a process that failed or was ended
+    by a signal (docs/review-coordinate-contract.md section 8).
+    """
+    if done.exit_status is not None and done.signal is not None:
+        raise _bad("the completion has both an exit status and a signal")
+    if done.kind == "unattributed":
+        if any(
+            v is not None
+            for v in (
+                done.session_id,
+                done.subtype,
+                done.is_error,
+                done.terminal_reason,
+            )
+        ):
+            raise _bad("an unattributed completion keeps no facts of an envelope")
+        return
+    if done.session_id != descriptor.launch_id:
+        raise _bad(
+            "an attributed completion names another session than the launch's id"
+        )
+    success = _attributed_success(done, descriptor.launch_id)
+    if done.kind == "completed" and not success:
+        raise _bad(
+            "a successful completion needs exit status 0, is_error false, subtype "
+            "success and terminal_reason completed"
+        )
+    if done.kind == "runtime_failure" and success:
+        raise _bad("a runtime failure's facts are those of a successful completion")
+
+
+def delivery_verified(done: Completion, descriptor: Descriptor) -> bool:
+    """Whether the bytes delivered on standard input are the descriptor's packet."""
+    return (
+        done.delivered_bytes == descriptor.packet_bytes
+        and done.delivered_sha256 == descriptor.packet_sha256
+    )
+
+
+def _check_returned(
+    done: Completion, result: Result, verdict: Verdict, descriptor: Descriptor
+) -> None:
+    """A returned run's result and verdict must follow from its completion.
+
+    A matched verdict needs the delivery the descriptor names; the kept raw
+    output must be the process's standard output, whole when it fits a record
+    (R13); and that output, read again, must establish the same completion and
+    the same verdict (:func:`omnitient.coordinate.replay_problems`).
+    """
+    verified = delivery_verified(done, descriptor)
+    if result.outcome == "matched" and not (
+        verified and result.request.startswith(REQUEST_VERIFIED)
+    ):
+        raise _bad(
+            "a matched verdict needs the delivery of the descriptor's packet, and "
+            "this completion does not record it"
+        )
+    if verified != result.request.startswith(REQUEST_VERIFIED):
+        raise _bad("the packet delivery check disagrees with the completion")
+    if done.stdout_bytes <= MAX_REPORT_BYTES:
+        if (
+            result.report_sha256 != done.stdout_sha256
+            or len(result.report.encode("utf-8")) != done.stdout_bytes
+        ):
+            raise _bad("the kept raw output is not the process's standard output")
+    elif result.report:
+        raise _bad("a raw output larger than a record keeps is kept only by digest")
+    # The replay lives with the decision it repeats; imported here, at use, because
+    # that module builds on this one.
+    from omnitient import coordinate
+
+    problems = coordinate.replay_problems(descriptor, done, result, verdict)
+    if problems:
+        raise _bad("; ".join(problems))
 
 
 def coordinated_payload_items(verdict: Verdict) -> dict[str, Any]:
@@ -3936,11 +4051,14 @@ def bundle_source_text(record: Record) -> str:
 
 COORDINATED_RECONCILE = (
     "this coordinated launch may still be active, and only the adapter that owned "
-    "its process could record its completion: if that adapter is no longer "
-    "running, the run stays pending and blocks a second reviewer until it is "
-    "reconciled on independent evidence of this launch's session id ('omnitient "
-    "review coordinate reconcile'); the model call is never resumed to find out "
-    "whether it ended, and only the owner's explicit choice starts a new run"
+    "its process could record its completion: it is never waited for, and the "
+    "model call is never resumed to find out whether it ended. It stays pending "
+    "and blocks a second reviewer until 'omnitient review coordinate reconcile "
+    "--protocol 3' records it, which needs independent evidence of this launch: "
+    "its launch lock free (no process of the launch holds it any more), and with "
+    "--evidence the completion evidence the adapter preserved beside the launch. "
+    "Its session id and a note are never enough alone, 'omnitient review dispatch "
+    "mark' does not write it, and only the owner's explicit choice starts a new run"
 )
 
 
@@ -4147,7 +4265,7 @@ def preview_lines(
 ) -> list[str]:
     """What the owner confirms before anything is launched, one fact per line."""
     k = prepared.key
-    route = ROUTES.get(requested.route)
+    route = PROTOCOL2_ROUTES.get(requested.route)
     sel = selectable_for(requested)
     lines = [
         "omnitient review dispatch: preview",
