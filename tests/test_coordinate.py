@@ -1969,6 +1969,90 @@ class TestUncertainTerminationStaysPending:
         assert "could not be read" in out
         assert bytes_of(coordinator.ledger) == before
 
+    @pytest.mark.parametrize("stream", ["stdout", "stderr"])
+    def test_a_read_error_after_a_valid_looking_response_keeps_the_review_pending(
+        self, coordinator: Coordinator, client: Client, cli: Run, bundle: Bundle,
+        monkeypatch: pytest.MonkeyPatch, stream: str,
+    ) -> None:  # fmt: skip
+        """F-1: an output stream that fails to read is not a clean end of it.
+
+        The client writes a whole, matching, successful envelope; then a read of
+        one of its output pipes fails. The bytes not read could have made the
+        payload inconclusive (trailing data), so nothing is validated: the capture
+        is incomplete, the review stays pending with its baseline, and it blocks a
+        second reviewer.
+        """
+        assert coordinator.freeze()[0] == 0
+        assert coordinator.preview()[0] == 0
+        real_read, real_capture = os.read, headless._capture
+        received: list[bytes] = []
+        failed: list[int] = []
+
+        def capture_with_a_read_error(
+            process: subprocess.Popen[bytes], *rest: Any
+        ) -> coordinate.ProcessEvidence:
+            assert process.stdout is not None
+            assert process.stderr is not None
+            out_fd, err_fd = process.stdout.fileno(), process.stderr.fileno()
+            target = out_fd if stream == "stdout" else err_fd
+
+            def read(fd: int, size: int) -> bytes:
+                # The error comes once the valid-looking response is in.
+                if fd == target and not failed:
+                    if received:
+                        failed.append(fd)
+                        raise OSError(5, "Input/output error")
+                    if fd != out_fd:
+                        raise BlockingIOError  # standard error: after the response
+                data = real_read(fd, size)
+                if fd == out_fd and data:
+                    received.append(data)
+                return data
+
+            os.read = read  # type: ignore[assignment]
+            try:
+                return real_capture(process, *rest)
+            finally:
+                os.read = real_read
+
+        with monkeypatch.context() as patch:
+            patch.setattr(headless, "_capture", capture_with_a_read_error)
+            code, out, err = coordinator.launch()
+        assert failed, "the fault was not injected"
+        response = json.loads(b"".join(received))
+        assert response["subtype"] == "success"
+        assert response["structured_output"]["status"] == "pass"
+        assert code == 3, out + err
+        assert len(client.launches()) == 1
+        record = coordinator.record()
+        assert record.state == "ambiguous"
+        assert record.result is None
+        assert record.observation is None
+        assert record.baseline is not None  # the D2 baseline is kept
+        section = record.coordinated
+        assert section is not None
+        assert section.verdict is None
+        done = section.completion
+        assert done is not None
+        assert done.kind == "unattributed"
+        assert done.capture_complete is False
+        name = "standard output" if stream == "stdout" else "standard error"
+        assert any(name in r for r in done.reasons), done.reasons
+        assert any("Input/output error" in r for r in done.reasons)
+        assert "after check: PENDING" in out
+        assert dispatch.next_step(record) == "reconcile"
+        _, shown, _ = coordinator.show()
+        assert "run 01: state ambiguous" in shown
+        # A reconnect names the recorded cause and settles nothing.
+        before = bytes_of(coordinator.ledger)
+        code, out, err = reconcile_run(coordinator)
+        assert code != 0, out + err
+        assert f"reading the process's {name} failed" in out + err
+        assert bytes_of(coordinator.ledger) == before
+        TestAmbiguousRecoveryAndDuplicatePrevention().assert_blocked(
+            coordinator, cli, bundle
+        )
+
 
 # An unmarked synthetic paraphrase of an earlier reviewer's verdict: none of the
 # screens' marks (no verdict statement, outcome token, run or finding id, and no
@@ -2979,6 +3063,98 @@ class TestEligibilityCompletenessAndCompatibility:
             coordinator, client, "of the package handoff holds a finding or threat"
         )
 
+    @staticmethod
+    def block_consistently(preparer: Prepare, bundle_dir: Path, blocker: str) -> str:
+        """Make the package blocked for review, and its bundle agree with it.
+
+        ``approval``: the package file without its review approval (the revision
+        does not change). ``embed``: the required embedded context changed after
+        the preparation. Either way the bundle's stored handoff is then replaced
+        by the review-stage handoff the package renders now, and its manifest by
+        one that verifies again: a self-consistent edited (or restored) bundle,
+        which only the readiness gate of ``review prepare`` refuses. Returns the
+        blocker's code.
+        """
+        from omnitient import render, review
+        from omnitient.context import build_host_mapping, resolve_context
+        from omnitient.serialize import content_digest, dumps
+        from omnitient.store import load_package
+
+        package = Path(json.loads(
+            (bundle_dir / "handoff-review.meta.json").read_text()
+        )["package_file"])  # fmt: skip
+        assert package == preparer.pkg_file
+        pkg = load_package(package).package
+        revision = content_digest(pkg)
+        if blocker == "approval":
+            pkg = replace(
+                pkg, approvals=tuple(a for a in pkg.approvals if a.stage != "review")
+            )
+            package.write_bytes(dumps(pkg))
+            code = "approval.missing"
+        else:
+            spec = preparer.context / "docs" / "spec.md"
+            spec.write_text(spec.read_text() + "changed after the preparation\n")
+            code = "context.digest_mismatch"
+        assert content_digest(pkg) == revision  # the bundle names this revision
+        resolved = resolve_context(
+            pkg, build_host_mapping([f"repo={preparer.context}"])
+        )
+        rendered = render.render_format(
+            render.build_handoff(
+                review.independent_view(pkg), resolved, review.REVIEW_STAGE
+            ),
+            "md",
+        ).decode("utf-8")
+        candidate = preparer.tree.candidate
+
+        def substituted(text: str) -> str:
+            stored = coordinate.handoff_of(text, candidate)
+            assert stored is not None
+            return text.replace(stored, rendered.rstrip("\n") + "\n")
+
+        TestPacketAndVerdictIntegrity.restore_with(bundle_dir, substituted)
+        return code
+
+    @pytest.mark.parametrize("blocker", ["approval", "embed"])
+    def test_a_self_consistent_bundle_of_a_blocked_package_is_not_frozen(
+        self, coordinator: Coordinator, client: Client, preparer: Prepare,
+        bundle: Bundle, blocker: str,
+    ) -> None:  # fmt: skip
+        """F-2 and T-2: the readiness gate of ``review prepare``, derived again."""
+        code_name = self.block_consistently(preparer, bundle.directory, blocker)
+        code, out, _ = coordinator.freeze()
+        assert code == 3, out
+        assert "the package is not ready for review" in out
+        assert code_name in out  # the actual blocker
+        assert "nothing was frozen, nothing was written and nothing was launched" in out
+        assert not coordinator.launch_dir.exists()
+        assert client.launches() == []
+
+    @pytest.mark.parametrize("blocker", ["approval", "embed"])
+    def test_a_frozen_launch_whose_package_is_blocked_now_launches_nothing(
+        self, coordinator: Coordinator, client: Client, preparer: Prepare,
+        bundle: Bundle, blocker: str,
+    ) -> None:  # fmt: skip
+        """F-2 and T-2: revalidation of an already prepared launch."""
+        assert coordinator.freeze()[0] == 0
+        code, out, err = coordinator.preview()
+        assert code == 0, out + err
+        confirmed = coordinator.token
+        assert confirmed
+        code_name = self.block_consistently(preparer, bundle.directory, blocker)
+        code, out, _ = coordinator.preview()
+        assert code == 3, out
+        assert "the package is not ready for review" in out
+        assert code_name in out  # the actual blocker
+        assert coordinator.token == ""
+        code, out, err = coordinator.launch(token=confirmed)
+        assert code == 3, out + err
+        assert "the package is not ready for review" in out + err
+        assert code_name in out + err
+        assert client.launches() == []
+        assert records(coordinator.ledger) == []
+
     def test_an_unbounded_managed_policy_withholds_the_launch(
         self, coordinator: Coordinator, client: Client, managed_policy: Path
     ) -> None:
@@ -3666,6 +3842,89 @@ class TestProcessLifetimeAndRecovery:
         assert code == 0, out + err
         assert coordinator.record().state == "failed"
 
+    @staticmethod
+    def refused_before_the_start(monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            headless,
+            "_prespawn",
+            lambda *_args: [
+                "the client program is another file than the one confirmed"
+            ],
+        )
+
+    def test_a_pre_spawn_failure_visible_before_its_sync_failed_is_reported_as_held(
+        self, coordinator: Coordinator, client: Client,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        """F-4: the failed record became visible, and its directory sync failed."""
+        assert coordinator.freeze()[0] == 0
+        assert coordinator.preview()[0] == 0
+        with monkeypatch.context() as patch:
+            self.refused_before_the_start(patch)
+            final_write_fails(patch, after_rename=True)
+            code, out, err = coordinator.launch()
+        assert code == 1, out + err
+        assert client.launches() == []
+        record = coordinator.record()
+        assert record.state == "failed"
+        assert "proven before the start" in record.history[-1].note
+        # The immediate output says what every reconnect reads, and that its
+        # durability is not confirmed; it never says the run stays pending.
+        assert "stays pending" not in out + err
+        assert "durability is not confirmed" in err
+        assert "run 01 is now failed" in out
+        _, shown, _ = coordinator.show()
+        launched = tail_from(out, "run 01: state")
+        for line in tail_from(shown, "run 01: state").splitlines():
+            assert line in launched
+        # The proof is kept as well, in case the rename does not survive; given
+        # to the record as the ledger holds it, it changes nothing.
+        kept = coordinator.launch_dir / coordinate.not_started_file_name(1)
+        assert kept.exists()
+        settled = bytes_of(coordinator.ledger)
+        code, out, err = reconcile_run(coordinator, "--evidence", kept)
+        assert code == 0, out + err
+        assert bytes_of(coordinator.ledger) == settled
+
+    @pytest.mark.parametrize("how", ["not_visible", "read_back_unavailable"])
+    def test_a_pre_spawn_failure_that_cannot_be_read_back_stays_pending_and_guarded(
+        self, coordinator: Coordinator, client: Client, cli: Run, bundle: Bundle,
+        monkeypatch: pytest.MonkeyPatch, how: str,
+    ) -> None:  # fmt: skip
+        """F-4: without evidence that the failed record is visible, it is pending."""
+        assert coordinator.freeze()[0] == 0
+        assert coordinator.preview()[0] == 0
+        real_run = ledger.Ledger.run
+        replaced: list[bool] = []
+
+        def run_unreadable_after_replace(
+            self: ledger.Ledger, key_id: str, run: int
+        ) -> dispatch.Record:
+            if replaced:
+                raise OSError(5, "Input/output error (the record cannot be read)")
+            return real_run(self, key_id, run)
+
+        def fails(*_args: object) -> None:
+            replaced.append(True)
+            raise OSError(28, "No space left on device")
+
+        with monkeypatch.context() as patch:
+            self.refused_before_the_start(patch)
+            if how == "not_visible":
+                final_write_fails(patch, after_rename=False)
+            else:
+                patch.setattr(ledger.Ledger, "replace", fails)
+                patch.setattr(ledger.Ledger, "run", run_unreadable_after_replace)
+            code, out, err = coordinator.launch()
+        assert code == 1, out + err
+        assert client.launches() == []
+        assert "stays pending" in err
+        assert coordinator.record().state == "launching"
+        assert (coordinator.launch_dir / coordinate.not_started_file_name(1)).exists()
+        TestAmbiguousRecoveryAndDuplicatePrevention().assert_blocked(
+            coordinator, cli, bundle
+        )
+
     def test_a_final_write_that_became_visible_is_reported_as_the_ledger_holds_it(
         self, coordinator: Coordinator, client: Client,
         monkeypatch: pytest.MonkeyPatch,
@@ -3794,6 +4053,92 @@ class TestEligibilityAtTheStart:
         code, out, _ = coordinator.preview()
         assert f"interpreter: {link}" in out
         assert str(other) in out  # what it is now, shown for a fresh confirmation
+
+    def test_present_policy_runs_neither_a_version_probe_nor_a_launch(
+        self, coordinator: Coordinator, client: Client, managed_policy: Path,
+        checkout_tree: Tree,
+    ) -> None:  # fmt: skip
+        """F-3: passive eligibility is decided before the client is run at all."""
+        assert coordinator.freeze()[0] == 0
+        assert coordinator.preview()[0] == 0
+        confirmed = coordinator.token
+        probes = len(asked(client))
+        managed_policy.mkdir()
+        (managed_policy / "managed-settings.json").write_text("{}\n")
+        inputs = headless.client_inputs(client.program, checkout_tree.path)
+        assert inputs.version is None
+        assert "managed (policy) settings are present" in (inputs.version_problem or "")
+        code, out, _ = coordinator.preview()
+        assert code == 3, out
+        assert "managed (policy) settings" in out
+        code, out, err = coordinator.launch(token=confirmed)
+        assert code == 3, out + err
+        assert "managed (policy) settings" in out + err
+        code, out, _ = coordinator.freeze()  # a new launch, while it is present
+        assert code == 3, out
+        assert asked(client)[probes:] == []  # no version probe
+        assert client.launches() == []  # no review launch
+        assert records(coordinator.ledger) == []
+
+    @pytest.mark.parametrize("how", ["direct", "env"])
+    def test_a_drifted_interpreter_chain_runs_no_version_probe_at_the_launch(
+        self, cli: Run, bundle: Bundle, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch, how: str,
+    ) -> None:  # fmt: skip
+        """F-3: the confirmed chain is compared before the launch-time probe."""
+        client, link, other = self.interpreter_setup(tmp_path, monkeypatch, how)
+        coordinator = Coordinator(
+            cli, bundle.directory, tmp_path / "ledger", client, tmp_path
+        )
+        assert coordinator.freeze()[0] == 0
+        assert coordinator.preview()[0] == 0
+        probes = len(asked(client))
+        link.unlink()
+        link.symlink_to(other)
+        code, out, err = coordinator.launch()
+        assert code != 0, out + err
+        assert asked(client)[probes:] == []  # no version probe
+        assert client.launches() == []  # no review launch
+        assert records(coordinator.ledger) == []
+
+    @pytest.mark.parametrize("how", ["direct", "env"])
+    def test_the_version_is_never_asked_through_a_chain_other_than_the_confirmed(
+        self, tmp_path: Path, checkout_tree: Tree,
+        monkeypatch: pytest.MonkeyPatch, how: str,
+    ) -> None:  # fmt: skip
+        """F-3, the adapter alone: passive inputs first, the probe only after."""
+        client, link, other = self.interpreter_setup(tmp_path, monkeypatch, how)
+        confirmed = headless.client_inputs(
+            client.program, checkout_tree.path, ask_version=False
+        )
+        assert confirmed.version is None
+        assert asked(client) == []  # inspected passively: nothing was run
+        link.unlink()
+        link.symlink_to(other)
+        again = headless.asked_version(confirmed, checkout_tree.path)
+        assert again.version is None
+        assert "interpreter" in (again.version_problem or "")
+        assert asked(client) == []
+        link.unlink()
+        link.symlink_to(sys.executable)
+        assert headless.asked_version(confirmed, checkout_tree.path).version == (
+            coordinate.QUALIFIED_VERSION
+        )
+        assert len(asked(client)) == 1
+
+    def test_a_qualified_client_is_asked_once_at_the_launch_and_started_once(
+        self, coordinator: Coordinator, client: Client
+    ) -> None:
+        """F-3, the positive fixture: an eligible, unchanged client still runs."""
+        assert coordinator.freeze()[0] == 0
+        assert coordinator.preview()[0] == 0
+        probes = len(asked(client))
+        assert probes >= 2  # the freeze and the preview each asked it
+        code, out, err = coordinator.launch()
+        assert code == 0, out + err
+        assert len(asked(client)) == probes + 1  # after the confirmation
+        assert len(client.launches()) == 1
+        assert coordinator.record().state == "returned"
 
     def test_the_preview_tells_what_is_verified_from_what_is_not_observed(
         self, coordinator: Coordinator

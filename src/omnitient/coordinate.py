@@ -1152,6 +1152,11 @@ class ClientInputs:
 
 def client_problems(inputs: ClientInputs, descriptor: Descriptor | None) -> list[str]:
     """Why the client's effective inputs are not bounded as D3 qualified them."""
+    return version_problems(inputs, descriptor) + input_problems(inputs)
+
+
+def version_problems(inputs: ClientInputs, descriptor: Descriptor | None) -> list[str]:
+    """Why the client's version, as asked, does not make it eligible under D3."""
     found: list[str] = []
     if inputs.version is None:
         found.append(
@@ -1173,6 +1178,16 @@ def client_problems(inputs: ClientInputs, descriptor: Descriptor | None) -> list
             f"the client is version {inputs.version}, and the descriptor was frozen "
             f"for {descriptor.reviewer.client_version}: freeze a new one"
         )
+    return found
+
+
+def input_problems(inputs: ClientInputs) -> list[str]:
+    """Why the client's passive inputs (everything but its version) are unbounded.
+
+    Decided without running the client: when any is found, it is not run to
+    ask its version either.
+    """
+    found: list[str] = []
     if inputs.policy_present:
         found.append(
             "an unbounded client input source: managed (policy) settings are present ("
@@ -1827,8 +1842,9 @@ class ProcessEvidence:
     command that takes pasted output, a process id or a session listing instead.
     ``exit_status`` and ``signal`` are both ``None`` when the adapter could not
     reap the process; ``capture_complete`` is false when a pipe was still held
-    open (by a process that left the group) when the adapter stopped reading.
-    Neither is a known end, whatever time has passed.
+    open (by a process that left the group) when the adapter stopped reading, or
+    when reading a pipe failed (``note`` names the stream). Neither is a known
+    end, whatever time has passed.
     """
 
     pid: int
@@ -2182,14 +2198,21 @@ def delivery_check(descriptor: Descriptor, evidence: ProcessEvidence) -> str:
     )
 
 
+# How a completion's reasons begin when its output was not captured whole; what
+# follows names why (a pipe held beyond the bound, a read error), and a reconnect
+# reports that cause as recorded.
+NOT_CAPTURED_WHOLE = (
+    "the output was not captured whole, so the process's end is not established: "
+)
+
+
 def _read_envelope(
     evidence: ProcessEvidence, descriptor: Descriptor, reasons: list[str]
 ) -> tuple[dict[str, Any] | None, bool, set[int], int | None]:
     """The terminal envelope of this launch, or ``None`` with the reasons why not."""
     if not evidence.capture_complete:
         reasons.append(
-            "the output was not captured whole, so the process's end is not "
-            "established: "
+            NOT_CAPTURED_WHOLE
             + (evidence.note or "a pipe was still held open when the adapter stopped")
         )
         return None, False, set(), None
@@ -2889,10 +2912,16 @@ def _end_problem(record: Record, section: Coordinated) -> str | None:
         )
         what = f"run {record.run:02d} records no completion of its process: {started}"
     elif not done.capture_complete:
-        what = (
-            f"run {record.run:02d}'s output was not captured whole: a pipe was still "
-            "held by a process that had left the process group when the adapter "
-            "stopped reading"
+        recorded = [
+            r[len(NOT_CAPTURED_WHOLE) :]
+            for r in done.reasons
+            if r.startswith(NOT_CAPTURED_WHOLE)
+        ]
+        what = f"run {record.run:02d}'s output was not captured whole: " + (
+            recorded[0]
+            if recorded
+            else "a pipe was still held by a process that had left the process "
+            "group when the adapter stopped reading"
         )
     else:
         what = f"the adapter could not reap run {record.run:02d}'s process"

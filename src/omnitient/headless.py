@@ -46,6 +46,7 @@ import subprocess  # nosec B404 - one fixed argument vector, never a shell
 import tempfile
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 
 from omnitient import coordinate, gitref
@@ -414,39 +415,26 @@ def start_chain(
     return tuple(found), tuple(problems)
 
 
-def client_inputs(executable: Path, repository: Path) -> ClientInputs:
+def client_inputs(
+    executable: Path, repository: Path, *, ask_version: bool = True
+) -> ClientInputs:
     """The client's file, version, environment, working directory and policy, now.
 
-    The version is asked of the program with the derived environment, in a new
-    neutral directory; when the working directory would not be neutral, or the
-    environment or the programs that start the client cannot be established, the
-    program is not run at all.
+    Everything but the version is inspected passively, without running the
+    client. The version is then asked (:func:`asked_version`) only when every
+    passive input is bounded; with ``ask_version`` false it is not asked at all,
+    so a caller that holds a confirmation can compare what it confirmed first.
     """
     checked, present = _policy()
     environment, dropped, env_problems = derive_environment(repository)
     parent, workdir_problem = neutral_parent(repository)
     identity = file_identity(executable)
     chain, chain_problems = start_chain(executable, environment, repository)
-    version: str | None = None
-    problem: str | None = None
-    if workdir_problem is not None or env_problems or chain_problems:
-        problem = "it was not asked, because its inputs are not bounded (below)"
-    else:
-        try:
-            neutral = neutral_directory(parent, repository)
-        except NotStarted as exc:
-            problem = f"it was not asked: {exc.reason}"
-        else:
-            try:
-                version, problem = _version(executable, neutral, dict(environment))
-            finally:
-                with contextlib.suppress(OSError):
-                    neutral.rmdir()
-    return ClientInputs(
+    inputs = ClientInputs(
         str(executable),
         identity,
-        version,
-        problem,
+        None,
+        "it was not asked: the inputs were inspected without running the client",
         checked,
         present,
         environment,
@@ -457,6 +445,72 @@ def client_inputs(executable: Path, repository: Path) -> ClientInputs:
         chain,
         chain_problems,
     )
+    return asked_version(inputs, repository) if ask_version else inputs
+
+
+def asked_version(inputs: ClientInputs, repository: Path) -> ClientInputs:
+    """The inputs with the client's version, asked only when it may be run now.
+
+    The program is run (with ``--version``, the derived environment, in a new
+    neutral directory) only when every passive input of ``inputs`` is bounded,
+    and when the managed policy, the program's file and the programs that start
+    it are still what ``inputs`` established: a caller that passes confirmed
+    inputs has them compared before anything runs. Otherwise nothing is run and
+    the version stays unknown, with the reason.
+    """
+    executable = Path(inputs.executable)
+    why = _not_asked(inputs, executable, repository)
+    if why is not None:
+        return replace(inputs, version=None, version_problem=why)
+    try:
+        neutral = neutral_directory(Path(inputs.workdir_parent), repository)
+    except NotStarted as exc:
+        return replace(
+            inputs, version=None, version_problem=f"it was not asked: {exc.reason}"
+        )
+    try:
+        version, problem = _version(executable, neutral, dict(inputs.environment))
+    finally:
+        with contextlib.suppress(OSError):
+            neutral.rmdir()
+    return replace(inputs, version=version, version_problem=problem)
+
+
+def _not_asked(inputs: ClientInputs, executable: Path, repository: Path) -> str | None:
+    """Why the client may not be run to ask its version, if it may not."""
+    if inputs.policy_present:
+        return (
+            "it was not asked, because managed (policy) settings are present "
+            "(below), which the client would load"
+        )
+    if (
+        inputs.workdir_problem is not None
+        or inputs.environment_problems
+        or inputs.start_problems
+    ):
+        return "it was not asked, because its inputs are not bounded (below)"
+    _, present = _policy()
+    if present:
+        return (
+            "it was not asked, because managed (policy) settings are present now, "
+            "which the client would load"
+        )
+    try:
+        identity = file_identity(executable)
+    except OSError as exc:
+        return f"it was not asked: the client program cannot be read ({exc.strerror})"
+    if identity != inputs.identity:
+        return (
+            "it was not asked: the client program is another file than the one "
+            "established"
+        )
+    chain, chain_problems = start_chain(executable, inputs.environment, repository)
+    if chain != inputs.start_chain or chain_problems:
+        return (
+            "it was not asked: the interpreter that starts the client is not the "
+            "one established"
+        )
+    return None
 
 
 def _version(
@@ -770,6 +824,11 @@ def _capture(
     out = _Sink(coordinate.STDOUT_CAPTURE_BYTES)
     err = _Sink(_STDERR_KEEP)
     sinks = {process.stdout.fileno(): out, process.stderr.fileno(): err}
+    streams = {
+        process.stdout.fileno(): ("standard output", process.stdout),
+        process.stderr.fileno(): ("standard error", process.stderr),
+    }
+    read_errors: list[str] = []
     input_fd = process.stdin.fileno()
     stdin_fd: int | None = input_fd
     for fd in (*sinks, input_fd):
@@ -866,8 +925,21 @@ def _capture(
                     chunk = os.read(fd, _CHUNK)
                 except BlockingIOError:
                     continue
-                except OSError:
-                    chunk = b""
+                except OSError as exc:
+                    # Not the end of the stream: what was not read is unknown, so
+                    # the capture is incomplete. The stream is closed on this side
+                    # (a writer gets an error, never a block) and the loop goes
+                    # on, so the group is still awaited and ended within bounds.
+                    name, stream = streams[fd]
+                    read_errors.append(
+                        f"reading the process's {name} failed after "
+                        f"{sinks[fd].total} bytes ({str(exc)[:160]})"
+                    )
+                    selector.unregister(fd)
+                    open_reads.discard(fd)
+                    with contextlib.suppress(OSError):
+                        stream.close()
+                    continue
                 if chunk:
                     sinks[fd].add(chunk)
                 else:
@@ -891,6 +963,18 @@ def _capture(
             )
         else:
             note = ended_note
+    if read_errors:
+        capture_complete = False
+        note = "; ".join(
+            [
+                *read_errors,
+                (
+                    "the bytes not read may have changed the outcome, so the output "
+                    "was not captured whole"
+                ),
+                *([note] if note else []),
+            ]
+        )
     return ProcessEvidence(
         pid=process.pid,
         exit_status=code if code is not None and code >= 0 else None,

@@ -3027,11 +3027,27 @@ def _preparation_problems(
             f"{key.package_revision} the bundle was prepared from; prepare again"
         )
         return found
+    resolved = resolve_context(pkg, mapping)
+    # The gate 'review prepare' applies (readiness.evaluate for the review stage,
+    # as _assess gives it), on the package and context as they are now: a bundle
+    # whose handoff matches a package that is blocked (no current review
+    # approval, a required embedded context that is unavailable) is no
+    # preparation of a ready package, whatever its manifest says.
+    report = readiness.evaluate(pkg, resolved, review.REVIEW_STAGE)
+    if not report.ready:
+        blockers = [
+            dispatch.bounded_diagnostic(d.format(), 300) for d in report.blockers[:10]
+        ]
+        more = len(report.blockers) - len(blockers)
+        found.append(
+            "the package is not ready for review now, as 'review prepare' "
+            "checks it, so no launch is offered from this preparation: "
+            + "; ".join(blockers)
+            + (f"; and {more} more blocker(s)" if more > 0 else "")
+        )
     rendered = render.render_format(
         render.build_handoff(
-            review.independent_view(pkg),
-            resolve_context(pkg, mapping),
-            review.REVIEW_STAGE,
+            review.independent_view(pkg), resolved, review.REVIEW_STAGE
         ),
         "md",
     ).decode("utf-8")
@@ -3174,7 +3190,9 @@ def _read_vetting(launch: Path) -> tuple[coordinate.VettingFile | None, str | No
         return None, "; ".join(d.message for d in exc.diagnostics)
 
 
-def _frozen(launch_arg: Path, client_arg: Path | None) -> _Frozen:
+def _frozen(
+    launch_arg: Path, client_arg: Path | None, *, ask_version: bool = True
+) -> _Frozen:
     """The frozen launch, and every reason it may not be launched now.
 
     The descriptor, the packet and the coordinator file must agree, and the
@@ -3256,8 +3274,16 @@ def _frozen(launch_arg: Path, client_arg: Path | None) -> _Frozen:
             "new launch"
         )
     else:
-        inputs = headless.client_inputs(client, repository)
-        problems += coordinate.client_problems(inputs, descriptor)
+        # Passive inputs first: a client whose inputs are unbounded is not run.
+        # With ask_version false (the launch) it is not run here at all; the
+        # launch asks it only once the confirmation, which binds the programs
+        # that start it, is accepted (_launch_locked).
+        inputs = headless.client_inputs(client, repository, ask_version=ask_version)
+        problems += (
+            coordinate.client_problems(inputs, descriptor)
+            if ask_version
+            else coordinate.input_problems(inputs)
+        )
         problems += coordinate.frozen_client_problems(coordinator, inputs)
     vetting, unreadable = _read_vetting(launch)
     problems += coordinate.vetting_problems(
@@ -3617,7 +3643,7 @@ def _failure_text(exc: BaseException) -> str:
 
 def cmd_coordinate_launch(args: argparse.Namespace) -> int:
     _check_coordinated_protocol(args)
-    frozen = _frozen(args.launch, args.client)
+    frozen = _frozen(args.launch, args.client, ask_version=False)
     if frozen.problems or frozen.inputs is None:
         _err("omnitient review coordinate: no launch; nothing was written or started")
         _shown(f"    {reason}" for reason in frozen.problems)
@@ -3690,6 +3716,18 @@ def _launch_locked(
                     "environment and working directory, the ledger directory, or "
                     "the runs recorded for this review) is not what would be "
                     "launched; nothing was written or started. Show a new preview",
+                )
+            # Only now, with the confirmed client, its environment and the
+            # programs that start it accepted, is the client run to ask its
+            # version (headless.asked_version compares them again first).
+            inputs = headless.asked_version(inputs, Path(frozen.prepared.repository))
+            late = coordinate.version_problems(inputs, descriptor)
+            if late:
+                raise refusal(
+                    "dispatch.changed",
+                    "the client the owner confirmed is not eligible now ("
+                    + "; ".join(late)
+                    + "); nothing was written or started. Show a new preview",
                 )
             vetting = _vetting_again(frozen)
             baseline = _observe_checkout(frozen.prepared)
@@ -3957,11 +3995,21 @@ def _record_completion(
 def _record_not_started(
     path: Path, here: str, key_id: str, record: dispatch.Record, reason: str
 ) -> int:
-    """A proven pre-spawn failure: the reservation is recorded as failed."""
+    """A proven pre-spawn failure: the reservation is recorded as failed.
+
+    A write can fail after its rename made the failed record visible (a
+    directory that was not synced, say). The record is then read back under the
+    same lock (:func:`_holds`): when the ledger holds it, the launch shows it as
+    the ledger holds it, as every reconnect reads it, says that its durability
+    is not confirmed, and keeps the proof beside the launch as well. Only when
+    the read-back does not show it (it never became visible, or cannot be read)
+    does the reservation stay pending, with the proof kept for reconciliation.
+    """
     _err(
         "omnitient review coordinate: no client process was started: "
         + escape_text(reason)
     )
+    unconfirmed: str | None = None
     try:
         with ledger.locked(path) as held:
             before = _reserved_again(held, here, key_id, record)
@@ -3971,47 +4019,86 @@ def _record_not_started(
                 at=ops.timestamp(_now()),
                 observation=_observation_after(before),
             )
-            held.replace(before, after)
+            try:
+                held.replace(before, after)
+            except OSError as exc:
+                if not _holds(held, after):
+                    raise
+                unconfirmed = _failure_text(exc)
     except _WRITE_FAILURES as exc:
         _err(
             "omnitient review coordinate: the reservation could not be recorded as "
             "failed and stays pending; no process exists"
         )
         _shown([f"    {_failure_text(exc)}"])
-        try:
-            kept = headless.preserve_not_started(
-                Path(record.bundle or ""),
-                key_id=key_id,
-                run=record.run,
-                descriptor=coordinate.section_of(record).descriptor,
-                reason=reason,
-            )
-        except OSError as error:
-            _shown(
-                [
-                    (
-                        f"    the proof could not be kept beside the launch either "
-                        f"({error}): without it the reservation cannot be told from "
-                        "a launch whose start was lost, and it stays pending"
-                    )
-                ]
-            )
-        else:
-            _shown(
-                [
-                    (
-                        f"    the proof that no process was started is kept in "
-                        f"{kept}; once the ledger can be written, 'omnitient review "
-                        "coordinate reconcile --evidence' with that file records the "
-                        "reservation as failed, after the launch lock shows that "
-                        "this adapter is gone"
-                    )
-                ]
-            )
+        _keep_not_started_proof(record, key_id, reason, visible=False)
+        return EXIT_REFUSED
+    if unconfirmed is not None:
+        _err(
+            "omnitient review coordinate: the reservation is recorded as failed in "
+            "the ledger, and the write then reported a failure "
+            f"({escape_text(unconfirmed)}), so its durability is not confirmed; it "
+            "is shown as the ledger holds it, as every reconnect reads it"
+        )
+        _keep_not_started_proof(record, key_id, reason, visible=True)
+        _out(f"omnitient review coordinate: run {after.run:02d} is now {after.state}")
+        _show_coordinated(after)
         return EXIT_REFUSED
     _out(f"omnitient review coordinate: run {after.run:02d} is now {after.state}")
     _show_coordinated(after)
     return EXIT_NOT_READY
+
+
+def _keep_not_started_proof(
+    record: dispatch.Record, key_id: str, reason: str, *, visible: bool
+) -> None:
+    """Keep the proof that no process was started beside the launch, and say so."""
+    try:
+        kept = headless.preserve_not_started(
+            Path(record.bundle or ""),
+            key_id=key_id,
+            run=record.run,
+            descriptor=coordinate.section_of(record).descriptor,
+            reason=reason,
+        )
+    except OSError as error:
+        _shown(
+            [
+                (
+                    (
+                        f"    the proof could not be kept beside the launch as well "
+                        f"({error}); the record shown is what the ledger holds"
+                    )
+                    if visible
+                    else (
+                        f"    the proof could not be kept beside the launch either "
+                        f"({error}): without it the reservation cannot be told from "
+                        "a launch whose start was lost, and it stays pending"
+                    )
+                )
+            ]
+        )
+        return
+    _shown(
+        [
+            (
+                (
+                    f"    the proof that no process was started is also kept in {kept}: "
+                    "should the record not survive, 'omnitient review coordinate "
+                    "reconcile --evidence' with that file records it again; delivered "
+                    "to the record as it is, it changes nothing"
+                )
+                if visible
+                else (
+                    f"    the proof that no process was started is kept in "
+                    f"{kept}; once the ledger can be written, 'omnitient review "
+                    "coordinate reconcile --evidence' with that file records the "
+                    "reservation as failed, after the launch lock shows that "
+                    "this adapter is gone"
+                )
+            )
+        ]
+    )
 
 
 def _evidence_not_recorded(

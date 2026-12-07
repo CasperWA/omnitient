@@ -865,8 +865,9 @@ class Completion:
     reasons: tuple[str, ...]
     # Whether the adapter read the process's output until every pipe closed
     # (record version 6). ``False``: a pipe was still held, by a process that had
-    # left the group, when the adapter stopped reading, so the end of the launch
-    # is uncertain. ``None``: a record of version 5, which does not say.
+    # left the group, when the adapter stopped reading, or reading a pipe failed,
+    # so the end of the launch is uncertain. ``None``: a record of version 5,
+    # which does not say.
     capture_complete: bool | None = None
 
     @property
