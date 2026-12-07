@@ -2845,7 +2845,8 @@ def _reference_source(
             False,
         )
     repo = repository.resolve()
-    located = Path(root_dir).resolve() / reference.path
+    root = Path(root_dir).resolve()
+    located = root / reference.path
     if not (repo in located.parents):
         return (
             coordinate.ReferenceSource(
@@ -2858,10 +2859,21 @@ def _reference_source(
             0,
             False,
         )
-    repo_path = located.relative_to(repo).as_posix()
+    named = located.relative_to(repo).as_posix()
+    # Its links are followed in the candidate commit's tree, as 'review prepare'
+    # follows them in the file system, and kept inside its root.
+    within = root.relative_to(repo).as_posix() if repo in root.parents else ""
+    repo_path, problem = gitref.resolve_in_commit(
+        repo, commit=candidate, path=named, within=within
+    )
+    if repo_path is None:
+        return coordinate.ReferenceSource(reference, None, None, problem), 0, False
+    via_link = repo_path != named
     if repo_path in known:
         return (
-            coordinate.ReferenceSource(reference, repo_path, known[repo_path], None),
+            coordinate.ReferenceSource(
+                reference, repo_path, known[repo_path], None, via_link
+            ),
             0,
             False,
         )
@@ -2870,7 +2882,7 @@ def _reference_source(
     )
     too_large = content is None and size is not None and size > room
     return (
-        coordinate.ReferenceSource(reference, repo_path, content, problem),
+        coordinate.ReferenceSource(reference, repo_path, content, problem, via_link),
         len(content or b""),
         too_large,
     )
@@ -3275,10 +3287,12 @@ def _frozen(
         )
     else:
         # Passive inputs first: a client whose inputs are unbounded is not run.
-        # With ask_version false (the launch) it is not run here at all; the
-        # launch asks it only once the confirmation, which binds the programs
-        # that start it, is accepted (_launch_locked).
+        # With ask_version false (the preview and the launch) it is not run here
+        # at all; the launch asks it only once the confirmation, which binds the
+        # programs that start it, is accepted (_launch_locked).
         inputs = headless.client_inputs(client, repository, ask_version=ask_version)
+        if not ask_version:
+            inputs = replace(inputs, version_problem=coordinate.VERSION_NOT_ASKED)
         problems += (
             coordinate.client_problems(inputs, descriptor)
             if ask_version
@@ -3527,7 +3541,10 @@ def _coordinated_token(
 
 def cmd_coordinate_preview(args: argparse.Namespace) -> int:
     _check_coordinated_protocol(args)
-    frozen = _frozen(args.launch, args.client)
+    # The pre-approved preview runs no program: the client is inspected
+    # passively, and its version is asked by the launch alone, once the owner's
+    # confirmation is accepted (docs/review-coordinate-contract.md section 4).
+    frozen = _frozen(args.launch, args.client, ask_version=False)
     held = _coordinated_ledger(frozen, args.ledger)
     _shown(
         coordinate.preview_lines(
@@ -3792,8 +3809,11 @@ def _launch_locked(
     def on_started(pid: int) -> None:
         try:
             with ledger.locked(path) as start_held:
-                current = start_held.run(key.key_id, record.run)
-                if start_held.identity() == here and current.state == "launching":
+                # Only this reservation receives the start: a run restored at
+                # its number (another launch, or another attempt of this one)
+                # is refused here and keeps what it records.
+                current = _reserved_again(start_held, here, key.key_id, record)
+                if current.state == "launching":
                     start_held.replace(
                         current,
                         coordinate.started(current, pid, ops.timestamp(_now())),
@@ -3828,12 +3848,10 @@ def _launch_locked(
                 frozen.launch, record, descriptor, evidence, decision, exc
             )
         return _recorded_unconfirmed(
-            frozen.launch, path, record, descriptor, evidence, exc
+            frozen.launch, visible, record, descriptor, evidence, exc
         )
-    # What every later 'show' prints: the record as the ledger holds it.
-    shown, _ = ledger.read_run(path, key.key_id, record.run)
-    _out(f"omnitient review coordinate: run {shown.run:02d} is now {shown.state}")
-    _show_coordinated(shown)
+    _out(f"omnitient review coordinate: run {after.run:02d} is now {after.state}")
+    _show_coordinated(after)
     matched = after.result is not None and after.result.outcome == "matched"
     return EXIT_OK if after.state == "returned" and matched else EXIT_NOT_READY
 
@@ -3862,9 +3880,7 @@ def _recorded_anyway(
     """
     try:
         with ledger.locked(path) as held:
-            found = held.run(key_id, record.run)
-            if held.identity() != here:
-                return None
+            found = _reserved_again(held, here, key_id, record)
     except _WRITE_FAILURES:
         return None
     section = found.coordinated
@@ -3875,7 +3891,7 @@ def _recorded_anyway(
 
 def _recorded_unconfirmed(
     launch: Path,
-    path: Path,
+    visible: dispatch.Record,
     record: dispatch.Record,
     descriptor: dispatch.Descriptor,
     evidence: coordinate.ProcessEvidence,
@@ -3891,8 +3907,7 @@ def _recorded_unconfirmed(
     try:
         kept = headless.preserve_evidence(
             launch,
-            key_id=record.key_id,
-            run=record.run,
+            record=record,
             descriptor=descriptor,
             evidence=evidence,
         )
@@ -3911,9 +3926,8 @@ def _recorded_unconfirmed(
                 )
             ]
         )
-    shown, _ = ledger.read_run(path, record.key_id, record.run)
-    _out(f"omnitient review coordinate: run {shown.run:02d} is now {shown.state}")
-    _show_coordinated(shown)
+    _out(f"omnitient review coordinate: run {visible.run:02d} is now {visible.state}")
+    _show_coordinated(visible)
     return EXIT_REFUSED
 
 
@@ -3965,9 +3979,13 @@ def _reserved_again(
         or record.coordinated is None
         or before.coordinated.descriptor != record.coordinated.descriptor
         or before.handle != record.handle
+        or coordinate.reservation_sha256(before)
+        != coordinate.reservation_sha256(record)
     ):
         raise refusal(
-            "dispatch.changed", f"run {record.run:02d} is no longer the reserved launch"
+            "dispatch.changed",
+            f"run {record.run:02d} is no longer the reserved launch (another "
+            "launch's run, or another reservation of this one, is at its place)",
         )
     return before
 
@@ -3989,7 +4007,10 @@ def _record_completion(
         )
         if after != before:
             held.replace(before, after)
-    return after
+        # What every later 'show' prints: the run as this ledger holds it, read
+        # back under the same lock, so a ledger moved or restored afterwards
+        # does not change what the launch reports.
+        return held.run(key_id, record.run)
 
 
 def _record_not_started(
@@ -4031,7 +4052,7 @@ def _record_not_started(
             "failed and stays pending; no process exists"
         )
         _shown([f"    {_failure_text(exc)}"])
-        _keep_not_started_proof(record, key_id, reason, visible=False)
+        _keep_not_started_proof(record, reason, visible=False)
         return EXIT_REFUSED
     if unconfirmed is not None:
         _err(
@@ -4040,7 +4061,7 @@ def _record_not_started(
             f"({escape_text(unconfirmed)}), so its durability is not confirmed; it "
             "is shown as the ledger holds it, as every reconnect reads it"
         )
-        _keep_not_started_proof(record, key_id, reason, visible=True)
+        _keep_not_started_proof(record, reason, visible=True)
         _out(f"omnitient review coordinate: run {after.run:02d} is now {after.state}")
         _show_coordinated(after)
         return EXIT_REFUSED
@@ -4050,14 +4071,13 @@ def _record_not_started(
 
 
 def _keep_not_started_proof(
-    record: dispatch.Record, key_id: str, reason: str, *, visible: bool
+    record: dispatch.Record, reason: str, *, visible: bool
 ) -> None:
     """Keep the proof that no process was started beside the launch, and say so."""
     try:
         kept = headless.preserve_not_started(
             Path(record.bundle or ""),
-            key_id=key_id,
-            run=record.run,
+            record=record,
             descriptor=coordinate.section_of(record).descriptor,
             reason=reason,
         )
@@ -4119,8 +4139,7 @@ def _evidence_not_recorded(
     try:
         kept = headless.preserve_evidence(
             launch,
-            key_id=record.key_id,
-            run=record.run,
+            record=record,
             descriptor=descriptor,
             evidence=evidence,
         )

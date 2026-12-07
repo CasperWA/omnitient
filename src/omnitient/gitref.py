@@ -1030,12 +1030,12 @@ def change_evidence(
             raise _evidence_failed(
                 _text(err).strip() or f"Git did not give the diff of {path!r}"
             )
-        if len(_DIFF_HEADER.findall(diff)) != 1:
+        problem = _patch_problem(diff, status, old_mode, new_mode, old_blob, new_blob)
+        if problem is not None:
             # Defensive: the pathspecs name exactly one path, so this is never
             # another path's diff; nothing of it is kept or shown.
             raise _evidence_failed(
-                f"Git gave a diff for {_escaped_path(path)} that is not of that "
-                "path alone"
+                f"Git gave a diff for {_escaped_path(path)} {problem}"
             )
         used += len(diff)
         source: bytes | None = None
@@ -1054,6 +1054,45 @@ def change_evidence(
 
 
 _DIFF_HEADER = re.compile(rb"^diff --git ", re.MULTILINE)
+
+
+def _patch_problem(
+    diff: bytes, status: str, old_mode: str, new_mode: str, old_blob: str,
+    new_blob: str,
+) -> str | None:  # fmt: skip
+    """Why the patch of one listed path is not that path's alone, if it is not.
+
+    One ``diff --git`` part, except at a type change (``T``, a file that
+    became a link, or the reverse): Git gives it as the deletion of the old
+    object and the addition of the new one, two parts with the same header,
+    each of which must name exactly the modes and blobs the listing pinned.
+    """
+    starts = [m.start() for m in _DIFF_HEADER.finditer(diff)]
+    if status != "T":
+        return None if len(starts) == 1 else "that is not of that path alone"
+    if len(starts) != 2 or starts[0] != 0:
+        return "that is not one deletion and one addition, as a type change is"
+    zero = "0" * len(old_blob)
+    parts = (diff[: starts[1]], diff[starts[1] :])
+    expected = (
+        (f"deleted file mode {old_mode}", f"index {old_blob}..{zero}"),
+        (f"new file mode {new_mode}", f"index {zero}..{new_blob}"),
+    )
+    heads = []
+    for part, (mode_line, index_line) in zip(parts, expected, strict=True):
+        lines = part.split(b"\n", 3)
+        if len(lines) < 3 or (
+            lines[1].decode("ascii", "replace"),
+            lines[2].decode("ascii", "replace"),
+        ) != (mode_line, index_line):
+            return (
+                "whose parts are not of the objects the listing pinned (the "
+                "deletion of the old object and the addition of the new one)"
+            )
+        heads.append(lines[0])
+    if heads[0] != heads[1]:
+        return "whose parts name different paths"
+    return None
 
 
 def _exactly(path: str) -> tuple[str, str]:
@@ -1099,13 +1138,21 @@ def _blob(git: _Git, blob: str, path: str, room: int) -> tuple[int, bytes | None
     return size, source
 
 
+# How many links a required reference may pass through, as the system's own
+# bound on following symbolic links (Linux's is 40).
+MAX_LINKS = 40
+_LINK_BYTES = 4096
+_REGULAR_MODES = ("100644", "100755")
+
+
 def source_at(
     repo: Path, *, commit: str, path: str, max_bytes: int
 ) -> tuple[bytes | None, str | None, int | None]:
     """The content of one file at ``commit``, or why it cannot be given; its size.
 
-    For a required context the package gives by reference: a file or a link of
-    the commit's tree at exactly ``path`` (a literal path, never a pattern), at
+    For a required context the package gives by reference: a regular file of
+    the commit's tree at exactly ``path`` (a literal path, never a pattern; the
+    links on the way to it are resolved first, :func:`resolve_in_commit`), at
     most ``max_bytes`` long; a larger one is not read, and its size (known before
     anything is read) says so. A path the credential exclusions name is never
     read.
@@ -1122,6 +1169,24 @@ def source_at(
     except (OSError, RuntimeError) as exc:
         raise _evidence_failed(f"cannot resolve {repo}: {exc}") from exc
     git = _Git(trusted_git(root), root)
+    entry = _tree_entry(git, commit, path)
+    if entry is None:
+        return None, "it is not a file of the candidate commit at that path", None
+    mode, kind, blob = entry
+    if kind != "blob" or mode not in _REGULAR_MODES:
+        return None, f"it is not a file at the candidate (mode {mode})", None
+    size, content = _blob(git, blob, path, max_bytes)
+    if content is None:
+        too_large = (
+            f"its content at the candidate is {size} bytes, more than can be "
+            "delivered whole"
+        )
+        return None, too_large, size
+    return content, None, size
+
+
+def _tree_entry(git: _Git, commit: str, path: str) -> tuple[str, str, str] | None:
+    """The mode, kind and object of exactly ``path`` in ``commit``'s tree, if any."""
     code, out, err, exceeded = git.run_bounded(
         _RAW_ENTRY_BYTES * 2,
         "--literal-pathspecs", "ls-tree", "-z", "--full-tree", "--full-name",
@@ -1134,15 +1199,111 @@ def source_at(
     entries = [e for e in out.split(b"\0") if e]
     match = _TREE_ENTRY.fullmatch(entries[0]) if len(entries) == 1 else None
     if match is None or os.fsdecode(match.group(4)) != path:
-        return None, "it is not a file of the candidate commit at that path", None
+        return None
     mode, kind, blob = (g.decode("ascii") for g in match.groups()[:3])
-    if kind != "blob" or mode not in _SOURCE_MODES:
-        return None, f"it is not a file at the candidate (mode {mode})", None
-    size, content = _blob(git, blob, path, max_bytes)
-    if content is None:
-        too_large = (
-            f"its content at the candidate is {size} bytes, more than can be "
-            "delivered whole"
-        )
-        return None, too_large, size
-    return content, None, size
+    return mode, kind, blob
+
+
+def _joined(parts: list[str]) -> list[str] | None:
+    """``parts`` with ``.`` and ``..`` resolved, or ``None`` above the top."""
+    out: list[str] = []
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not out:
+                return None
+            out.pop()
+        else:
+            out.append(part)
+    return out
+
+
+def resolve_in_commit(
+    repo: Path, *, commit: str, path: str, within: str
+) -> tuple[str | None, str | None]:
+    """Where ``path`` leads in ``commit``'s tree, through its links, or why not.
+
+    Each component is looked up in the pinned tree, never in the working tree;
+    a link (mode ``120000``) is followed by its target as the commit holds it,
+    relative to the directory that holds the link, as the system follows it.
+    The target must be a regular file of the commit. Refused, with the reason:
+    an absolute target (where it leads depends on the checkout), one that is
+    not plain text, a path that leads above the repository or outside
+    ``within`` (the root's directory in the repository, ``""`` for all of it),
+    more than :data:`MAX_LINKS` links, a component that is missing or not a
+    directory, a target that is a directory or a submodule, and a path the
+    credential exclusions name, as named or as resolved.
+    """
+    for named in (path, *((path[len(within) + 1 :],) if within else ())):
+        excluded = rules.forbidden_reason(named)
+        if excluded is not None:
+            return None, f"a credential path ({excluded}), which is never read or sent"
+    try:
+        root = repo.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise _evidence_failed(f"cannot resolve {repo}: {exc}") from exc
+    git = _Git(trusted_git(root), root)
+    current = path.split("/")
+    links = 0
+    while True:
+        for index in range(1, len(current) + 1):
+            prefix = "/".join(current[:index])
+            entry = _tree_entry(git, commit, prefix)
+            if entry is None:
+                return None, (
+                    f"it is not a file of the candidate commit at that path "
+                    f"({_escaped_path(prefix)} is missing there)"
+                )
+            mode, kind, blob = entry
+            last = index == len(current)
+            if mode == "120000":
+                links += 1
+                if links > MAX_LINKS:
+                    return None, f"it passes through more than {MAX_LINKS} links"
+                _, target = _blob(git, blob, prefix, _LINK_BYTES)
+                text = None if target is None else os.fsdecode(target)
+                if text is None or not text or not text.isprintable() or "\\" in text:
+                    return None, (
+                        f"the link {_escaped_path(prefix)} has a target that is not "
+                        "a plain relative path"
+                    )
+                if text.startswith("/"):
+                    return None, (
+                        f"the link {_escaped_path(prefix)} has an absolute target, "
+                        "so where it leads depends on the checkout"
+                    )
+                joined = _joined(
+                    current[: index - 1] + text.split("/") + current[index:]
+                )
+                if joined is None or not joined:
+                    return None, (
+                        f"the link {_escaped_path(prefix)} leads outside the "
+                        "repository under review"
+                    )
+                current = joined
+                break
+            if kind == "tree" and not last:
+                continue
+            if last and kind == "blob" and mode in _REGULAR_MODES:
+                resolved = "/".join(current)
+                if within and not resolved.startswith(within + "/"):
+                    return None, (
+                        f"it resolves to {_escaped_path(resolved)}, outside its root "
+                        "(a link escape)"
+                    )
+                for named in (
+                    resolved,
+                    *((resolved[len(within) + 1 :],) if within else ()),
+                ):
+                    excluded = rules.forbidden_reason(named)
+                    if excluded is not None:
+                        return None, (
+                            f"it resolves to {_escaped_path(resolved)}, a credential "
+                            f"path ({excluded}), which is never read or sent"
+                        )
+                return resolved, None
+            return None, (
+                f"it is not a file at the candidate ({_escaped_path(prefix)} is "
+                f"of mode {mode})"
+            )

@@ -262,6 +262,9 @@ class ReferenceSource:
     repo_path: str | None
     content: bytes | None
     problem: str | None
+    # Whether the reference's path leads to ``repo_path`` through a link of the
+    # candidate commit (resolved in its tree, never in the working tree).
+    via_link: bool = False
 
 
 @dataclass(frozen=True)
@@ -691,6 +694,8 @@ def build_packet(
             continue
         size = len(item.content or b"")
         repo_path = item.repo_path or ""
+        if item.via_link:
+            file += f", through a link to {repo_path} at the candidate"
         if included.get(repo_path) == item.content:
             ref_coverage.append(
                 ReferenceCoverage(ref.context_id, file, size, "section E", None)
@@ -1150,6 +1155,15 @@ class ClientInputs:
         return sha256_text(_canonical([list(pair) for pair in self.environment]))
 
 
+# Why the preview shows no version: it runs no program (it is pre-approved), and
+# the launch asks the confirmed client once the confirmation is accepted.
+VERSION_NOT_ASKED = (
+    "not asked by the preview, which runs no program; the launch asks it once, "
+    "after the owner's confirmation is accepted, of the confirmed program only, "
+    f"and starts nothing for a version other than {QUALIFIED_VERSION}"
+)
+
+
 def client_problems(inputs: ClientInputs, descriptor: Descriptor | None) -> list[str]:
     """Why the client's effective inputs are not bounded as D3 qualified them."""
     return version_problems(inputs, descriptor) + input_problems(inputs)
@@ -1238,7 +1252,11 @@ def client_input_lines(
             else f" (NOT the qualified {QUALIFIED_VERSION})"
         )
         if inputs.version is not None
-        else f"version NOT ESTABLISHED ({inputs.version_problem})"
+        else (
+            f"version {VERSION_NOT_ASKED}"
+            if inputs.version_problem == VERSION_NOT_ASKED
+            else f"version NOT ESTABLISHED ({inputs.version_problem})"
+        )
     )
     workdir = (
         f"a new, empty, private directory under {escape_text(inputs.workdir_parent)}, "
@@ -2280,6 +2298,7 @@ def decide(descriptor: Descriptor, evidence: ProcessEvidence) -> Decision:
     ``terminal_reason`` all say the run completed (``subtype`` alone is not
     enough). Only then is the payload checked.
     """
+    evidence = kept_evidence(evidence)
     reasons: list[str] = []
     if evidence.timed_out:
         reasons.append(
@@ -2437,9 +2456,80 @@ def replay_problems(
 # --- the completion evidence preserved beside a frozen launch ------------------------
 
 EVIDENCE_SCHEMA = "omnitient/coordinated-review-evidence"
+# Version 2 binds the file to the reservation it is of and keeps the adapter's
+# diagnostics as text; version 1 (f35accbac22e) did neither, so it is refused.
+PRESERVED_VERSION = 2
 # The largest evidence file read back: the kept standard output in base64 and
 # the bounded facts beside it.
 MAX_EVIDENCE_BYTES = (STDOUT_CAPTURE_BYTES * 4) // 3 + 65_536
+# How many characters of the adapter's own diagnostics (a delivery error, a
+# capture note, the reason no process was started) are kept, as text.
+KEPT_DIAGNOSTIC_CHARS = 300
+KEPT_REASON_CHARS = 600
+_KEPT_MARK = " ... (cut)"
+
+
+def kept_text(text: str, limit: int) -> str:
+    """``text`` as the adapter keeps it: at most ``limit`` characters, marked if cut.
+
+    Kept as text, not escaped: it is escaped where it is shown or recorded, so
+    reading it back and keeping it again gives the same text (idempotent), and
+    a backslash or a control character round-trips.
+    """
+    if len(text) <= limit:
+        return text
+    return text[: limit - len(_KEPT_MARK)] + _KEPT_MARK
+
+
+def kept_evidence(evidence: ProcessEvidence) -> ProcessEvidence:
+    """The evidence with its diagnostics as the adapter keeps them.
+
+    The adapter decides from this form, and preserves this form, so a decision
+    made again from the preserved file is the decision the adapter made.
+    """
+    return replace(
+        evidence,
+        delivery_error=(
+            None
+            if evidence.delivery_error is None
+            else kept_text(evidence.delivery_error, KEPT_DIAGNOSTIC_CHARS)
+        ),
+        note=(
+            None
+            if evidence.note is None
+            else kept_text(evidence.note, KEPT_DIAGNOSTIC_CHARS)
+        ),
+    )
+
+
+def kept_reason(reason: str) -> str:
+    """The reason no process was started, as the adapter records and keeps it."""
+    return kept_text(reason, KEPT_REASON_CHARS)
+
+
+def reservation_sha256(record: Record) -> str:
+    """The identity of one reservation: which attempt a preserved file is of.
+
+    The run's key, number and handle, the launch lock, and the reservation's
+    first event, which names the ledger directory it was written in and when.
+    The same frozen launch reserved in another ledger is another reservation,
+    so the evidence one attempt kept never settles another's.
+    """
+    section = record.coordinated
+    first = record.history[0]
+    return sha256_text(
+        _canonical(
+            [
+                record.key_id,
+                record.run,
+                record.handle,
+                "" if section is None else section.launch_lock,
+                first.state,
+                first.at,
+                first.note,
+            ]
+        )
+    )
 
 
 def evidence_file_name(run: int) -> str:
@@ -2447,21 +2537,18 @@ def evidence_file_name(run: int) -> str:
 
 
 def evidence_text(
-    *,
-    key_id: str,
-    run: int,
-    descriptor: Descriptor,
-    evidence: ProcessEvidence,
+    *, record: Record, descriptor: Descriptor, evidence: ProcessEvidence,
     stdout_b64: str,
-) -> str:
+) -> str:  # fmt: skip
     """The canonical text of a preserved completion evidence file."""
-    e = evidence
+    e = kept_evidence(evidence)
     return _canonical(
         {
             "schema": EVIDENCE_SCHEMA,
-            "schema_version": VERSION,
-            "key_id": key_id,
-            "run": run,
+            "schema_version": PRESERVED_VERSION,
+            "key_id": record.key_id,
+            "run": record.run,
+            "reservation_sha256": reservation_sha256(record),
             "descriptor_sha256": descriptor.sha256,
             "pid": e.pid,
             "exit_status": e.exit_status,
@@ -2473,16 +2560,10 @@ def evidence_text(
             "stderr_sha256": e.stderr_sha256,
             "delivered": e.delivered,
             "delivered_sha256": e.delivered_sha256,
-            "delivery_error": (
-                None
-                if e.delivery_error is None
-                else dispatch.bounded_diagnostic(e.delivery_error, 300)
-            ),
+            "delivery_error": e.delivery_error,
             "capture_complete": e.capture_complete,
             "timed_out": e.timed_out,
-            "note": (
-                None if e.note is None else dispatch.bounded_diagnostic(e.note, 300)
-            ),
+            "note": e.note,
         }
     )
 
@@ -2494,12 +2575,44 @@ def _evidence_bad(why: str) -> Exception:
     )
 
 
-def parse_evidence(raw: bytes, record: Record) -> ProcessEvidence:
-    """Preserved completion evidence, strictly, if it is of this run's launch.
+def _preserved_version(data: dict[str, Any]) -> None:
+    """Refuse a preserved file of another version before reading its fields."""
+    if data.get("schema_version") != PRESERVED_VERSION:
+        raise _evidence_bad(
+            "is not of version "
+            f"{PRESERVED_VERSION}: a file of version 1 was kept before preserved "
+            "evidence was bound to its reservation, so it cannot be told from "
+            "another attempt's evidence of the same frozen launch"
+        )
 
-    It must be canonical, name this run's key, number and descriptor digest and
-    the process the run records, and its kept standard output must have the
-    digest it states when it is whole.
+
+def _of_this_reservation(data: dict[str, Any], record: Record) -> None:
+    section = _section(record)
+    if (
+        data["key_id"] != record.key_id
+        or data["run"] != record.run
+        or data["descriptor_sha256"] != section.descriptor.sha256
+    ):
+        raise _evidence_bad("is not of this run's launch")
+    if data["reservation_sha256"] != reservation_sha256(record):
+        raise _evidence_bad(
+            "is of another reservation of this launch (another attempt, in another "
+            "ledger or another run), not of the reservation this run records"
+        )
+
+
+def _kept_form(value: object, limit: int) -> bool:
+    return value is None or (
+        isinstance(value, str) and kept_text(value, limit) == value
+    )
+
+
+def parse_evidence(raw: bytes, record: Record) -> ProcessEvidence:
+    """Preserved completion evidence, strictly, if it is of this run's reservation.
+
+    It must be canonical, name this run's key, number, reservation and
+    descriptor digest and the process the run records, and its kept standard
+    output must have the digest it states when it is whole.
     """
     section = _section(record)
     try:
@@ -2507,18 +2620,21 @@ def parse_evidence(raw: bytes, record: Record) -> ProcessEvidence:
         data = loads_strict(text)
     except ValueError as exc:
         raise _evidence_bad(f"is not strict ASCII JSON ({exc})") from exc
+    if not isinstance(data, dict):
+        raise _evidence_bad("has the wrong fields")
+    _preserved_version(data)
     names = {
-        "schema", "schema_version", "key_id", "run", "descriptor_sha256", "pid",
-        "exit_status", "signal", "stdout", "stdout_total", "stdout_sha256",
-        "stderr_total", "stderr_sha256", "delivered", "delivered_sha256",
-        "delivery_error", "capture_complete", "timed_out", "note",
+        "schema", "schema_version", "key_id", "run", "reservation_sha256",
+        "descriptor_sha256", "pid", "exit_status", "signal", "stdout",
+        "stdout_total", "stdout_sha256", "stderr_total", "stderr_sha256",
+        "delivered", "delivered_sha256", "delivery_error", "capture_complete",
+        "timed_out", "note",
     }  # fmt: skip
-    if not isinstance(data, dict) or set(data) != names:
+    if set(data) != names:
         raise _evidence_bad("has the wrong fields")
     counts = ("pid", "stdout_total", "stderr_total", "delivered", "run")
     if (
         data["schema"] != EVIDENCE_SCHEMA
-        or data["schema_version"] != VERSION
         or not all(type(data[n]) is int and data[n] >= 0 for n in counts)
         or not all(
             data[n] is None or type(data[n]) is int for n in ("exit_status", "signal")
@@ -2528,6 +2644,7 @@ def parse_evidence(raw: bytes, record: Record) -> ProcessEvidence:
             isinstance(data[n], str) and SHA256.fullmatch(data[n])
             for n in (
                 "descriptor_sha256",
+                "reservation_sha256",
                 "stdout_sha256",
                 "stderr_sha256",
                 "delivered_sha256",
@@ -2536,17 +2653,12 @@ def parse_evidence(raw: bytes, record: Record) -> ProcessEvidence:
         )
         or not isinstance(data["stdout"], str)
         or not all(
-            data[n] is None or isinstance(data[n], str)
+            _kept_form(data[n], KEPT_DIAGNOSTIC_CHARS)
             for n in ("delivery_error", "note")
         )
     ):
         raise _evidence_bad("has malformed values")
-    if (
-        data["key_id"] != record.key_id
-        or data["run"] != record.run
-        or data["descriptor_sha256"] != section.descriptor.sha256
-    ):
-        raise _evidence_bad("is not of this run's launch")
+    _of_this_reservation(data, record)
     if section.process is not None and data["pid"] != section.process:
         raise _evidence_bad("names another process than the one this run records")
     try:
@@ -2576,8 +2688,7 @@ def parse_evidence(raw: bytes, record: Record) -> ProcessEvidence:
         note=data["note"],
     )
     expected = evidence_text(
-        key_id=data["key_id"],
-        run=data["run"],
+        record=record,
         descriptor=section.descriptor,
         evidence=found,
         stdout_b64=data["stdout"],
@@ -2823,7 +2934,7 @@ def not_started(
         record,
         "failed",
         at=at,
-        note=_not_started_note(why),
+        note=_not_started_note(kept_reason(why)),
         observation=observation,
         coordinated=section,
     )
@@ -3030,22 +3141,22 @@ def not_started_file_name(run: int) -> str:
     return f"not-started-{run:02d}.json"
 
 
-def not_started_text(
-    *, key_id: str, run: int, descriptor: Descriptor, reason: str
-) -> str:
+def not_started_text(*, record: Record, descriptor: Descriptor, reason: str) -> str:
     """The canonical text of a preserved proof that no process was started.
 
     Written by the adapter that refused before creating any process, when the
-    ledger could not record the reservation as failed.
+    ledger could not record the reservation as failed; bound to that
+    reservation, with the reason as the adapter recorded it.
     """
     return _canonical(
         {
             "schema": NOT_STARTED_SCHEMA,
-            "schema_version": VERSION,
-            "key_id": key_id,
-            "run": run,
+            "schema_version": PRESERVED_VERSION,
+            "key_id": record.key_id,
+            "run": record.run,
+            "reservation_sha256": reservation_sha256(record),
             "descriptor_sha256": descriptor.sha256,
-            "reason": dispatch.bounded_diagnostic(reason, 600),
+            "reason": kept_reason(reason),
         }
     )
 
@@ -3063,35 +3174,35 @@ def preserved_schema(raw: bytes) -> str:
 
 
 def parse_not_started(raw: bytes, record: Record) -> str:
-    """The reason of a preserved proof that this run's process was never started."""
+    """The reason of a preserved proof that this reservation's process never started."""
     section = _section(record)
     try:
         text = raw.decode("ascii")
         data = loads_strict(text)
     except ValueError as exc:
         raise _evidence_bad(f"is not strict ASCII JSON ({exc})") from exc
-    names = {"schema", "schema_version", "key_id", "run", "descriptor_sha256", "reason"}
+    if not isinstance(data, dict):
+        raise _evidence_bad("has the wrong fields or values")
+    _preserved_version(data)
+    names = {
+        "schema", "schema_version", "key_id", "run", "reservation_sha256",
+        "descriptor_sha256", "reason",
+    }  # fmt: skip
     if (
-        not isinstance(data, dict)
-        or set(data) != names
+        set(data) != names
         or data["schema"] != NOT_STARTED_SCHEMA
-        or data["schema_version"] != VERSION
         or type(data["run"]) is not int
+        or not isinstance(data["reservation_sha256"], str)
         or not isinstance(data["reason"], str)
         or not data["reason"]
+        or kept_reason(data["reason"]) != data["reason"]
     ):
         raise _evidence_bad("has the wrong fields or values")
-    if (
-        data["key_id"] != record.key_id
-        or data["run"] != record.run
-        or data["descriptor_sha256"] != section.descriptor.sha256
-    ):
-        raise _evidence_bad("is not of this run's launch")
+    _of_this_reservation(data, record)
     reason = str(data["reason"])
     expected = not_started_text(
-        key_id=record.key_id, run=record.run, descriptor=section.descriptor,
-        reason=reason,
-    )  # fmt: skip
+        record=record, descriptor=section.descriptor, reason=reason
+    )
     if expected != text:
         raise _evidence_bad("is not in its canonical form")
     return reason
@@ -3128,7 +3239,7 @@ def recovered_not_started(
         record.state == "failed"
         and section.process is None
         and section.completion is None
-        and record.history[-1].note == _not_started_note(reason)
+        and record.history[-1].note == _not_started_note(kept_reason(reason))
     ):
         return record
     if record.state != "launching" or section.process is not None:

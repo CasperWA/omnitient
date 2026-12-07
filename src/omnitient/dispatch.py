@@ -3683,6 +3683,17 @@ def _parse_coordinated(raw: object, record: Record) -> Coordinated:
         or record.state == "prepared"
     ):
         raise _bad("a coordinated run is a launched run of the headless route")
+    if record.version >= COORDINATED_RECORD_VERSION and (
+        f"device {record.baseline.device} inode {record.baseline.inode}"
+        != descriptor.checkout_identity
+    ):
+        # The reservation takes its baseline of the descriptor's checkout only,
+        # so a baseline of another directory is a mixed or restored record; it
+        # would make the after check observe a checkout the review was not of.
+        raise _bad(
+            "the baseline is not of the checkout the descriptor names (a mixed or "
+            "restored record)"
+        )
     source = raw["source_bundle"]
     if (
         not isinstance(source, str)

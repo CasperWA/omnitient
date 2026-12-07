@@ -79,6 +79,23 @@ args = sys.argv[1:]
 if args == ["--version"]:
     with (here / "asked").open("a") as asked:
         asked.write(os.getcwd() + "\n")
+    probe = conf.get("version_mode")
+    if probe == "flood":
+        sys.stdout.write("2.1.335 " + "x" * 8_000_000)
+        sys.stdout.flush()
+        sys.exit(0)
+    if probe == "stall":
+        time.sleep(120)
+    if probe in ("hold", "linger"):
+        # A descendant that keeps the answer's pipe open (hold), or that closed
+        # it and outlives the probe in its process group (linger).
+        kept = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(120)"],
+            stdin=subprocess.DEVNULL,
+            stdout=None if probe == "hold" else subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        (here / "version-child").write_text(str(kept.pid))
     print(conf.get("version", "2.1.335") + " (Claude Code)")
     sys.exit(0)
 limit = conf.get("read_limit")
@@ -4133,7 +4150,7 @@ class TestEligibilityAtTheStart:
         assert coordinator.freeze()[0] == 0
         assert coordinator.preview()[0] == 0
         probes = len(asked(client))
-        assert probes >= 2  # the freeze and the preview each asked it
+        assert probes == 1  # the freeze asked it; the preview runs no program
         code, out, err = coordinator.launch()
         assert code == 0, out + err
         assert len(asked(client)) == probes + 1  # after the confirmation
@@ -4507,3 +4524,704 @@ class TestTheContractAndTheSkill:
             / "SKILL.md"
         ).read_text()
         assert "never a copy, a file from another place or one you made" in skill
+
+    def test_the_contract_records_the_corrections_after_the_structured_review(
+        self,
+    ) -> None:
+        contract = (self.ROOT / "docs" / "review-coordinate-contract.md").read_text()
+        for needed in (
+            "writes nothing and runs no program, not even the client",
+            "The `#!` line is read as the system reads it",
+            "The chain ends at an ELF binary.",
+            "its answer is read up to 4096 bytes within 30 seconds",
+            "**Bound to its reservation.**",
+            "A type change (`T`",
+            "followed in the candidate commit's tree",
+            "the baseline is of the checkout the descriptor names",
+            "**The freeze runs the program it is given before its version is known.**",
+            "that changes who authorizes the client, so it is the owner's decision",
+            "**Readiness is checked before the locks.**",
+            "TestTheQualifiedInterpreterIsTheOneUsed",
+            "TestPreservedEvidenceRoundTrips",
+            "TestOneFrozenLaunchInTwoLedgers",
+            "TestRestoredSlotsAndBaselines",
+            "TestTypeChangesAndLinkedReferences",
+        ):
+            assert needed in contract, needed
+
+
+# --- the corrections after the review of the structured protocol (f35accb) ------
+
+
+def _python() -> str:
+    return os.path.realpath(sys.executable)
+
+
+class TestTheQualifiedInterpreterIsTheOneUsed:
+    """Cases 1 and 5: the interpreter qualified is the interpreter that runs.
+
+    F-1, F-3 and T-1 of the review of f35accb: a ``#!`` declaration that the
+    system would read otherwise than the chain is withheld before anything
+    runs; the version probe is bounded and leaves no process of its group
+    behind; and the pre-approved preview runs no program at all.
+    """
+
+    @staticmethod
+    def decoy(directory: Path, name: str, marker: Path) -> Path:
+        """An interpreter that records that it ran, then runs its script."""
+        path = directory / name
+        path.write_text(
+            f"#!{_python()}\n"
+            "import pathlib, runpy, sys\n"
+            f"pathlib.Path({str(marker)!r}).write_text('ran')\n"
+            "sys.argv = sys.argv[1:]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+        )
+        path.chmod(0o700)
+        return path
+
+    def declaration(
+        self, how: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> tuple[str, Path]:
+        """The text after ``#!`` of a client program, and what records a run."""
+        bin_dir = tmp_path / "declared-bin"
+        bin_dir.mkdir(mode=0o700)
+        marker = tmp_path / "decoy-ran"
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+        (bin_dir / "python3").symlink_to(_python())
+        if how == "env -S with an escape":
+            # env splits 'python3\_-I' into python3 and -I; a file of that whole
+            # name is not what it runs.
+            self.decoy(bin_dir, "python3\\_-I", marker)
+            return "/usr/bin/env -S python3\\_-I", marker
+        if how == "env -S with quotes":
+            self.decoy(bin_dir, '"python3"', marker)
+            return '/usr/bin/env -S "python3"', marker
+        if how == "a vertical tab":
+            # The system reads the whole line up to a space or a tab as the path.
+            return f"{_python()}\x0b-I", marker
+        if how == "a NUL":
+            return f"{_python()}\x00-I", marker
+        if how == "env by another name":
+            (bin_dir / "env").symlink_to(_python())
+            return f"{bin_dir}/env python3", marker
+        # A program env finds that is neither a script nor a binary: the system
+        # hands it to a shell, which is not in the chain.
+        program = bin_dir / "fakepy"
+        program.write_text(f'echo ran > {marker}\nexec {_python()} "$@"\n')
+        program.chmod(0o700)
+        return "/usr/bin/env fakepy", marker
+
+    @pytest.mark.parametrize(
+        "how",
+        [
+            "env -S with an escape",
+            "env -S with quotes",
+            "a vertical tab",
+            "a NUL",
+            "env by another name",
+            "an env program that is not a binary",
+        ],
+    )
+    def test_an_ambiguous_or_unsupported_declaration_is_withheld_before_it_runs(
+        self, cli: Run, bundle: Bundle, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch, how: str,
+    ) -> None:  # fmt: skip
+        interpreter, marker = self.declaration(how, tmp_path, monkeypatch)
+        client = Client(tmp_path / "client-d", interpreter=interpreter)
+        coordinator = Coordinator(
+            cli, bundle.directory, tmp_path / "ledger", client, tmp_path
+        )
+        code, out, err = coordinator.freeze()
+        assert code == 3, out + err
+        assert "the programs that start the client cannot be established" in out
+        assert asked(client) == []  # the version was not asked
+        assert not marker.exists()  # nothing the declaration names ran
+        assert client.launches() == []
+        assert not coordinator.launch_dir.exists()  # nothing was frozen
+
+    @pytest.mark.parametrize(
+        "declared", ["direct", "/usr/bin/env python3", "/usr/bin/env -S python3 -I"]
+    )
+    def test_a_plain_declaration_is_qualified_and_used(
+        self, cli: Run, bundle: Bundle, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch, declared: str,
+    ) -> None:  # fmt: skip
+        """The positive fixture: the qualified route, through each supported form."""
+        bin_dir = tmp_path / "plain-bin"
+        bin_dir.mkdir(mode=0o700)
+        (bin_dir / "python3").symlink_to(_python())
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+        client = Client(
+            tmp_path / "client-p",
+            interpreter=_python() if declared == "direct" else declared,
+        )
+        coordinator = Coordinator(
+            cli, bundle.directory, tmp_path / "ledger", client, tmp_path
+        )
+        code, out, err = coordinator.action()
+        assert code == 0, out + err
+        assert len(client.launches()) == 1
+        assert coordinator.record().state == "returned"
+
+    @pytest.mark.parametrize("mode", ["flood", "stall", "hold", "linger"])
+    def test_the_version_probe_is_bounded_and_leaves_no_process(
+        self, coordinator: Coordinator, client: Client,
+        monkeypatch: pytest.MonkeyPatch, mode: str,
+    ) -> None:  # fmt: skip
+        monkeypatch.setattr(headless, "VERSION_TIMEOUT_SECONDS", 2)
+        client.set(version_mode=mode)
+        child = client.directory / "version-child"
+        try:
+            started = time.monotonic()
+            with time_limit(40):
+                code, out, err = coordinator.freeze()
+            assert time.monotonic() - started < 20
+            if mode == "linger":
+                assert code == 0, out + err  # answered whole; its group then ended
+            else:
+                assert code == 3, out + err
+                assert "version NOT ESTABLISHED" in out
+            if mode == "flood":
+                assert f"more than {headless.VERSION_OUTPUT_BYTES} bytes" in out
+            if mode in ("hold", "linger"):
+                assert child.exists()
+                assert not alive(int(child.read_text()))
+        finally:
+            stop(child)
+
+    def test_the_preview_runs_no_program(
+        self, coordinator: Coordinator, client: Client
+    ) -> None:
+        """T-1: the pre-approved preview asks nothing of the client."""
+        assert coordinator.freeze()[0] == 0
+        assert len(asked(client)) == 1  # the freeze asked it
+        code, out, err = coordinator.preview()
+        assert code == 0, out + err
+        assert len(asked(client)) == 1
+        assert "not asked by the preview" in out
+        code, out, err = coordinator.launch()
+        assert code == 0, out + err
+        assert len(asked(client)) == 2  # after the confirmation, once
+        assert len(client.launches()) == 1
+
+    def test_a_program_a_restored_coordinator_file_names_is_not_run_by_the_preview(
+        self, coordinator: Coordinator, tmp_path: Path
+    ) -> None:
+        """T-1: a caller-selected program and a matching coordinator file run nothing."""
+        assert coordinator.freeze()[0] == 0
+        other_dir = tmp_path / "other-client"
+        other_dir.mkdir(mode=0o700)
+        marker = tmp_path / "other-ran"
+        other = other_dir / "claude"
+        other.write_text(
+            f"#!{_python()}\nimport pathlib\n"
+            f"pathlib.Path({str(marker)!r}).write_text('ran')\nprint('2.1.335')\n"
+        )
+        other.chmod(0o700)
+        rewrite_coordinator(
+            coordinator.launch_dir,
+            client=str(other),
+            client_identity=headless.file_identity(other),
+        )
+        coordinator.run(
+            "review", "coordinate", "preview", "--launch", coordinator.launch_dir,
+            "--ledger", coordinator.ledger, *continuity(coordinator.ledger),
+            "--client", other, "--protocol", coordinate.PROTOCOL,
+        )  # fmt: skip
+        assert not marker.exists()
+        assert records(coordinator.ledger) == []
+
+
+_NOTE = (
+    "C:\\reviews\\run\\ \x1b[31m red \x07 bell \u202e mirrored \\x41 " + "long " * 120
+)
+
+
+class TestPreservedEvidenceRoundTrips:
+    """Cases 3 and 4: what the adapter keeps beside the launch reads back.
+
+    F-2 and T-4 of the review of f35accb: a diagnostic with a backslash, an
+    escaped control character or more than the kept length round-trips, so a
+    preserved completion or proof that no process started settles the pending
+    run, and delivered again changes nothing.
+    """
+
+    @staticmethod
+    def noted(monkeypatch: pytest.MonkeyPatch) -> None:
+        real = headless.run_client
+
+        def with_note(**kwargs: Any) -> coordinate.ProcessEvidence:
+            found = real(**kwargs)
+            return replace(found, note=_NOTE, delivery_error=_NOTE)
+
+        monkeypatch.setattr(headless, "run_client", with_note)
+
+    @pytest.mark.parametrize("after_rename", [False, True])
+    def test_preserved_completion_evidence_round_trips(
+        self, coordinator: Coordinator, client: Client,
+        monkeypatch: pytest.MonkeyPatch, after_rename: bool,
+    ) -> None:  # fmt: skip
+        client.set(findings=["b.txt:1 adds a file"])
+        with monkeypatch.context() as patch:
+            self.noted(patch)
+            final_write_fails(patch, after_rename=after_rename)
+            code, out, err = coordinator.action()
+        assert code == 1, out + err
+        kept = coordinator.launch_dir / coordinate.evidence_file_name(1)
+        assert kept.exists()
+        before = coordinator.record()
+        assert before.state == ("returned" if after_rename else "dispatched")
+        code, out, err = reconcile_run(coordinator, "--evidence", kept)
+        assert code == 0, out + err
+        record = coordinator.record()
+        assert record.state == "returned"
+        if after_rename:
+            assert record == before  # delivered to the record as it is
+        assert record.coordinated is not None
+        assert record.coordinated.verdict is not None
+        assert record.coordinated.verdict.findings == ("b.txt:1 adds a file",)
+        settled = bytes_of(coordinator.ledger)
+        code, out, err = reconcile_run(coordinator, "--evidence", kept)
+        assert code == 0, out + err
+        assert bytes_of(coordinator.ledger) == settled
+
+    @pytest.mark.parametrize("after_rename", [False, True])
+    def test_a_preserved_proof_that_nothing_started_round_trips(
+        self, coordinator: Coordinator, client: Client,
+        monkeypatch: pytest.MonkeyPatch, after_rename: bool,
+    ) -> None:  # fmt: skip
+        assert coordinator.freeze()[0] == 0
+        assert coordinator.preview()[0] == 0
+        real = ledger.Ledger.replace
+
+        def failed_write_fails(
+            self: ledger.Ledger, before: dispatch.Record, after: dispatch.Record
+        ) -> None:
+            if after.state == "failed":
+                if after_rename:
+                    real(self, before, after)
+                    raise OSError(5, "Input/output error (not synced)")
+                raise OSError(28, "No space left on device")
+            real(self, before, after)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(headless, "_prespawn", lambda *_args: [_NOTE])
+            patch.setattr(ledger.Ledger, "replace", failed_write_fails)
+            code, out, err = coordinator.launch()
+        assert code == 1, out + err
+        assert client.launches() == []
+        kept = coordinator.launch_dir / coordinate.not_started_file_name(1)
+        assert kept.exists()
+        before = coordinator.record()
+        assert before.state == ("failed" if after_rename else "launching")
+        code, out, err = reconcile_run(coordinator, "--evidence", kept)
+        assert code == 0, out + err
+        record = coordinator.record()
+        assert record.state == "failed"
+        assert "proven before the start" in record.history[-1].note
+        if after_rename:
+            assert record == before
+        settled = bytes_of(coordinator.ledger)
+        code, out, err = reconcile_run(coordinator, "--evidence", kept)
+        assert code == 0, out + err
+        assert bytes_of(coordinator.ledger) == settled
+
+
+class TestOneFrozenLaunchInTwoLedgers:
+    """Cases 2 and 3: preserved evidence is bound to the reservation it is of.
+
+    T-2 of the review of f35accb: the same frozen launch launched with two
+    ledgers. The second attempt's genuine evidence (its completion, or its
+    proof that no process started) never settles the first attempt's
+    reservation, which recorded no start; that reservation keeps its pending
+    state and original baseline, while the matching evidence settles its own
+    reservation and, delivered again, changes nothing.
+    """
+
+    @pytest.mark.parametrize("kind", ["completion", "not started"])
+    def test_one_attempts_evidence_never_settles_the_others_reservation(
+        self, coordinator: Coordinator, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch, kind: str,
+    ) -> None:  # fmt: skip
+        assert coordinator.freeze()[0] == 0
+        first, second = coordinator.ledger, tmp_path / "ledger-b"
+        assert coordinator.preview()[0] == 0
+        pending_launch(coordinator, monkeypatch)  # no start is recorded
+        pending = bytes_of(first)
+        coordinator.ledger = second
+        code, out, err = coordinator.preview()
+        assert code == 0, out + err
+        with monkeypatch.context() as patch:
+            if kind == "completion":
+                # The start and the outcome both fail to be recorded.
+                def refuse(*_args: object) -> None:
+                    raise OSError(28, "No space left on device")
+
+                patch.setattr(ledger.Ledger, "replace", refuse)
+                name = coordinate.evidence_file_name(1)
+            else:
+                real = ledger.Ledger.replace
+
+                def failed_write_fails(
+                    self: ledger.Ledger, before: dispatch.Record, after: dispatch.Record
+                ) -> None:
+                    if after.state == "failed":
+                        raise OSError(28, "No space left on device")
+                    real(self, before, after)
+
+                patch.setattr(headless, "_prespawn", lambda *_a: ["it changed"])
+                patch.setattr(ledger.Ledger, "replace", failed_write_fails)
+                name = coordinate.not_started_file_name(1)
+            code, out, err = coordinator.launch()
+        assert code == 1, out + err
+        kept = coordinator.launch_dir / name
+        assert kept.exists()
+        assert coordinator.record().state == "launching"
+        assert coordinator.record().coordinated.process is None  # type: ignore[union-attr]
+        # The first ledger's reservation: the second attempt's evidence is not its.
+        coordinator.ledger = first
+        code, out, err = reconcile_run(coordinator, "--evidence", kept)
+        assert code == 1, out + err
+        assert "coordinate.evidence_invalid" in err
+        assert "reservation" in err
+        assert bytes_of(first) == pending  # pending, its baseline as it was
+        # Its own reservation: settled, and delivered again it changes nothing.
+        coordinator.ledger = second
+        code, out, err = reconcile_run(coordinator, "--evidence", kept)
+        assert code == 0, out + err
+        assert coordinator.record().state == (
+            "returned" if kind == "completion" else "failed"
+        )
+        settled = bytes_of(second)
+        code, out, err = reconcile_run(coordinator, "--evidence", kept)
+        assert code == 0, out + err
+        assert bytes_of(second) == settled
+        assert bytes_of(first) == pending
+
+
+class TestRestoredSlotsAndBaselines:
+    """Cases 2 and 3: a restored run in the slot, and a mixed baseline.
+
+    T-6 and T-11 of the review of f35accb: the start of this launch's process
+    is never recorded in another launch's run restored at its number, the
+    immediate output is the run as the reserved ledger holds it, and a record
+    whose baseline is of another checkout than its descriptor names is refused
+    as unreadable instead of being observed.
+    """
+
+    def test_a_restored_run_in_the_slot_never_receives_this_process_start(
+        self, cli: Run, bundle: Bundle, client: Client, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        other_tmp = tmp_path / "other"
+        other_tmp.mkdir()
+        other = Coordinator(
+            cli, bundle.directory, tmp_path / "ledger-other", client, other_tmp
+        )
+        assert other.freeze()[0] == 0
+        assert other.preview()[0] == 0
+        pending_launch(other, monkeypatch)
+        restored = (records(other.ledger)[0]).read_bytes()
+        coordinator = Coordinator(
+            cli, bundle.directory, tmp_path / "ledger", client, tmp_path
+        )
+        assert coordinator.freeze()[0] == 0
+        assert coordinator.preview()[0] == 0
+        assert coordinator.key == other.key  # the same review
+        real = headless.run_client
+
+        def restore_then_run(**kwargs: Any) -> coordinate.ProcessEvidence:
+            (path,) = records(coordinator.ledger)
+            path.write_bytes(restored)  # another launch's run, restored here
+            return real(**kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(headless, "run_client", restore_then_run)
+            code, out, err = coordinator.launch()
+        assert code == 1, out + err  # its outcome is kept, not recorded there
+        assert (coordinator.launch_dir / coordinate.evidence_file_name(1)).exists()
+        (path,) = records(coordinator.ledger)
+        assert path.read_bytes() == restored  # untouched: no process, no start
+        found = dispatch.parse_record(restored)
+        assert found.state == "launching"
+        assert len(client.launches()) == 1
+
+    def test_the_immediate_output_is_the_run_the_reserved_ledger_holds(
+        self, coordinator: Coordinator, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """T-6: a ledger moved away after the outcome does not change what is shown."""
+        from omnitient import cli as cli_module
+
+        real = cli_module._record_completion
+
+        def record_then_move(*args: Any, **kwargs: Any) -> dispatch.Record:
+            found = real(*args, **kwargs)
+            ledger_dir = coordinator.ledger
+            ledger_dir.rename(tmp_path / "moved-ledger")
+            ledger_dir.mkdir(mode=0o700)
+            return found
+
+        with monkeypatch.context() as patch:
+            patch.setattr(cli_module, "_record_completion", record_then_move)
+            code, out, err = coordinator.action()
+        assert code == 0, out + err
+        assert "run 01 is now returned" in out
+        assert coordinator.descriptor().launch_id in out
+
+    def test_a_record_with_another_checkouts_baseline_is_refused(
+        self, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:  # fmt: skip
+        assert coordinator.freeze()[0] == 0
+        assert coordinator.preview()[0] == 0
+        pending_launch(coordinator, monkeypatch)
+        handle = coordinator.record().handle
+        (path,) = records(coordinator.ledger)
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        git(elsewhere, "init", "-q")
+        info = elsewhere.stat()
+        data = json.loads(path.read_text())
+        data["baseline"].update(
+            path=str(elsewhere), device=info.st_dev, inode=info.st_ino
+        )
+        mixed = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode()
+        path.write_bytes(mixed)
+        with pytest.raises(OmnitientError, match="baseline"):
+            dispatch.parse_record(mixed)
+        code, out, err = coordinator.run(
+            "review", "coordinate", "reconcile", "--ledger", coordinator.ledger,
+            "--key", coordinator.key, "--run", 1, "--session-id", handle,
+            "--note", "it ended", "--protocol", coordinate.PROTOCOL,
+        )  # fmt: skip
+        assert code != 0, out + err
+        assert "baseline is not of the checkout" in out + err
+        assert path.read_bytes() == mixed  # nothing observed, nothing written
+        code, out, err = coordinator.preview()  # unreadable: it blocks a launch
+        assert "baseline is not of the checkout" in out + err
+        assert coordinator.token == ""
+
+
+class TestTypeChangesAndLinkedReferences:
+    """Case 5: type changes and required references through in-root links.
+
+    F-4 and F-5 of the review of f35accb: an ordinary file that becomes a link,
+    or the reverse, is given whole from the pinned objects; a required
+    reference named through a link inside its root is read from the candidate
+    commit at the file the link resolves to there, and an ambiguous, escaping,
+    missing or excluded target withholds the launch.
+    """
+
+    @pytest.mark.parametrize("direction", ["file to link", "link to file"])
+    def test_a_type_change_is_reviewed_whole(
+        self, coordinator: Coordinator, client: Client, preparer: Prepare,
+        checkout_tree: Tree, tmp_path: Path, direction: str,
+    ) -> None:  # fmt: skip
+        path = checkout_tree.path
+        target = path / "t.txt"
+        if direction == "file to link":
+            target.write_text("one\ntwo\n")
+        else:
+            target.symlink_to("b.txt")
+        git(path, "add", "t.txt")
+        git(path, "commit", "-q", "-m", "before")
+        basis = git(path, "rev-parse", "HEAD")
+        target.unlink()
+        if direction == "file to link":
+            target.symlink_to("b.txt")
+        else:
+            target.write_text("one\ntwo\n")
+        git(path, "add", "-A")
+        git(path, "commit", "-q", "-m", "after")
+        directory = tmp_path / "type-change"
+        code, _, err = preparer("regular", base=basis, out=directory)
+        assert code == 0, err
+        coordinator.bundle_dir = directory
+        code, out, err = coordinator.freeze()
+        assert code == 0, out + err
+        packet = coordinator.packet().decode()
+        modes = ("100644", "120000")[:: 1 if direction == "file to link" else -1]
+        assert f"(status T, mode {modes[0]} to {modes[1]})" in packet
+        assert "deleted file mode" in packet
+        assert "new file mode" in packet
+        assert coordinator.preview()[0] == 0
+        code, out, err = coordinator.launch()
+        assert code == 0, out + err
+        assert len(client.launches()) == 1
+
+    def test_a_type_change_whose_patch_is_not_of_the_pinned_objects_is_refused(
+        self, checkout_tree: Tree, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = checkout_tree.path
+        (path / "t.txt").write_text("one\n")
+        git(path, "add", "t.txt")
+        git(path, "commit", "-q", "-m", "before")
+        basis = git(path, "rev-parse", "HEAD")
+        (path / "t.txt").unlink()
+        (path / "t.txt").symlink_to("b.txt")
+        git(path, "add", "-A")
+        git(path, "commit", "-q", "-m", "after")
+        real = gitref._Git.run_bounded
+
+        def other_blob(
+            self: Any, limit: int, *args: str
+        ) -> tuple[int, bytes, bytes, bool]:
+            code, out, err, exceeded = real(self, limit, *args)
+            if "-p" in args:
+                out = re.sub(rb"\.\.([0-9a-f]{40})\n", b".." + b"1" * 40 + b"\n", out)
+            return code, out, err, exceeded
+
+        monkeypatch.setattr(gitref._Git, "run_bounded", other_blob)
+        with pytest.raises(OmnitientError, match="not of the objects the listing"):
+            gitref.change_evidence(
+                path,
+                basis_commit=basis,
+                basis_tree=git(path, "rev-parse", f"{basis}^{{tree}}"),
+                candidate_commit=git(path, "rev-parse", "HEAD"),
+                candidate_tree=git(path, "rev-parse", "HEAD^{tree}"),
+                max_paths=10,
+                budget=coordinate.DELIVERY_BUDGET_BYTES,
+            )
+
+    CONTENT = "the pinned reference\n"
+
+    def linked_bundle(
+        self, cli: Run, write_package: Callable[..., Path], v2_package: WorkPackage,
+        checkout_tree: Tree, tmp_path: Path, layout: str,
+    ) -> Path | None:  # fmt: skip
+        """A bundle whose package requires a file named through a link."""
+        path = checkout_tree.path
+        root = path
+        (path / "real").mkdir()
+        (path / "real" / "ref.txt").write_text(self.CONTENT)
+        named = "ref-link.txt"
+        if layout == "a directory link":
+            (path / "linked").symlink_to("real")
+            named = "linked/ref.txt"
+        elif layout == "a file link":
+            (path / named).symlink_to("real/ref.txt")
+        elif layout == "a link to a link":
+            (path / "hop.txt").symlink_to("real/ref.txt")
+            (path / named).symlink_to("hop.txt")
+        elif layout == "an absolute target":
+            (path / named).symlink_to(path / "real" / "ref.txt")
+        elif layout == "a target missing at the candidate":
+            (path / named).symlink_to("real/ref.txt")
+        elif layout == "a target outside the repository":
+            root = path.parent
+            (root / "outside.txt").write_text(self.CONTENT)
+            (path / named).symlink_to("../outside.txt")
+            named = f"{path.name}/{named}"
+        if layout == "a target missing at the candidate":
+            git(path, "add", "ref-link.txt")  # the target stays untracked
+        else:
+            git(path, "add", "-A")
+        git(path, "commit", "-q", "-m", "a linked reference")
+        base = git(path, "rev-parse", "HEAD")
+        commit(path, "c.txt", "three\n")
+        ref = ContextRef(
+            "linked",
+            "repo",
+            named,
+            hashlib.sha256(self.CONTENT.encode()).hexdigest(),
+            required=True,
+            mode="reference",
+        )
+        pkg_file = write_package(
+            review_approved(replace(v2_package, context=(ref,))), name="linked"
+        )
+        directory = tmp_path / "linked-bundle"
+        code, _, err = Prepare(cli, pkg_file, root, checkout_tree)(
+            "regular", base=base, out=directory
+        )
+        assert code == 0, err
+        return directory
+
+    @pytest.mark.parametrize(
+        "layout", ["a directory link", "a file link", "a link to a link"]
+    )
+    def test_a_required_reference_through_an_in_root_link_is_carried(
+        self, coordinator: Coordinator, client: Client, cli: Run,
+        write_package: Callable[..., Path], v2_package: WorkPackage,
+        checkout_tree: Tree, tmp_path: Path, layout: str,
+    ) -> None:  # fmt: skip
+        directory = self.linked_bundle(
+            cli, write_package, v2_package, checkout_tree, tmp_path, layout
+        )
+        assert directory is not None
+        coordinator.bundle_dir = directory
+        code, out, err = coordinator.freeze()
+        assert code == 0, out + err
+        assert "real/ref.txt" in out  # where the link resolves at the candidate
+        packet = coordinator.packet().decode()
+        assert self.CONTENT in packet
+        assert coordinator.preview()[0] == 0
+        code, out, err = coordinator.launch()
+        assert code == 0, out + err
+        assert len(client.launches()) == 1
+
+    @pytest.mark.parametrize(
+        ("layout", "why"),
+        [
+            ("an absolute target", "absolute"),
+            ("a target missing at the candidate", "not a file of the candidate"),
+            ("a target outside the repository", "outside the repository"),
+        ],
+    )
+    def test_an_unusable_link_target_withholds_the_launch(
+        self, coordinator: Coordinator, client: Client, cli: Run,
+        write_package: Callable[..., Path], v2_package: WorkPackage,
+        checkout_tree: Tree, tmp_path: Path, layout: str, why: str,
+    ) -> None:  # fmt: skip
+        directory = self.linked_bundle(
+            cli, write_package, v2_package, checkout_tree, tmp_path, layout
+        )
+        assert directory is not None
+        coordinator.bundle_dir = directory
+        code, out, err = coordinator.freeze()
+        assert code == 3, out + err
+        assert "required evidence omitted: the required context linked" in out
+        assert why in out
+        assert client.launches() == []
+
+    @pytest.mark.parametrize(
+        ("links", "named", "why"),
+        [
+            ({"notes.txt": ".env"}, "notes.txt", "credential"),
+            ({"notes.txt": "secrets/key.txt"}, "notes.txt", "credential"),
+            ({"x.lnk": "y.lnk", "y.lnk": "x.lnk"}, "x.lnk", "links"),
+            ({"notes.txt": "real"}, "notes.txt", "not a file"),
+            ({"notes.txt": "real/../../x"}, "notes.txt", "outside the repository"),
+            ({"notes.txt": "real/ref.txt"}, "notes.txt", "outside its root"),
+        ],
+    )
+    def test_the_link_is_resolved_in_the_candidate_and_bounded(
+        self, checkout_tree: Tree, links: dict[str, str], named: str, why: str
+    ) -> None:
+        path = checkout_tree.path
+        (path / "real").mkdir()
+        (path / "real" / "ref.txt").write_text(self.CONTENT)
+        (path / ".env").write_text("TOKEN=x\n")
+        (path / "secrets").mkdir()
+        (path / "secrets" / "key.txt").write_text("x\n")
+        (path / "docs").mkdir()
+        for name, target in links.items():
+            where = path / ("docs" if why == "outside its root" else "") / name
+            where.symlink_to(target if why != "outside its root" else "../real/ref.txt")
+        git(path, "add", "-A")
+        git(path, "commit", "-q", "-m", "links")
+        within = "docs" if why == "outside its root" else ""
+        found, problem = gitref.resolve_in_commit(
+            path,
+            commit=git(path, "rev-parse", "HEAD"),
+            path=f"{within}/{named}" if within else named,
+            within=within,
+        )
+        assert found is None
+        assert problem is not None
+        assert why in problem
+        found, problem = gitref.resolve_in_commit(
+            path, commit=git(path, "rev-parse", "HEAD"), path="real/ref.txt", within=""
+        )
+        assert (found, problem) == ("real/ref.txt", None)

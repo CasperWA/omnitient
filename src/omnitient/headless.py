@@ -51,7 +51,7 @@ from pathlib import Path
 
 from omnitient import coordinate, gitref
 from omnitient.coordinate import ClientInputs, LockEvidence, ProcessEvidence
-from omnitient.dispatch import Descriptor
+from omnitient.dispatch import Descriptor, Record
 from omnitient.errors import refusal
 from omnitient.overview_render import escape_text
 
@@ -75,7 +75,12 @@ NEUTRAL_MARKERS = (
     "AGENTS.md",
     ".mcp.json",
 )
+# The version probe: how long the client may take to answer ``--version``, how
+# much of its answer is read, and how long its answer's pipe may stay open after
+# it ended (held by a descendant) before its process group is ended.
 VERSION_TIMEOUT_SECONDS = 30
+VERSION_OUTPUT_BYTES = 4096
+VERSION_DRAIN_SECONDS = 2.0
 # How many interpreters deep the programs that start the client are followed
 # (the kernel itself follows a few), and how much of a program's first line is
 # read to find its interpreter.
@@ -285,15 +290,31 @@ def _policy() -> tuple[tuple[str, ...], tuple[str, ...]]:
     return checked, tuple(path for path in checked if os.path.lexists(path))
 
 
+_ELF = b"\x7fELF"
+
+
 def _first_line(program: Path) -> tuple[str | None, str | None]:
-    """A script's ``#!`` line, ``None`` for a program that is not a script, or why."""
+    """A script's ``#!`` line, ``None`` for an ELF binary, or why it is neither.
+
+    The line is returned as the system reads it, up to the newline and with
+    nothing stripped (a carriage return is part of what the system reads). A
+    program that is neither a script nor an ELF binary could be handed by the
+    system, or by ``env``, to another program (a shell, or a registered format
+    handler) that is not established, so it is a problem too.
+    """
     try:
         with program.open("rb") as handle:
             head = handle.read(_SHEBANG_BYTES)
     except OSError as exc:
         return None, f"{program} cannot be read ({exc.strerror})"
-    if not head.startswith(b"#!"):
+    if head.startswith(_ELF):
         return None, None
+    if not head.startswith(b"#!"):
+        return None, (
+            f"{program} is neither a script with a #! line nor an ELF binary, so "
+            "the system could hand it to another program (a shell, or a "
+            "registered format handler) that is not established"
+        )
     line, newline, _ = head.partition(b"\n")
     if not newline:
         return None, (
@@ -301,9 +322,31 @@ def _first_line(program: Path) -> tuple[str | None, str | None]:
             "the interpreter it names cannot be established"
         )
     try:
-        return line.decode("utf-8").rstrip("\r"), None
+        return line.decode("utf-8"), None
     except UnicodeDecodeError:
         return None, f"the first line of {program} is not UTF-8 text"
+
+
+def _declaration(line: str) -> tuple[str, str] | str:
+    """The interpreter and its one argument, as the system reads a ``#!`` line.
+
+    The system ends the interpreter's path at the first space or tab and passes
+    the rest of the line, without its surrounding spaces and tabs, as one
+    argument. A line holding any other character that is not printable (a
+    carriage return, a vertical tab, a NUL, a space other than U+0020) could be
+    read otherwise by the system than here, so it is returned as the reason it
+    is not established instead.
+    """
+    body = line[2:]
+    for char in body:
+        if char not in " \t" and not char.isprintable():
+            return (
+                f"its #! line holds the character U+{ord(char):04X}, which the "
+                "system could read otherwise than this check"
+            )
+    body = body.strip(" \t")
+    end = next((i for i, char in enumerate(body) if char in " \t"), len(body))
+    return body[:end], body[end:].strip(" \t")
 
 
 def _program(named: Path, shown: str, root: Path) -> tuple[tuple[str, str, str], str]:
@@ -328,9 +371,26 @@ def _program(named: Path, shown: str, root: Path) -> tuple[tuple[str, str, str],
     return entry, ""
 
 
+# What ``env -S`` reads in its argument as quoting, an escape, a variable or a
+# comment: a split string that holds any of them is not read here.
+_SPLIT_SPECIAL = frozenset("\\'\"$#")
+
+
 def _env_program(argument: str) -> str | None:
-    """The program ``env`` runs for a ``#!`` line's argument, if plainly one."""
-    words = argument[2:].split() if argument.startswith("-S") else [argument]
+    """The program ``env`` runs for a ``#!`` line's argument, if plainly one.
+
+    ``env NAME`` and ``env -S NAME ARGS...``, where the split string holds only
+    plain words: an option, an assignment, a path, quoting, an escape, a
+    variable or a comment makes what ``env`` runs depend on how it reads them,
+    which differs between implementations, so it is not established.
+    """
+    if argument.startswith("-S"):
+        text = argument[2:]
+        if any(char in _SPLIT_SPECIAL for char in text):
+            return None
+        words = text.split()
+    else:
+        words = [argument]
     if (
         len(words) < 1
         or not words[0]
@@ -352,9 +412,11 @@ def start_chain(
     these are the interpreters its ``#!`` line names, and theirs in turn, each by
     where it is named (for ``env``, the program found on the client's own
     ``PATH``), its real path and its file's identity. A link retargeted, or a
-    program replaced, is another entry. A program that is not a script ends the
-    chain: what the system's loader and the client load once they run is not
-    observed (docs/review-coordinate-contract.md section 12).
+    program replaced, is another entry. Each ``#!`` line is read as the system
+    reads it (:func:`_declaration`), and a declaration the system or ``env``
+    could read otherwise is a problem, found before anything runs. The chain
+    ends at an ELF binary: what the system's loader and the client load once
+    they run is not observed (docs/review-coordinate-contract.md section 12).
     """
     root = repository.resolve()
     path_value = dict(environment).get("PATH", "")
@@ -368,9 +430,11 @@ def start_chain(
             break
         if line is None:
             return tuple(found), tuple(problems)
-        words = line[2:].strip(" \t").split(None, 1)
-        named = words[0] if words else ""
-        argument = words[1].strip(" \t") if len(words) > 1 else ""
+        declared = _declaration(line)
+        if isinstance(declared, str):
+            problems.append(f"{current}: {declared}")
+            break
+        named, argument = declared
         if not named.startswith("/"):
             problems.append(
                 f"{current} names an interpreter that is not an absolute path "
@@ -383,6 +447,15 @@ def start_chain(
             problems.append(problem)
             break
         real = Path(entry[1])
+        if (Path(named).name == "env") != (real.name == "env"):
+            # A link named env to another program (a multi-call binary, say)
+            # may run as env or as itself: which, is not established.
+            problems.append(
+                f"{current} names the interpreter {escape_text(named)[:200]}, which "
+                f"is the program {escape_text(str(real))[:200]}: whether it runs "
+                "as env cannot be established"
+            )
+            break
         if real.name != "env":
             current = real
             continue
@@ -513,24 +586,107 @@ def _not_asked(inputs: ClientInputs, executable: Path, repository: Path) -> str 
     return None
 
 
+def _exited(pid: int) -> bool:
+    """Whether the process ended, without reaping it (its group id stays its own)."""
+    try:
+        return (
+            os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+        )
+    except ChildProcessError:
+        return True
+
+
 def _version(
     executable: Path, cwd: Path, env: dict[str, str]
 ) -> tuple[str | None, str | None]:
+    """The client's answer to ``--version``, bounded, and its process group ended.
+
+    The program runs in its own process group and session. Its answer is read up
+    to :data:`VERSION_OUTPUT_BYTES` within :data:`VERSION_TIMEOUT_SECONDS`, and it
+    counts only when the program ended with status 0 and its pipe closed within
+    :data:`VERSION_DRAIN_SECONDS` after that. Whatever happens, every process
+    left in its group is ended before it is reaped, so a probe leaves none of
+    them behind; one that left the group (its own session) is not seen, as at
+    the launch (docs/review-coordinate-contract.md section 12).
+    """
     try:
-        done = subprocess.run(  # nosec B603 - the resolved client, fixed arguments
+        process = subprocess.Popen(  # nosec B603 - the resolved client, fixed arguments
             [str(executable), "--version"],
-            capture_output=True,
-            timeout=VERSION_TIMEOUT_SECONDS,
-            check=False,
             stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             cwd=cwd,
             env=env,
+            start_new_session=True,
+            close_fds=True,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except OSError as exc:
         return None, f"it could not be asked: {exc}"
-    words = done.stdout.decode("utf-8", "replace").split()
-    if done.returncode != 0 or not words:
-        return None, f"it answered --version with exit status {done.returncode}"
+    assert process.stdout is not None  # nosec B101
+    pgid = process.pid
+    answer = bytearray()
+    problem: str | None = None
+    fd = process.stdout.fileno()
+    os.set_blocking(fd, False)
+    selector = selectors.DefaultSelector()
+    selector.register(fd, selectors.EVENT_READ)
+    closed = False
+    ended_at: float | None = None
+    deadline = time.monotonic() + VERSION_TIMEOUT_SECONDS
+    try:
+        while not (closed and ended_at is not None):
+            now = time.monotonic()
+            if now >= deadline:
+                problem = (
+                    f"it did not answer --version within {VERSION_TIMEOUT_SECONDS:g} "
+                    "seconds"
+                )
+                break
+            if ended_at is None and _exited(pgid):
+                ended_at = now
+            if ended_at is not None and now - ended_at >= VERSION_DRAIN_SECONDS:
+                problem = (
+                    "its answer to --version was still held open by another process "
+                    f"{VERSION_DRAIN_SECONDS:g} seconds after it ended"
+                )
+                break
+            if closed:
+                time.sleep(0.05)
+                continue
+            if not selector.select(timeout=0.1):
+                continue
+            try:
+                chunk = os.read(fd, _CHUNK)
+            except BlockingIOError:
+                continue
+            except OSError as exc:
+                problem = f"its answer to --version could not be read ({exc.strerror})"
+                break
+            if not chunk:
+                closed = True
+                selector.unregister(fd)
+                continue
+            answer += chunk
+            if len(answer) > VERSION_OUTPUT_BYTES:
+                problem = (
+                    f"it answered --version with more than {VERSION_OUTPUT_BYTES} "
+                    "bytes"
+                )
+                break
+    finally:
+        selector.close()
+        with contextlib.suppress(OSError):
+            process.stdout.close()
+        _killpg(pgid, signal.SIGKILL)
+    try:
+        code = process.wait(timeout=KILL_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        return None, problem or "it could not be reaped after it was asked --version"
+    if problem is not None:
+        return None, problem
+    words = bytes(answer).decode("utf-8", "replace").split()
+    if code != 0 or not words:
+        return None, f"it answered --version with exit status {code}"
     return words[0][:40], None
 
 
@@ -975,21 +1131,23 @@ def _capture(
                 *([note] if note else []),
             ]
         )
-    return ProcessEvidence(
-        pid=process.pid,
-        exit_status=code if code is not None and code >= 0 else None,
-        signal=-code if code is not None and code < 0 else None,
-        stdout=bytes(out.kept),
-        stdout_total=out.total,
-        stdout_sha256=out.digest.hexdigest(),
-        stderr_total=err.total,
-        stderr_sha256=err.digest.hexdigest(),
-        delivered=delivered,
-        delivered_sha256=digest.hexdigest(),
-        delivery_error=delivery_error,
-        capture_complete=capture_complete,
-        timed_out=timed_out,
-        note=note,
+    return coordinate.kept_evidence(
+        ProcessEvidence(
+            pid=process.pid,
+            exit_status=code if code is not None and code >= 0 else None,
+            signal=-code if code is not None and code < 0 else None,
+            stdout=bytes(out.kept),
+            stdout_total=out.total,
+            stdout_sha256=out.digest.hexdigest(),
+            stderr_total=err.total,
+            stderr_sha256=err.digest.hexdigest(),
+            delivered=delivered,
+            delivered_sha256=digest.hexdigest(),
+            delivery_error=delivery_error,
+            capture_complete=capture_complete,
+            timed_out=timed_out,
+            note=note,
+        )
     )
 
 
@@ -1048,7 +1206,7 @@ def _reap(
 
 
 def preserve_evidence(
-    launch_dir: Path, *, key_id: str, run: int, descriptor: Descriptor,
+    launch_dir: Path, *, record: Record, descriptor: Descriptor,
     evidence: ProcessEvidence,
 ) -> Path:  # fmt: skip
     """Write the completion evidence beside the frozen launch, for recovery.
@@ -1059,10 +1217,9 @@ def preserve_evidence(
     shows that no process of the launch runs. Its standard output is the part the
     adapter kept (at most :data:`omnitient.coordinate.STDOUT_CAPTURE_BYTES`).
     """
-    path = launch_dir / coordinate.evidence_file_name(run)
+    path = launch_dir / coordinate.evidence_file_name(record.run)
     data = coordinate.evidence_text(
-        key_id=key_id,
-        run=run,
+        record=record,
         descriptor=descriptor,
         evidence=evidence,
         stdout_b64=base64.b64encode(evidence.stdout).decode("ascii"),
@@ -1080,7 +1237,7 @@ def preserve_evidence(
 
 
 def preserve_not_started(
-    launch_dir: Path, *, key_id: str, run: int, descriptor: Descriptor, reason: str
+    launch_dir: Path, *, record: Record, descriptor: Descriptor, reason: str
 ) -> Path:
     """Write the proof that no process was started beside the frozen launch.
 
@@ -1091,9 +1248,9 @@ def preserve_not_started(
     lock shows that the adapter is gone. Without it, the reservation could not be
     told from a launch whose start and capture were lost, and would stay pending.
     """
-    path = launch_dir / coordinate.not_started_file_name(run)
+    path = launch_dir / coordinate.not_started_file_name(record.run)
     data = coordinate.not_started_text(
-        key_id=key_id, run=run, descriptor=descriptor, reason=reason
+        record=record, descriptor=descriptor, reason=reason
     ).encode("ascii")
     fd = os.open(
         path,
