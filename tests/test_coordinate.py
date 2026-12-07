@@ -63,6 +63,10 @@ SRC = Path(__file__).parent.parent / "src"
 BASE_WRITER = "4854d41f55cd67d7954284b2bcc8ee384b2e661a"  # the design baseline
 # The writer of record version 5, which settled a pending run on its lock alone.
 V5_WRITER = "4ab0a0dbe5aabf90fe0669c484dfc6c96cd7243d"
+# The writer of record version 6 (the candidate the handback reviewed), whose
+# capture did not see a process left in the client's group and whose verdicts
+# were not bound to their output.
+V6_WRITER = "cdeba799c889d3f32bcfd61e24f4f410b54e5f76"
 EMPTY_SHA = hashlib.sha256(b"").hexdigest()
 
 FIXTURE = r"""#!{python}
@@ -122,6 +126,18 @@ if conf.get("mode") == "escape":
         close_fds=True,
     )
     (here / "escaped").write_text(str(escaped.pid))
+if conf.get("mode") == "linger":
+    # A member of the original process group that closes every pipe and the
+    # inherited launch lock (close_fds) and outlives the client.
+    lingering = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(%d)" % conf.get(
+            "linger_seconds", 60)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+    )
+    (here / "lingering").write_text(str(lingering.pid))
 payload = {
     "schema_version": 1,
     "launch_id": fields["launch_id"],
@@ -162,6 +178,12 @@ try:
     sys.stdout.flush()
 except BrokenPipeError:
     pass
+if conf.get("mode") == "close_early":
+    # A healthy client that closes its output streams before it ends.
+    os.close(1)
+    os.close(2)
+    time.sleep(conf.get("after_close_seconds", 2))
+    os._exit(conf.get("exit", 0))
 sys.exit(conf.get("exit", 0))
 """
 
@@ -221,11 +243,16 @@ def managed_policy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
 class Client:
     """The fixture executable, its behaviour and its log."""
 
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, interpreter: str | None = None) -> None:
         directory.mkdir(mode=0o700)
         self.directory = directory
         self.program = directory / "claude"
-        self.program.write_text(FIXTURE.replace("{python}", sys.executable))
+        # The interpreter by its real path: the virtual environment's own link
+        # may lie in a directory others can change (as a PATH entry would), and
+        # the programs that start the client must not.
+        self.program.write_text(
+            FIXTURE.replace("{python}", interpreter or os.path.realpath(sys.executable))
+        )
         self.program.chmod(0o700)
         self.set()
 
@@ -869,7 +896,10 @@ class TestNormalReturnAndPinnedDelivery:
         assert "the client's working directory would not be neutral" in out
         assert "lies inside the repository under review" in out
         marked = tmp_path / "marked"
-        (marked / "tmp").mkdir(parents=True, mode=0o700)
+        # Each level private whatever the umask: only the marker may make it
+        # not neutral.
+        marked.mkdir(mode=0o700)
+        (marked / "tmp").mkdir(mode=0o700)
         (marked / "AGENTS.md").write_text("instructions\n")
         monkeypatch.setenv("TMPDIR", str(marked / "tmp"))
         monkeypatch.setattr(tempfile, "tempdir", None)
@@ -1850,18 +1880,27 @@ class TestUncertainTerminationStaysPending:
         with pytest.raises(OmnitientError, match="not of this run's launch"):
             coordinate.parse_not_started(kept.read_bytes(), other)
 
-    def downgraded(self, raw: bytes) -> bytes:
-        """A record as the version 5 writer wrote it, from a version 6 one."""
+    def downgraded(
+        self, raw: bytes, version: int = dispatch.COORDINATED_SCHEMA_VERSION
+    ) -> bytes:
+        """A record as an earlier writer (version 5 or 6) wrote it, from a current one."""
         data = json.loads(raw)
-        data["schema_version"] = dispatch.COORDINATED_SCHEMA_VERSION
-        data["coordinated"].pop("vetting")
-        if data["coordinated"]["completion"] is not None:
-            data["coordinated"]["completion"].pop("capture_complete")
+        data["schema_version"] = version
+        if data["coordinated"]["verdict"] is not None:
+            data["coordinated"]["verdict"].pop("binding")
+        if version < dispatch.VETTED_RECORD_VERSION:
+            data["coordinated"].pop("vetting")
+            if data["coordinated"]["completion"] is not None:
+                data["coordinated"]["completion"].pop("capture_complete")
         return (json.dumps(data, indent=2, sort_keys=True) + "\n").encode()
 
-    def test_a_version_5_record_is_read_as_written_and_not_rewritten(
+    @pytest.mark.parametrize(
+        "version",
+        [dispatch.COORDINATED_SCHEMA_VERSION, dispatch.VETTED_RECORD_VERSION],
+    )
+    def test_an_earlier_record_is_read_as_written_and_not_rewritten(
         self, coordinator: Coordinator, client: Client,
-        monkeypatch: pytest.MonkeyPatch,
+        monkeypatch: pytest.MonkeyPatch, version: int,
     ) -> None:  # fmt: skip
         monkeypatch.setattr(headless, "DRAIN_SECONDS", 0.5)
         client.set(mode="escape", escape_seconds=5)
@@ -1870,30 +1909,41 @@ class TestUncertainTerminationStaysPending:
         finally:
             self.kill(int((client.directory / "escaped").read_text()))
         (path,) = records(coordinator.ledger)
-        old = self.downgraded(path.read_bytes())
+        old = self.downgraded(path.read_bytes(), version)
         path.write_bytes(old)
         record = dispatch.parse_record(old)
-        assert record.version == dispatch.COORDINATED_SCHEMA_VERSION
+        assert record.version == version
         assert dispatch.dumps_record(record) == old  # read as written
         assert record.coordinated is not None
-        assert record.coordinated.vetting is None
         assert record.coordinated.completion is not None
-        assert record.coordinated.completion.capture_complete is None
         code, shown, _ = coordinator.show()
         assert code == 0
-        assert "capture: not recorded (a record of version 5)" in shown
-        assert "inspection of the packet: not recorded (a record of version 5" in shown
+        if version == dispatch.COORDINATED_SCHEMA_VERSION:
+            assert record.coordinated.vetting is None
+            assert record.coordinated.completion.capture_complete is None
+            assert "capture: not recorded (a record of version 5)" in shown
+            assert (
+                "inspection of the packet: not recorded (a record of version 5" in shown
+            )
+        else:
+            assert record.coordinated.vetting is not None
+            assert record.coordinated.completion.capture_complete is False
         code, _, err = self.reconcile(coordinator)
         assert code == 1
         assert "dispatch.protocol_fenced" in err
+        assert f"record version {version}" in err
         assert path.read_bytes() == old
-        # A version 6 run is refused by the version 5 writer, so it cannot settle
-        # one on the lock alone.
+        # A pending run of an earlier version stays pending and blocks.
         assert dispatch.parse_record(path.read_bytes()).state == "ambiguous"
+        assert coordinator.freeze()[0] == 0
+        code, out, _ = coordinator.preview()
+        assert "launch confirmation: NOT OFFERED" in out
+        assert path.read_bytes() == old
 
-    def test_the_version_5_writer_cannot_settle_a_version_6_run(
+    @pytest.mark.parametrize("writer", [V5_WRITER, V6_WRITER])
+    def test_an_earlier_writer_cannot_settle_a_current_run(
         self, coordinator: Coordinator, client: Client, tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+        monkeypatch: pytest.MonkeyPatch, writer: str,
     ) -> None:  # fmt: skip
         monkeypatch.setattr(headless, "DRAIN_SECONDS", 0.5)
         client.set(mode="escape", escape_seconds=5)
@@ -1902,8 +1952,9 @@ class TestUncertainTerminationStaysPending:
         finally:
             self.kill(int((client.directory / "escaped").read_text()))
         record = coordinator.record()
+        assert record.version == dispatch.COORDINATED_RECORD_VERSION
         before = bytes_of(coordinator.ledger)
-        old = earlier_cli(V5_WRITER, tmp_path)
+        old = earlier_cli(writer, tmp_path)
         code, _, err = old(
             "review", "coordinate", "reconcile", "--ledger", coordinator.ledger,
             "--key", coordinator.key, "--run", 1, "--session-id", record.handle,
@@ -2507,7 +2558,7 @@ class TestTerminalCompletionAndInvalidData:
         monkeypatch.setattr(ledger.Ledger, "replace", first_fails)
         code, out, err = coordinator.action()
         assert code == 0, out + err
-        assert "the start of the process was not recorded" in out
+        assert "the ledger reported a failure when the start of the process was" in out
         record = coordinator.record()
         assert record.state == "returned"
         assert "the process ended before its start was recorded" in "\n".join(
@@ -3235,6 +3286,795 @@ class TestRecordsAndDeterminism:
         assert time.monotonic() - started < 60
 
 
+# --- the handback of candidate cdeba79 -----------------------------------------------
+#
+# The regressions below come from the independent Codex review of candidate
+# cdeba79 (five findings and eleven threats, mapped to the five frozen cases in
+# the contract's section 13). Each one fails against that candidate; the review
+# handback itself is implementation input and is never part of a packet.
+
+
+def alive(pid: int, *, seconds: float = 3.0) -> bool:
+    """Whether a process runs (a zombie does not), waiting for it to go."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except (OSError, IndexError):
+            return False
+        if state == "Z":
+            return False
+        if time.monotonic() >= deadline:
+            return True
+        time.sleep(0.05)
+
+
+def stop(pid_file: Path) -> None:
+    if pid_file.exists():
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(int(pid_file.read_text()), signal.SIGKILL)
+
+
+class StillBlocked(Exception):
+    """A call still blocked at its time limit (deliberately not an OSError)."""
+
+
+@contextlib.contextmanager
+def time_limit(seconds: float) -> Any:
+    """Fail instead of hanging: a blocking call is interrupted after ``seconds``."""
+
+    def expired(*_args: object) -> None:
+        raise StillBlocked(f"still blocked after {seconds} seconds")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def reconcile_run(
+    coordinator: Coordinator, *extra: object, note: str = "it ended"
+) -> tuple[int, str, str]:
+    return coordinator.run(
+        "review", "coordinate", "reconcile", "--ledger", coordinator.ledger,
+        "--key", coordinator.key, "--run", 1, "--session-id",
+        coordinator.record().handle, "--note", note, *extra,
+        "--protocol", coordinate.PROTOCOL,
+    )  # fmt: skip
+
+
+def pending_launch(coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A reservation whose adapter was interrupted before the start."""
+
+    def interrupted(*_args: object, **_kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(headless, "run_client", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            coordinator.launch()
+    assert coordinator.record().state == "launching"
+
+
+def final_write_fails(monkeypatch: pytest.MonkeyPatch, *, after_rename: bool) -> None:
+    """The ledger's final write fails, before or after its rename is visible."""
+    real = ledger.Ledger.replace
+
+    def replace_once(
+        self: ledger.Ledger, before: dispatch.Record, after: dispatch.Record
+    ) -> None:
+        if after.state == "dispatched":
+            real(self, before, after)
+            return
+        if after_rename:
+            real(self, before, after)  # the rename happened; the sync failed
+            raise OSError(5, "Input/output error (the directory was not synced)")
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(ledger.Ledger, "replace", replace_once)
+
+
+class TestProcessLifetimeAndRecovery:
+    """Cases 1, 3 and 4: the process's lifetime, the duplicate guard and recovery.
+
+    F-1 and T2 (a group member that outlives a normal return), F-3 and T9 (a
+    client that closes its streams early), F-5 (a launch lock that is not a
+    regular file), T1 (where recovery evidence comes from) and T6 (a ledger
+    write that becomes visible before it fails).
+    """
+
+    def test_a_group_member_left_after_a_normal_return_is_ended_before_the_outcome(
+        self, coordinator: Coordinator, client: Client,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        monkeypatch.setattr(headless, "DRAIN_SECONDS", 0.5)
+        client.set(mode="linger", linger_seconds=120, findings=["b.txt:1 adds it"])
+        lingering = client.directory / "lingering"
+        try:
+            code, out, err = coordinator.action()
+            member = int(lingering.read_text())
+            # When the outcome is recorded, no member of the original group runs:
+            # the adapter ended what was left of the group it owns.
+            assert not alive(member)
+            assert code == 0, out + err
+            record = coordinator.record()
+            assert record.state == "returned"
+            section = record.coordinated
+            assert section is not None
+            assert section.completion is not None
+            assert section.completion.end_observed
+            assert any(
+                "still running in the client's process group" in r
+                for r in section.completion.reasons
+            )
+            with headless.probe_lock(coordinator.launch_dir, section.process) as lock:
+                assert lock.free
+                assert not lock.group_running
+        finally:
+            stop(lingering)
+
+    def test_a_group_whose_end_cannot_be_confirmed_keeps_the_review_pending(
+        self, coordinator: Coordinator, client: Client, cli: Run, bundle: Bundle,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        monkeypatch.setattr(headless, "DRAIN_SECONDS", 0.5)
+        monkeypatch.setattr(headless, "KILL_GRACE_SECONDS", 0.5)
+        client.set(mode="linger", linger_seconds=120)
+        lingering = client.directory / "lingering"
+        try:
+            with monkeypatch.context() as patch:
+                # A member whose end cannot be seen (one in an uninterruptible
+                # wait, say), which a fixture cannot make: the group check
+                # reports it as the adapter would see it.
+                patch.setattr(
+                    headless, "group_running", lambda process: process is not None
+                )
+                code, out, err = coordinator.action()
+            assert code == 3, out + err
+            record = coordinator.record()
+            assert record.state == "ambiguous"  # the successful return is not used
+            section = record.coordinated
+            assert section is not None
+            done = section.completion
+            assert done is not None
+            assert done.kind == "unattributed"
+            assert done.exit_status == 0  # the client itself ended
+            assert done.capture_complete is False
+            assert not done.end_observed
+            assert any("process group" in r for r in done.reasons)
+            assert record.observation is None  # the after check stays pending
+            before = bytes_of(coordinator.ledger)
+            code, _, err = reconcile_run(coordinator, note="the client returned")
+            assert code == 1
+            assert "coordinate.termination_uncertain" in err
+            assert bytes_of(coordinator.ledger) == before
+            TestAmbiguousRecoveryAndDuplicatePrevention().assert_blocked(
+                coordinator, cli, bundle
+            )
+            assert len(client.launches()) == 1
+            assert bytes_of(coordinator.ledger) == before
+        finally:
+            stop(lingering)
+
+    def test_a_client_that_closes_its_streams_early_has_the_confirmed_run_budget(
+        self, coordinator: Coordinator, client: Client,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        monkeypatch.setattr(headless, "DRAIN_SECONDS", 0.5)
+        monkeypatch.setattr(headless, "KILL_GRACE_SECONDS", 0.5)
+        client.set(mode="close_early", after_close_seconds=2.5)
+        code, out, err = coordinator.action()
+        assert code == 0, out + err
+        record = coordinator.record()
+        assert record.state == "returned"
+        assert record.coordinated is not None
+        done = record.coordinated.completion
+        assert done is not None
+        assert (done.exit_status, done.signal) == (0, None)  # it was not killed
+        assert done.end_observed
+
+    def test_the_run_budget_still_bounds_a_client_that_closed_its_streams(
+        self, coordinator: Coordinator, client: Client,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        monkeypatch.setattr(coordinate, "RUN_SECONDS", 2)
+        monkeypatch.setattr(headless, "DRAIN_SECONDS", 0.5)
+        monkeypatch.setattr(headless, "KILL_GRACE_SECONDS", 0.5)
+        client.set(mode="close_early", after_close_seconds=60)
+        started = time.monotonic()
+        code, out, err = coordinator.action()
+        elapsed = time.monotonic() - started
+        assert elapsed < 30
+        assert code == 3, out + err
+        record = coordinator.record()
+        assert record.coordinated is not None
+        done = record.coordinated.completion
+        assert done is not None
+        # Asked to end at the time bound, not killed when its pipes closed.
+        assert done.signal == signal.SIGTERM
+        assert any("time bound" in r for r in done.reasons)
+
+    @staticmethod
+    def plant(lock: Path, kind: str) -> None:
+        """A FIFO or a directory where the launch lock is, as restored data."""
+        if kind == "fifo":
+            os.mkfifo(lock, 0o600)
+        else:
+            lock.mkdir(mode=0o700)
+
+    @pytest.mark.parametrize("kind", ["fifo", "directory"])
+    def test_a_launch_lock_that_is_not_a_regular_file_starts_nothing(
+        self, coordinator: Coordinator, client: Client, kind: str
+    ) -> None:
+        assert coordinator.freeze()[0] == 0
+        assert coordinator.preview()[0] == 0
+        self.plant(coordinator.launch_dir / headless.LOCK_FILE, kind)
+        with time_limit(10):
+            code, _, err = coordinator.launch()
+        assert code == 1
+        assert "coordinate.launch_unwritable" in err
+        assert "not a regular file" in err
+        assert records(coordinator.ledger) == []
+        assert client.launches() == []
+
+    @pytest.mark.parametrize("kind", ["fifo", "directory"])
+    def test_a_restored_lock_that_is_not_a_regular_file_never_blocks_reconciliation(
+        self, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, kind: str
+    ) -> None:
+        assert coordinator.freeze()[0] == 0
+        assert coordinator.preview()[0] == 0
+        pending_launch(coordinator, monkeypatch)
+        # A restored launch directory whose lock is a FIFO or a directory: the
+        # probe under the ledger's lock neither blocks nor takes it as evidence.
+        lock = coordinator.launch_dir / headless.LOCK_FILE
+        lock.unlink()
+        self.plant(lock, kind)
+        before = bytes_of(coordinator.ledger)
+        with time_limit(10):
+            code, _, err = reconcile_run(coordinator)
+        assert code == 1
+        assert "coordinate.evidence_unavailable" in err
+        assert "not a regular file" in err
+        assert bytes_of(coordinator.ledger) == before
+
+    def test_recovery_evidence_is_taken_only_from_where_its_adapter_kept_it(
+        self, coordinator: Coordinator, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        with monkeypatch.context() as patch:
+            final_write_fails(patch, after_rename=False)
+            assert coordinator.action()[0] == 1
+        assert coordinator.record().state == "dispatched"
+        kept = coordinator.launch_dir / coordinate.evidence_file_name(1)
+        before = bytes_of(coordinator.ledger)
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        copy = elsewhere / kept.name
+        copy.write_bytes(kept.read_bytes())
+        copy.chmod(0o600)
+        # A file of the right form from another place is no evidence of this
+        # launch's adapter.
+        code, _, err = reconcile_run(coordinator, "--evidence", copy)
+        assert code == 1
+        assert "coordinate.evidence_unavailable" in err
+        assert bytes_of(coordinator.ledger) == before
+        # A link at the place, or a file others could have written, neither.
+        held = kept.with_name("held.json")
+        kept.rename(held)
+        kept.symlink_to(held)
+        code, _, err = reconcile_run(coordinator, "--evidence", kept)
+        assert code == 1
+        assert "coordinate.evidence_unavailable" in err
+        kept.unlink()
+        held.rename(kept)
+        kept.chmod(0o644)
+        code, _, err = reconcile_run(coordinator, "--evidence", kept)
+        assert code == 1
+        assert "coordinate.evidence_unavailable" in err
+        assert bytes_of(coordinator.ledger) == before
+        kept.chmod(0o600)
+        code, out, err = reconcile_run(coordinator, "--evidence", kept)
+        assert code == 0, out + err
+        assert coordinator.record().state == "returned"
+
+    def test_a_proof_that_no_process_started_is_taken_only_from_its_launch(
+        self, coordinator: Coordinator, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        assert coordinator.freeze()[0] == 0
+        assert coordinator.preview()[0] == 0
+        real = ledger.Ledger.replace
+
+        def failed_write_fails(
+            self: ledger.Ledger, before: dispatch.Record, after: dispatch.Record
+        ) -> None:
+            if after.state == "failed":
+                raise OSError(28, "No space left on device")
+            real(self, before, after)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(headless, "_prespawn", lambda *_args: ["the program changed"])
+            patch.setattr(ledger.Ledger, "replace", failed_write_fails)
+            assert coordinator.launch()[0] == 1
+        kept = coordinator.launch_dir / coordinate.not_started_file_name(1)
+        copy = tmp_path / kept.name
+        copy.write_bytes(kept.read_bytes())
+        copy.chmod(0o600)
+        before = bytes_of(coordinator.ledger)
+        code, _, err = reconcile_run(coordinator, "--evidence", copy)
+        assert code == 1
+        assert "coordinate.evidence_unavailable" in err
+        assert bytes_of(coordinator.ledger) == before
+        code, out, err = reconcile_run(coordinator, "--evidence", kept)
+        assert code == 0, out + err
+        assert coordinator.record().state == "failed"
+
+    def test_a_reservation_that_became_visible_before_its_write_failed_is_settled(
+        self, coordinator: Coordinator, client: Client,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        assert coordinator.freeze()[0] == 0
+        assert coordinator.preview()[0] == 0
+        real = ledger.Ledger.create
+
+        def created_then_fails(self: ledger.Ledger, record: dispatch.Record) -> str:
+            real(self, record)
+            raise OSError(5, "Input/output error (the directory was not synced)")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ledger.Ledger, "create", created_then_fails)
+            code, out, err = coordinator.launch()
+        assert code == 1, out + err
+        assert client.launches() == []
+        record = coordinator.record()
+        # No process was created, so that is proven, and the visible
+        # reservation does not stay pending without evidence.
+        assert record.state == "failed"
+        assert "proven before the start" in record.history[-1].note
+        assert record.observation is not None
+        assert "run 01 is now failed" in out
+        _, shown, _ = coordinator.show()
+        assert "run 01: state failed" in out
+        assert "run 01: state failed" in shown
+
+    def test_a_reservation_visible_after_its_write_failed_keeps_a_proof_when_unwritable(
+        self, coordinator: Coordinator, client: Client,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        assert coordinator.freeze()[0] == 0
+        assert coordinator.preview()[0] == 0
+        real = ledger.Ledger.create
+
+        def created_then_fails(self: ledger.Ledger, record: dispatch.Record) -> str:
+            real(self, record)
+            raise OSError(5, "Input/output error (the directory was not synced)")
+
+        def unwritable(*_args: object) -> None:
+            raise OSError(28, "No space left on device")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ledger.Ledger, "create", created_then_fails)
+            patch.setattr(ledger.Ledger, "replace", unwritable)
+            code, out, err = coordinator.launch()
+        assert code == 1, out + err
+        assert client.launches() == []
+        assert coordinator.record().state == "launching"
+        kept = coordinator.launch_dir / coordinate.not_started_file_name(1)
+        assert kept.exists()
+        code, out, err = reconcile_run(coordinator, "--evidence", kept)
+        assert code == 0, out + err
+        assert coordinator.record().state == "failed"
+
+    def test_a_final_write_that_became_visible_is_reported_as_the_ledger_holds_it(
+        self, coordinator: Coordinator, client: Client,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        client.set(findings=["b.txt:1 adds a file"])
+        with monkeypatch.context() as patch:
+            final_write_fails(patch, after_rename=True)
+            code, out, err = coordinator.action()
+        assert code == 1, out + err
+        record = coordinator.record()
+        assert record.state == "returned"
+        # The immediate output says what every reconnect reads.
+        assert "run 01 is now returned" in out
+        assert "NOT recorded" not in out + err
+        _, shown, _ = coordinator.show()
+        launched = tail_from(out, "run 01: state")
+        for line in tail_from(shown, "run 01: state").splitlines():
+            assert line in launched
+        # The evidence is kept as well, in case the rename does not survive.
+        kept = coordinator.launch_dir / coordinate.evidence_file_name(1)
+        assert kept.exists()
+        settled = bytes_of(coordinator.ledger)
+        code, _, err = reconcile_run(coordinator, "--evidence", kept)
+        assert code == 0, err
+        assert bytes_of(coordinator.ledger) == settled
+
+
+class TestEligibilityAtTheStart:
+    """Cases 1 and 5: the confirmed conditions, checked again at the start.
+
+    F-2 and T3 (managed policy that appears after the checks), T4 (an
+    interpreter the client's program names, retargeted), and what the adapter
+    verifies against what it cannot observe.
+    """
+
+    def test_managed_policy_that_appears_after_the_checks_starts_nothing(
+        self, coordinator: Coordinator, client: Client, managed_policy: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        assert coordinator.freeze()[0] == 0
+        assert coordinator.preview()[0] == 0
+        real = coordinate.reserve
+
+        def reserve_then_policy(**kwargs: Any) -> dispatch.Record:
+            managed_policy.mkdir(exist_ok=True)
+            (managed_policy / "managed-settings.json").write_text("{}\n")
+            return real(**kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(coordinate, "reserve", reserve_then_policy)
+            code, out, err = coordinator.launch()
+        assert code == 3, out + err
+        assert client.launches() == []  # no reviewer started
+        record = coordinator.record()
+        assert record.state == "failed"
+        assert "proven before the start" in record.history[-1].note
+        assert "managed (policy) settings" in out + err
+
+    @staticmethod
+    def interpreter_setup(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+    ) -> tuple[Client, Path, Path]:
+        """A client whose program names its interpreter through a link."""
+        bin_dir = tmp_path / "interpreter-bin"
+        bin_dir.mkdir(mode=0o700)
+        link = bin_dir / "python3"
+        link.symlink_to(sys.executable)
+        other_dir = tmp_path / "other-bin"
+        other_dir.mkdir(mode=0o700)
+        other = other_dir / "python3"
+        other.write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n')
+        other.chmod(0o700)
+        if how == "direct":
+            client = Client(tmp_path / "client-i", interpreter=str(link))
+        else:
+            monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+            client = Client(tmp_path / "client-i", interpreter="/usr/bin/env python3")
+        return client, link, other
+
+    @pytest.mark.parametrize("how", ["direct", "env"])
+    def test_a_retargeted_interpreter_starts_nothing(
+        self, cli: Run, bundle: Bundle, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch, how: str,
+    ) -> None:  # fmt: skip
+        client, link, other = self.interpreter_setup(tmp_path, monkeypatch, how)
+        coordinator = Coordinator(
+            cli, bundle.directory, tmp_path / "ledger", client, tmp_path
+        )
+        assert coordinator.freeze()[0] == 0
+        code, shown, err = coordinator.preview()
+        assert code == 0, shown + err
+        real = coordinate.reserve
+
+        def reserve_then_retarget(**kwargs: Any) -> dispatch.Record:
+            link.unlink()
+            link.symlink_to(other)
+            return real(**kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(coordinate, "reserve", reserve_then_retarget)
+            code, out, err = coordinator.launch()
+        assert code == 3, out + err
+        assert client.launches() == []
+        record = coordinator.record()
+        assert record.state == "failed"
+        assert "interpreter" in record.history[-1].note
+        assert f"interpreter: {link}" in shown  # what the owner confirmed
+
+    @pytest.mark.parametrize("how", ["direct", "env"])
+    def test_an_interpreter_retargeted_after_the_preview_launches_nothing(
+        self, cli: Run, bundle: Bundle, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch, how: str,
+    ) -> None:  # fmt: skip
+        client, link, other = self.interpreter_setup(tmp_path, monkeypatch, how)
+        coordinator = Coordinator(
+            cli, bundle.directory, tmp_path / "ledger", client, tmp_path
+        )
+        assert coordinator.freeze()[0] == 0
+        assert coordinator.preview()[0] == 0
+        link.unlink()
+        link.symlink_to(other)
+        code, out, err = coordinator.launch()
+        assert code != 0, out + err
+        assert client.launches() == []
+        assert records(coordinator.ledger) == []
+        code, out, _ = coordinator.preview()
+        assert f"interpreter: {link}" in out
+        assert str(other) in out  # what it is now, shown for a fresh confirmation
+
+    def test_the_preview_tells_what_is_verified_from_what_is_not_observed(
+        self, coordinator: Coordinator
+    ) -> None:
+        assert coordinator.freeze()[0] == 0
+        code, out, err = coordinator.preview()
+        assert code == 0, out + err
+        for needed in (
+            "checked again immediately before the start",
+            "the client program's file, the programs that start it",
+            "managed (policy) settings",
+            "not observed: the interval between that check and the start",
+        ):
+            assert needed in out, needed
+
+
+class TestPacketAndVerdictIntegrity:
+    """Cases 2 and 5: what the packet holds, and what a record may show.
+
+    F-4 and T11 (a file and a directory at one path), T10 (the aggregate budget
+    of the required references), T7 (restored preparation data) and T8 (a
+    mixed record kept by digest only).
+    """
+
+    SECRET = "TOKEN=credential-material-that-must-not-leave"
+
+    def transition(self, path: Path, direction: str) -> str:
+        """Commit a file and a directory at ``conf`` in turn; the basis commit."""
+        if direction == "file to directory":
+            basis = commit(path, "conf", "plain\n")
+            git(path, "rm", "-q", "conf")
+            (path / "conf").mkdir()
+            (path / "conf" / ".env").write_text(self.SECRET + "\n")
+            (path / "conf" / "keep.txt").write_text("kept\n")
+        else:
+            (path / "conf").mkdir()
+            (path / "conf" / ".env").write_text(self.SECRET + "\n")
+            git(path, "add", "conf/.env")
+            git(path, "commit", "-q", "-m", "a directory")
+            basis = git(path, "rev-parse", "HEAD")
+            git(path, "rm", "-q", "-r", "conf")
+            (path / "conf").write_text("plain\n")
+        git(path, "add", "-A")
+        git(path, "commit", "-q", "-m", "the other kind")
+        return basis
+
+    @pytest.mark.parametrize("direction", ["file to directory", "directory to file"])
+    def test_a_file_and_a_directory_at_one_path_never_read_the_credential(
+        self, coordinator: Coordinator, client: Client, preparer: Prepare,
+        checkout_tree: Tree, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        direction: str,
+    ) -> None:  # fmt: skip
+        path = checkout_tree.path
+        basis = self.transition(path, direction)
+        read: list[bytes] = []
+        real = gitref._Git.run_bounded
+
+        def recording(
+            self: Any, limit: int, *args: str
+        ) -> tuple[int, bytes, bytes, bool]:
+            found = real(self, limit, *args)
+            read.append(found[1])
+            return found
+
+        with monkeypatch.context() as patch:
+            patch.setattr(gitref._Git, "run_bounded", recording)
+            found = gitref.change_evidence(
+                path,
+                basis_commit=basis,
+                basis_tree=git(path, "rev-parse", f"{basis}^{{tree}}"),
+                candidate_commit=git(path, "rev-parse", "HEAD"),
+                candidate_tree=git(path, "rev-parse", "HEAD^{tree}"),
+                max_paths=10,
+                budget=coordinate.DELIVERY_BUDGET_BYTES,
+            )
+        assert read  # Git was read
+        assert not any(self.SECRET.encode() in output for output in read)
+        (credential,) = (c for c in found.changes if c.path == "conf/.env")
+        assert credential.excluded is not None
+        assert credential.diff == b""
+        (plain,) = (c for c in found.changes if c.path == "conf")
+        assert re.findall(rb"(?m)^diff --git ", plain.diff) == [b"diff --git "]
+        # Through the freeze: withheld, and nothing of it is shown.
+        directory = tmp_path / "transition"
+        code, _, err = preparer("regular", base=basis, out=directory)
+        assert code == 0, err
+        coordinator.bundle_dir = directory
+        code, out, _ = coordinator.freeze()
+        assert code == 3
+        assert "required evidence omitted: conf/.env" in out
+        assert "credential-material-that-must-not-leave" not in out
+        assert client.launches() == []
+
+    def references_bundle(
+        self, cli: Run, write_package: Callable[..., Path], v2_package: WorkPackage,
+        checkout_tree: Tree, tmp_path: Path, *, count: int, size: int,
+    ) -> Path:  # fmt: skip
+        """A bundle of a package that requires ``count`` unchanged files."""
+        path = checkout_tree.path
+        refs = []
+        for number in range(1, count + 1):
+            name = f"ref-{number}.txt"
+            content = (f"{number}" * (size - 1)) + "\n"
+            commit(path, name, content)
+            digest = hashlib.sha256(content.encode()).hexdigest()
+            refs.append(
+                ContextRef(
+                    f"ref{number}",
+                    "repo",
+                    name,
+                    digest,
+                    required=True,
+                    mode="reference",
+                )
+            )
+        base = git(path, "rev-parse", "HEAD")
+        commit(path, "c.txt", "three\n")
+        pkg_file = write_package(
+            review_approved(replace(v2_package, context=tuple(refs))), name="refs"
+        )
+        directory = tmp_path / "refs-bundle"
+        code, _, err = Prepare(cli, pkg_file, path, checkout_tree)(
+            "regular", base=base, out=directory
+        )
+        assert code == 0, err
+        return directory
+
+    def test_the_aggregate_budget_bounds_what_the_required_references_read(
+        self, coordinator: Coordinator, client: Client, cli: Run,
+        write_package: Callable[..., Path], v2_package: WorkPackage,
+        checkout_tree: Tree, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:  # fmt: skip
+        coordinator.bundle_dir = self.references_bundle(
+            cli, write_package, v2_package, checkout_tree, tmp_path,
+            count=3, size=2000,
+        )  # fmt: skip
+        budget = 5000
+        monkeypatch.setattr(coordinate, "DELIVERY_BUDGET_BYTES", budget)
+        read: list[int] = []
+        real = gitref._Git.run_bounded
+
+        def recording(
+            self: Any, limit: int, *args: str
+        ) -> tuple[int, bytes, bytes, bool]:
+            found = real(self, limit, *args)
+            if args[:2] == ("cat-file", "blob") or "diff-tree" in args:
+                read.append(len(found[1]))
+            return found
+
+        monkeypatch.setattr(gitref._Git, "run_bounded", recording)
+        code, out, _ = coordinator.freeze()
+        assert code == 3
+        assert "over the delivery budget" in out
+        # Each reference fits alone; together they do not, and what was read
+        # stays within the budget.
+        assert sum(read) <= budget
+        assert client.launches() == []
+
+    @staticmethod
+    def restore_with(
+        directory: Path,
+        request: Callable[[str], str],
+        manifest: Callable[[dict[str, Any]], None] = lambda _m: None,
+    ) -> None:
+        """A bundle as restored or edited data: changed, and verifying again."""
+        request_file = directory / "review-request.md"
+        text = request(request_file.read_text())
+        request_file.write_text(text)
+        meta_file = directory / "handoff-review.meta.json"
+        meta = json.loads(meta_file.read_text())
+        manifest(meta)
+        meta["outputs"]["review-request.md"] = hashlib.sha256(text.encode()).hexdigest()
+        meta_file.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
+
+    def test_restored_preparation_cannot_drop_a_required_reference(
+        self, coordinator: Coordinator, client: Client, cli: Run,
+        write_package: Callable[..., Path], v2_package: WorkPackage,
+        checkout_tree: Tree, tmp_path: Path,
+    ) -> None:  # fmt: skip
+        directory = self.references_bundle(
+            cli, write_package, v2_package, checkout_tree, tmp_path,
+            count=1, size=100,
+        )  # fmt: skip
+        coordinator.bundle_dir = directory
+        self.restore_with(
+            directory,
+            lambda text: text.replace(
+                "- Required: yes; mode: reference", "- Required: no; mode: reference"
+            ),
+        )
+        code, out, _ = coordinator.freeze()
+        assert code == 3, out
+        assert "the review-stage handoff the package renders now" in out
+        assert not coordinator.launch_dir.exists()
+        assert client.launches() == []
+
+    def test_restored_preparation_cannot_substitute_the_basis(
+        self, coordinator: Coordinator, client: Client, preparer: Prepare,
+        checkout_tree: Tree, tmp_path: Path,
+    ) -> None:  # fmt: skip
+        from omnitient import review
+
+        path = checkout_tree.path
+        middle = commit(path, "c.txt", "three\n")
+        commit(path, "d.txt", "four\n")
+        directory = tmp_path / "substituted"
+        code, _, err = preparer("regular", out=directory)
+        assert code == 0, err
+        meta = json.loads((directory / "handoff-review.meta.json").read_text())
+        old = meta["review"]
+        tree = git(path, "rev-parse", f"{middle}^{{tree}}")
+        old_line = review.basis_line(
+            old["basis"], old["basis_commit"], old["basis_tree"]
+        )
+        new_line = review.basis_line(old["basis"], middle, tree)
+
+        def basis(data: dict[str, Any]) -> None:
+            data["review"]["basis_commit"] = middle
+            data["review"]["basis_tree"] = tree
+
+        self.restore_with(
+            directory, lambda text: text.replace(old_line, new_line), basis
+        )
+        coordinator.bundle_dir = directory
+        code, out, _ = coordinator.freeze()
+        assert code == 3, out
+        assert f"names the basis {middle}" in out
+        assert not coordinator.launch_dir.exists()
+        assert client.launches() == []
+
+    def test_a_mixed_record_kept_by_digest_never_shows_another_results_verdict(
+        self, coordinator: Coordinator, client: Client
+    ) -> None:
+        big = "x" * (dispatch.MAX_REPORT_BYTES + 10)
+        client.set(result_text=big, findings=["first: b.txt:1 adds a file"])
+        assert coordinator.action()[0] == 0
+        (first,) = records(coordinator.ledger)
+        first_raw = first.read_bytes()
+        # A second run of the same review returns another verdict.
+        client.set(result_text=big, status="changes_required", findings=["second"])
+        assert coordinator.freeze()[0] == 0
+        assert coordinator.preview()[0] == 0
+        assert coordinator.launch("--new-run")[0] == 0
+        second = next(p for p in records(coordinator.ledger) if p != first)
+        verdict = json.loads(second.read_bytes())["coordinated"]["verdict"]
+        assert verdict["status"] == "changes_required"
+        # The first run's completion and digest with the second run's verdict.
+        data = json.loads(first_raw)
+        data["coordinated"]["verdict"] = verdict
+        mixed = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode()
+        with pytest.raises(OmnitientError, match="not bound to this run's output"):
+            dispatch.parse_record(mixed)
+        first.write_bytes(mixed)
+        code, shown, err = coordinator.show()
+        assert code == 1
+        assert "dispatch.record_invalid" in err
+        assert "CHANGES_REQUIRED" not in shown.upper()
+        assert "structured verdict" not in shown
+
+    def test_a_version_6_verdict_kept_by_digest_is_shown_as_unbound(
+        self, coordinator: Coordinator, client: Client
+    ) -> None:
+        client.set(result_text="x" * (dispatch.MAX_REPORT_BYTES + 10))
+        assert coordinator.action()[0] == 0
+        (path,) = records(coordinator.ledger)
+        data = json.loads(path.read_bytes())
+        data["schema_version"] = dispatch.VETTED_RECORD_VERSION
+        del data["coordinated"]["verdict"]["binding"]
+        old = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode()
+        path.write_bytes(old)
+        record = dispatch.parse_record(old)
+        assert dispatch.dumps_record(record) == old  # read as written
+        code, shown, _ = coordinator.show()
+        assert code == 0
+        assert "verdict binding: NOT RECORDED (a record of version 6" in shown
+        code, _, err = reconcile_run(coordinator)
+        assert code == 1
+        assert "dispatch.protocol_fenced" in err
+        assert path.read_bytes() == old  # never rewritten
+
+
 class TestTheContractAndTheSkill:
     """The live exercise is specified apart, and the skill speaks protocol 3."""
 
@@ -3291,3 +4131,34 @@ class TestTheContractAndTheSkill:
             "524288 bytes",
         ):
             assert needed in contract, needed
+
+    def test_the_contract_records_the_handback_corrections(self) -> None:
+        contract = (self.ROOT / "docs" / "review-coordinate-contract.md").read_text()
+        for needed in (
+            "A coordinated run is a record of schema version 7",
+            "the writer of version 6 (`cdeba799c889`)",
+            "the client has the whole time bound to end",
+            "its group must be empty",
+            "**What the adapter verifies at the start, and what it cannot observe.**",
+            "**Where preserved evidence comes from.**",
+            "Every verdict carries its **binding**",
+            "restored or edited preparation",
+            "the required references read so far exceed the delivery budget together",
+            "excludes everything below it",
+            # The authority the approved procedure does not have: the owner's.
+            "**The owner's confirmation is a procedure, not an authentication.**",
+            "so it is the owner's decision, and it is not implemented here",
+            "**Preserved evidence is located, not authenticated.**",
+            "TestProcessLifetimeAndRecovery",
+            "TestEligibilityAtTheStart",
+            "TestPacketAndVerdictIntegrity",
+        ):
+            assert needed in contract, needed
+        skill = (
+            self.ROOT
+            / ".claude"
+            / "skills"
+            / "omnitient-review-coordinate"
+            / "SKILL.md"
+        ).read_text()
+        assert "never a copy, a file from another place or one you made" in skill

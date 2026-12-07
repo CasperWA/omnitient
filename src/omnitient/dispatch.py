@@ -32,7 +32,7 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -77,7 +77,19 @@ COORDINATED_SCHEMA_VERSION = 5
 # writer of version 5, which would settle it so, must not read these runs: its
 # strict reader refuses version 6. A record of version 5 is read and shown as
 # written, and the coordinated commands do not rewrite it.
-COORDINATED_RECORD_VERSION = 6
+VETTED_RECORD_VERSION = 6
+# Version 7 is what the coordinated protocol writes now. Its fields are those of
+# version 6, and two things are stronger: ``capture_complete`` also means that
+# the client's process group was empty when the outcome was decided (a member
+# that closed every pipe and the lock is no longer missed), and a verdict
+# carries its ``binding``, the digest of the verdict with the launch id and the
+# output it was decided from, so a mixed or edited record cannot show the
+# verdict of another result, also when the raw output is kept only by digest
+# (R13). A writer of version 6 refuses version 7 as unreadable; a record of
+# version 6 is read and shown as written (its verdict shown as unbound where
+# its output is kept by digest only), and the coordinated commands do not
+# rewrite it.
+COORDINATED_RECORD_VERSION = 7
 # The protocol the skill and the command line speak. The skill passes it to the
 # preview and to ``begin``, which refuse another one, so a skill and a command
 # line of different versions stop before any run is recorded (adversarial T-8 of
@@ -892,12 +904,45 @@ class Verdict:
     """The structured verdict: the reviewer's status and its items, verbatim.
 
     An invalid payload is ``inconclusive`` with no items of its own; the raw
-    output it came in is kept as the record's report.
+    output it came in is kept as the record's report. ``binding`` (record
+    version 7) is :func:`verdict_binding` of this verdict, the launch id and the
+    output it was decided from; ``None`` in a record written before it.
     """
 
     status: str
     findings: tuple[str, ...]
     verification_limits: tuple[str, ...]
+    # Derived from the verdict and its record, so not part of what a verdict is:
+    # two verdicts with the same status and items are the same verdict. The
+    # reader checks it against the record explicitly.
+    binding: str | None = field(default=None, compare=False)
+
+    @property
+    def items(self) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+        """What the reviewer returned: the status and its items, without the binding."""
+        return self.status, self.findings, self.verification_limits
+
+
+def verdict_binding(launch_id: str, stdout_sha256: str, verdict: Verdict) -> str:
+    """The digest that binds a verdict to one launch's output (record version 7).
+
+    Of the launch id, the SHA-256 of the whole standard output the verdict was
+    decided from, and the verdict's status and items, in canonical JSON: a verdict
+    moved to a record of another launch or another output, or edited, no longer
+    has it. It binds the parts of one record together; it is not a signature
+    (the ledger is trusted only as far as the current user, residual R6).
+    """
+    return hashlib.sha256(
+        _canonical_text(
+            {
+                "launch_id": launch_id,
+                "stdout_sha256": stdout_sha256,
+                "status": verdict.status,
+                "findings": list(verdict.findings),
+                "verification_limits": list(verdict.verification_limits),
+            }
+        )
+    ).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -3130,7 +3175,7 @@ def completion_dict(done: Completion) -> dict[str, Any]:
         "terminal_reason": done.terminal_reason,
         "reasons": list(done.reasons),
     }
-    if done.capture_complete is not None:  # record version 6
+    if done.capture_complete is not None:  # record version 6 and later
         data["capture_complete"] = done.capture_complete
     return data
 
@@ -3156,10 +3201,15 @@ def coordinated_dict(
                 "status": verdict.status,
                 "findings": list(verdict.findings),
                 "verification_limits": list(verdict.verification_limits),
+                **(
+                    {"binding": verdict.binding}
+                    if version >= COORDINATED_RECORD_VERSION
+                    else {}
+                ),
             }
         ),
     }
-    if version >= COORDINATED_RECORD_VERSION:
+    if version >= VETTED_RECORD_VERSION:
         vetting = section.vetting
         data["vetting"] = (
             None
@@ -3289,6 +3339,7 @@ def parse_record(raw: bytes) -> Record:
             BUNDLE_SCHEMA_VERSION,
             LAUNCH_SCHEMA_VERSION,
             COORDINATED_SCHEMA_VERSION,
+            VETTED_RECORD_VERSION,
             COORDINATED_RECORD_VERSION,
         )
     ):
@@ -3511,12 +3562,12 @@ def _parse_completion(raw: object, version: int) -> Completion:
         "stderr_bytes", "stderr_sha256", "delivered_bytes", "delivered_sha256",
         "session_id", "subtype", "is_error", "terminal_reason", "reasons",
     }  # fmt: skip
-    if version >= COORDINATED_RECORD_VERSION:
+    if version >= VETTED_RECORD_VERSION:
         names |= {"capture_complete"}
     if not isinstance(raw, dict) or set(raw) != names:
         raise _bad("the completion has the wrong fields")
     capture = raw.get("capture_complete")
-    if version >= COORDINATED_RECORD_VERSION and type(capture) is not bool:
+    if version >= VETTED_RECORD_VERSION and type(capture) is not bool:
         raise _bad("the completion's capture_complete is malformed")
     if raw["kind"] not in COMPLETION_KINDS:
         raise _bad("the completion's kind is unknown")
@@ -3583,7 +3634,7 @@ def _parse_coordinated(raw: object, record: Record) -> Coordinated:
         "protocol_version", "descriptor", "descriptor_sha256", "source_bundle",
         "launch_lock", "process", "completion", "verdict",
     }  # fmt: skip
-    if record.version >= COORDINATED_RECORD_VERSION:
+    if record.version >= VETTED_RECORD_VERSION:
         names |= {"vetting"}
     if not isinstance(raw, dict) or set(raw) != names:
         raise _bad("the coordinated section has the wrong fields")
@@ -3651,7 +3702,7 @@ def _parse_coordinated(raw: object, record: Record) -> Coordinated:
         else _parse_completion(raw["completion"], record.version)
     )
     vetting = None
-    if record.version >= COORDINATED_RECORD_VERSION:
+    if record.version >= VETTED_RECORD_VERSION:
         vetting = _parse_vetting(raw["vetting"], descriptor)
     kind = None if completion is None else completion.kind
     allowed: Mapping[State, tuple[str | None, ...]] = {
@@ -3670,9 +3721,13 @@ def _parse_coordinated(raw: object, record: Record) -> Coordinated:
     verdict = None
     raw_verdict = raw["verdict"]
     if raw_verdict is not None:
+        verdict_names = {"status", "findings", "verification_limits"}
+        bound = record.version >= COORDINATED_RECORD_VERSION
+        if bound:
+            verdict_names |= {"binding"}
         if (
             not isinstance(raw_verdict, dict)
-            or set(raw_verdict) != {"status", "findings", "verification_limits"}
+            or set(raw_verdict) != verdict_names
             or raw_verdict["status"] not in STATUSES
         ):
             raise _bad("the verdict is malformed")
@@ -3680,6 +3735,7 @@ def _parse_coordinated(raw: object, record: Record) -> Coordinated:
             raw_verdict["status"],
             _items(raw_verdict["findings"], "the findings"),
             _items(raw_verdict["verification_limits"], "the verification limits"),
+            _text(raw_verdict, "binding", SHA256) if bound else None,
         )
         if len(_canonical_text(coordinated_payload_items(verdict))) > MAX_PAYLOAD_BYTES:
             raise _bad("the verdict is larger than a payload may be")
@@ -3699,6 +3755,22 @@ def _parse_coordinated(raw: object, record: Record) -> Coordinated:
         raise _bad("an inconclusive result keeps no items of its own")
     if completion is not None and result is not None and verdict is not None:
         _check_returned(completion, result, verdict, descriptor)
+    if (
+        verdict is not None
+        and record.version >= COORDINATED_RECORD_VERSION
+        and (
+            completion is None
+            or verdict.binding
+            != verdict_binding(descriptor.launch_id, completion.stdout_sha256, verdict)
+        )
+    ):
+        # Last, because it is what the checks above cannot see: a verdict kept
+        # beside an output kept only by digest (R13), moved from another result.
+        raise _bad(
+            "the verdict is not bound to this run's output: its binding is not "
+            "the digest of this verdict with this launch's id and the output its "
+            "completion records (a mixed or edited record)"
+        )
     return Coordinated(descriptor, source, lock, process, completion, verdict, vetting)
 
 
@@ -4336,7 +4408,30 @@ def coordinated_lines(record: Record) -> list[str]:
             f"    {n}. | {item}"
             for n, item in enumerate(verdict.verification_limits, start=1)
         ] or ["    none"]
+        lines.append(_binding_line(record, verdict))
     return lines
+
+
+def _binding_line(record: Record, verdict: Verdict) -> str:
+    if verdict.binding is not None:
+        return (
+            f"  verdict binding: {verdict.binding} (verified when read: the digest "
+            "of this verdict with this launch's id and the output its completion "
+            "records)"
+        )
+    section = record.coordinated
+    done = None if section is None else section.completion
+    if done is not None and done.stdout_bytes > MAX_REPORT_BYTES:
+        return (
+            f"  verdict binding: NOT RECORDED (a record of version {record.version}, "
+            "written before a verdict was bound to its output): its raw output is "
+            "kept only by digest (R13), so nothing shows that this verdict is the "
+            "one that output gave; it is shown as written"
+        )
+    return (
+        f"  verdict binding: not recorded (a record of version {record.version}); "
+        "its kept raw output, decided again when it is read, gives this verdict"
+    )
 
 
 def run_lines(record: Record) -> list[str]:

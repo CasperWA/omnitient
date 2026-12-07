@@ -52,6 +52,7 @@ from omnitient import coordinate, gitref
 from omnitient.coordinate import ClientInputs, LockEvidence, ProcessEvidence
 from omnitient.dispatch import Descriptor
 from omnitient.errors import refusal
+from omnitient.overview_render import escape_text
 
 # Where a Linux installation keeps managed (policy) settings, which the client
 # applies whatever its options say. Checked before every launch.
@@ -74,6 +75,11 @@ NEUTRAL_MARKERS = (
     ".mcp.json",
 )
 VERSION_TIMEOUT_SECONDS = 30
+# How many interpreters deep the programs that start the client are followed
+# (the kernel itself follows a few), and how much of a program's first line is
+# read to find its interpreter.
+INTERPRETER_DEPTH = 4
+_SHEBANG_BYTES = 256
 # How long the adapter waits for the output pipes to close after the process
 # ended, before it ends what is left of its process group, and again after that,
 # before it stops reading a pipe that a process outside the group still holds.
@@ -278,20 +284,152 @@ def _policy() -> tuple[tuple[str, ...], tuple[str, ...]]:
     return checked, tuple(path for path in checked if os.path.lexists(path))
 
 
+def _first_line(program: Path) -> tuple[str | None, str | None]:
+    """A script's ``#!`` line, ``None`` for a program that is not a script, or why."""
+    try:
+        with program.open("rb") as handle:
+            head = handle.read(_SHEBANG_BYTES)
+    except OSError as exc:
+        return None, f"{program} cannot be read ({exc.strerror})"
+    if not head.startswith(b"#!"):
+        return None, None
+    line, newline, _ = head.partition(b"\n")
+    if not newline:
+        return None, (
+            f"the first line of {program} is longer than {_SHEBANG_BYTES} bytes, so "
+            "the interpreter it names cannot be established"
+        )
+    try:
+        return line.decode("utf-8").rstrip("\r"), None
+    except UnicodeDecodeError:
+        return None, f"the first line of {program} is not UTF-8 text"
+
+
+def _program(named: Path, shown: str, root: Path) -> tuple[tuple[str, str, str], str]:
+    """One program that starts the client: where it is named, its real path, file."""
+    try:
+        real = named.resolve(strict=True)
+        identity = file_identity(real)
+    except (OSError, RuntimeError) as exc:
+        return (shown, "", ""), f"the interpreter {shown} cannot be found ({exc})"
+    entry = (shown, str(real), identity)
+    if not real.is_file() or not os.access(real, os.X_OK):
+        return entry, f"the interpreter {shown} is not an executable file"
+    if _inside(real, root):
+        return entry, f"the interpreter {shown} lies inside the repository under review"
+    if not gitref.trusted_chain(real) or not gitref.trusted_chain(
+        named.absolute().parent
+    ):
+        return entry, (
+            f"the interpreter {shown}, or a directory above it, can be changed by "
+            "someone other than you and root"
+        )
+    return entry, ""
+
+
+def _env_program(argument: str) -> str | None:
+    """The program ``env`` runs for a ``#!`` line's argument, if plainly one."""
+    words = argument[2:].split() if argument.startswith("-S") else [argument]
+    if (
+        len(words) < 1
+        or not words[0]
+        or words[0].startswith("-")
+        or "=" in words[0]
+        or "/" in words[0]
+        or any(c.isspace() for c in words[0])
+    ):
+        return None
+    return words[0]
+
+
+def start_chain(
+    executable: Path, environment: tuple[tuple[str, str], ...], repository: Path
+) -> tuple[tuple[tuple[str, str, str], ...], tuple[str, ...]]:
+    """The programs that start the client, and why they cannot be established.
+
+    The client program's file is identified elsewhere (:func:`file_identity`);
+    these are the interpreters its ``#!`` line names, and theirs in turn, each by
+    where it is named (for ``env``, the program found on the client's own
+    ``PATH``), its real path and its file's identity. A link retargeted, or a
+    program replaced, is another entry. A program that is not a script ends the
+    chain: what the system's loader and the client load once they run is not
+    observed (docs/review-coordinate-contract.md section 12).
+    """
+    root = repository.resolve()
+    path_value = dict(environment).get("PATH", "")
+    found: list[tuple[str, str, str]] = []
+    problems: list[str] = []
+    current = executable
+    for _ in range(INTERPRETER_DEPTH):
+        line, problem = _first_line(current)
+        if problem is not None:
+            problems.append(problem)
+            break
+        if line is None:
+            return tuple(found), tuple(problems)
+        words = line[2:].strip(" \t").split(None, 1)
+        named = words[0] if words else ""
+        argument = words[1].strip(" \t") if len(words) > 1 else ""
+        if not named.startswith("/"):
+            problems.append(
+                f"{current} names an interpreter that is not an absolute path "
+                f"({escape_text(named)[:200]})"
+            )
+            break
+        entry, problem = _program(Path(named), named, root)
+        found.append(entry)
+        if problem:
+            problems.append(problem)
+            break
+        real = Path(entry[1])
+        if real.name != "env":
+            current = real
+            continue
+        program = _env_program(argument)
+        located = None
+        if program is not None:
+            for directory in path_value.split(os.pathsep):
+                candidate = Path(directory) / program
+                if directory and candidate.is_file() and os.access(candidate, os.X_OK):
+                    located = candidate
+                    break
+        if located is None:
+            problems.append(
+                f"{current} starts its interpreter through env "
+                f"({escape_text(argument)[:200]}), and which program env would run on "
+                "the client's PATH cannot be established"
+            )
+            break
+        entry, problem = _program(located, str(located), root)
+        found.append(entry)
+        if problem:
+            problems.append(problem)
+            break
+        current = Path(entry[1])
+    else:
+        problems.append(
+            f"the programs that start the client are nested deeper than "
+            f"{INTERPRETER_DEPTH} interpreters"
+        )
+    return tuple(found), tuple(problems)
+
+
 def client_inputs(executable: Path, repository: Path) -> ClientInputs:
     """The client's file, version, environment, working directory and policy, now.
 
     The version is asked of the program with the derived environment, in a new
     neutral directory; when the working directory would not be neutral, or the
-    environment cannot be derived, the program is not run at all.
+    environment or the programs that start the client cannot be established, the
+    program is not run at all.
     """
     checked, present = _policy()
     environment, dropped, env_problems = derive_environment(repository)
     parent, workdir_problem = neutral_parent(repository)
     identity = file_identity(executable)
+    chain, chain_problems = start_chain(executable, environment, repository)
     version: str | None = None
     problem: str | None = None
-    if workdir_problem is not None or env_problems:
+    if workdir_problem is not None or env_problems or chain_problems:
         problem = "it was not asked, because its inputs are not bounded (below)"
     else:
         try:
@@ -316,6 +454,8 @@ def client_inputs(executable: Path, repository: Path) -> ClientInputs:
         env_problems,
         str(parent),
         workdir_problem,
+        chain,
+        chain_problems,
     )
 
 
@@ -343,6 +483,13 @@ def _version(
 # --- the launch lock ---------------------------------------------------------------
 
 
+_NOT_REGULAR = (
+    "the launch lock is not a regular file (a FIFO, a device, a link or a "
+    "directory at its place, as restored or replaced data can hold): nothing was "
+    "written or started"
+)
+
+
 def _lock_identity(fd: int) -> str:
     info = os.fstat(fd)
     return f"device {info.st_dev} inode {info.st_ino}"
@@ -357,11 +504,15 @@ def acquire_lock(launch_dir: Path) -> tuple[int, str]:
     is held already means another adapter has this launch: nothing is started.
     """
     try:
+        # Never blocks: a FIFO, a device or a directory at its place is opened
+        # without waiting (or not at all) and refused below.
         fd = os.open(
             launch_dir / LOCK_FILE,
-            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
             0o600,
         )
+    except IsADirectoryError as exc:
+        raise refusal("coordinate.launch_unwritable", _NOT_REGULAR) from exc
     except OSError as exc:
         raise refusal(
             "coordinate.launch_unwritable",
@@ -369,9 +520,8 @@ def acquire_lock(launch_dir: Path) -> tuple[int, str]:
         ) from exc
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise refusal(
-                "coordinate.launch_unwritable", "the launch lock is not a file"
-            )
+            raise refusal("coordinate.launch_unwritable", _NOT_REGULAR)
+        os.set_blocking(fd, True)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError as exc:
         os.close(fd)
@@ -410,22 +560,36 @@ def probe_lock(
 ) -> Iterator[LockEvidence]:
     """What the launch lock establishes now, held for the duration when free.
 
-    Never creates the file. Free means this probe took the lock, so no process
-    held it: not the adapter, not the client, not a descendant that kept the
-    inherited descriptor. With ``process`` (the client's recorded process id) it
-    also says whether a process of the client's process group still exists.
+    Never creates the file, and never blocks: it is opened without waiting, so a
+    FIFO restored at its place cannot hold the ledger's lock (which the caller
+    has) indefinitely, and only a regular file is evidence. Free means this probe
+    took the lock, so no process held it: not the adapter, not the client, not a
+    descendant that kept the inherited descriptor. With ``process`` (the
+    client's recorded process id) it also says whether a process of the client's
+    process group still exists.
     """
     if launch_dir is None:
         yield LockEvidence(None, False, "the run records no launch directory")
         return
     try:
-        fd = os.open(launch_dir / LOCK_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(
+            launch_dir / LOCK_FILE,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+        )
     except OSError as exc:
         yield LockEvidence(
             None, False, f"the launch lock cannot be opened: {exc.strerror}"
         )
         return
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            yield LockEvidence(
+                None,
+                False,
+                "the launch lock is not a regular file (a FIFO, a device or a "
+                "directory at its place: restored or replaced data)",
+            )
+            return
         identity = _lock_identity(fd)
         running = group_running(process)
         try:
@@ -469,8 +633,33 @@ def _prespawn(
     inputs: ClientInputs,
     repository: Path,
 ) -> list[str]:
-    """The checks made immediately before the start, against what was confirmed."""
-    problems = coordinate.route_problems(descriptor)
+    """The checks made immediately before the start, against what was confirmed.
+
+    What the owner confirmed, established again from the file system here: the
+    descriptor's route, the packet's digest, the client program's file, the
+    programs that start it (:func:`start_chain`, against the confirmed client
+    environment), the environment derived for it and the managed policy. What
+    happens between these checks and the start, and what the client loads once
+    it runs, is not observed here (docs/review-coordinate-contract.md section 12).
+    """
+    problems: list[str] = []
+    _, policy = _policy()
+    if policy:
+        problems.append(
+            "managed (policy) settings are present now ("
+            + ", ".join(escape_text(p) for p in policy)
+            + "), which the client would load whatever its options say: "
+            "eligibility must be re-established for the changed policy"
+        )
+    chain, chain_problems = start_chain(executable, inputs.environment, repository)
+    if chain != inputs.start_chain or chain_problems:
+        now = "; ".join(f"{named} -> {real}" for named, real, _ in chain) or "none"
+        problems.append(
+            "the interpreter that starts the client is not the one confirmed (now: "
+            f"{escape_text(now)[:300]})"
+            + (": " + "; ".join(chain_problems) if chain_problems else "")
+        )
+    problems += coordinate.route_problems(descriptor)
     if (
         hashlib.sha256(packet).hexdigest() != descriptor.packet_sha256
         or len(packet) != descriptor.packet_bytes
@@ -565,11 +754,14 @@ def _capture(
 ) -> ProcessEvidence:
     """Deliver, read and await the process in one loop, each wait bounded.
 
-    At the time bound the group is asked to end, and then ended; after the leader
-    has ended, what is left of the group is ended once the pipes stay open beyond
-    the drain bound; and a pipe still held after that (by a process that left the
-    group) is no longer read, so the capture is incomplete and the end is not
-    established. Nothing here waits without a bound.
+    The client has the whole run budget to end, also after it closed its output
+    streams. At the time bound the group is asked to end, and then ended; after
+    the leader has ended, what is left of the group is ended once the pipes stay
+    open beyond the drain bound; and a pipe still held after that (by a process
+    that left the group) is no longer read, so the capture is incomplete and the
+    end is not established. Once the leader has ended and every pipe is closed,
+    the group must be empty too (:func:`_end_group`), or the end is not
+    established either. Nothing here waits without a bound.
     """
     assert process.stdin is not None  # nosec B101
     assert process.stdout is not None  # nosec B101
@@ -613,7 +805,7 @@ def _capture(
             stdin_fd = None
 
     try:
-        while open_reads or stdin_fd is not None:
+        while True:
             now = time.monotonic()
             if not timed_out and now - started >= run_seconds:
                 timed_out = True
@@ -626,6 +818,8 @@ def _capture(
             if leader_ended_at is None and process.poll() is not None:
                 leader_ended_at = now
                 close_stdin()
+            if leader_ended_at is not None and not open_reads and stdin_fd is None:
+                break  # the leader ended and every pipe is closed
             if (
                 leader_ended_at is not None
                 and group_ended_at is None
@@ -641,8 +835,17 @@ def _capture(
                     "after the process and its group had ended, a pipe was still "
                     "held open, by a process that had left the group, beyond the "
                     f"adapter's bound of {drain_seconds:g} seconds"
+                    if leader_ended_at is not None
+                    else "the process had not ended "
+                    f"{drain_seconds:g} seconds after the adapter ended its group at "
+                    "the time bound"
                 )
                 break
+            if not open_reads and stdin_fd is None:
+                # The client closed its streams and still runs: it keeps the run
+                # budget, so it is awaited, not ended.
+                time.sleep(0.05)
+                continue
             for key, _ in selector.select(timeout=0.1):
                 fd = int(key.fd)
                 if fd == stdin_fd:
@@ -677,6 +880,17 @@ def _capture(
             with contextlib.suppress(OSError):
                 stream.close()
     code = _reap(process, pgid, drain_seconds)
+    if capture_complete and code is not None:
+        remains, ended_note = _end_group(pgid, drain_seconds)
+        if remains:
+            capture_complete = False
+            note = (
+                "a process of the client's process group was still running after "
+                "the client ended and after the adapter ended the group, so the end "
+                "of this launch is not established"
+            )
+        else:
+            note = ended_note
     return ProcessEvidence(
         pid=process.pid,
         exit_status=code if code is not None and code >= 0 else None,
@@ -693,6 +907,44 @@ def _capture(
         timed_out=timed_out,
         note=note,
     )
+
+
+def _group_gone(pgid: int, seconds: float) -> bool:
+    """Whether no process of the group remains within ``seconds``."""
+    deadline = time.monotonic() + seconds
+    while group_running(pgid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def _end_group(pgid: int, drain_seconds: float) -> tuple[bool, str | None]:
+    """After the client ended: whether a process of its group may still run.
+
+    A member that closed every pipe and the inherited lock (or never had them)
+    is not seen by the capture; while it runs, the launch has not ended. It is
+    given the drain bound to end by itself, then the group, which is the
+    adapter's own, is ended, and the group must then be empty. ``True`` means a
+    process may remain, so the end is not established; otherwise the note says
+    what was found, if anything.
+    """
+    if not group_running(pgid):
+        return False, None
+    if _group_gone(pgid, drain_seconds):
+        return False, (
+            "a process was still running in the client's process group after the "
+            "client ended; it ended by itself within the adapter's bound, before "
+            "the outcome was decided"
+        )
+    _killpg(pgid, signal.SIGKILL)
+    if _group_gone(pgid, KILL_GRACE_SECONDS):
+        return False, (
+            "a process was still running in the client's process group "
+            f"{drain_seconds:g} seconds after the client ended; the adapter ended it, "
+            "and the group was empty before the outcome was decided"
+        )
+    return True, None
 
 
 def _reap(

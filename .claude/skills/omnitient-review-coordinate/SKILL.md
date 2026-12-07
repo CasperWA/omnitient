@@ -98,6 +98,7 @@ Never run it a second time for the same review, never retry it, and never start 
 - Exit 0: an attributed completion with a valid payload.
 - Exit 3 after the reservation: the run ended inconclusively, failed (also `no client process was started`, a proven end), or stays pending (`NOT ATTRIBUTED`); show it as printed. Exit 3 before it: nothing was written or started; show the reasons.
 - Exit 1 with `its evidence was NOT recorded`, or with the proof that no process was started kept beside the launch: show what was printed and the file in which the adapter kept it, and tell the owner; the run stays pending until step 7 records it from that file.
+- Exit 1 with `the outcome is in the ledger, and its write then reported a failure`, or with `the reservation is in the ledger, and its write then reported a failure`: the run is printed as the ledger holds it, which is what every reconnect reads; show it, and tell the owner that its durability is not confirmed and where the adapter also kept its evidence.
 - Exit 1 with `coordinate.launch_active` or `coordinate.ledger_unwritable`: nothing was started; show it and stop.
 - If this session is interrupted while the command runs, the launch stays pending; never resume or message the client's session to find out whether it ended.
 
@@ -111,10 +112,10 @@ Show the run as `launch` printed it, or as `omnitient review dispatch show --led
 - the requested reviewer and what the client reported, or `not reported`.
 
 Add nothing of your own to the verdict or the findings, and take nothing from the raw output that the structured verdict does not hold.
-A pending run is reconciled only on the owner's choice, with `omnitient review coordinate reconcile --ledger 'LEDGER' --key KEY --run N --session-id 'LAUNCH_ID' --note 'WHAT IS KNOWN' '--protocol=3'`, adding `--evidence 'FILE'` when the adapter kept its completion evidence or its proof that no process was started (step 6).
+A pending run is reconciled only on the owner's choice, with `omnitient review coordinate reconcile --ledger 'LEDGER' --key KEY --run N --session-id 'LAUNCH_ID' --note 'WHAT IS KNOWN' '--protocol=3'`, adding `--evidence 'FILE'` when the adapter kept its completion evidence or its proof that no process was started (step 6). Name only the file the adapter kept, at the path the launch printed (`completion-NN.json` or `not-started-NN.json` in the launch directory); never a copy, a file from another place or one you made: anything else is refused (`coordinate.evidence_unavailable`).
 The command itself establishes the independent evidence: the launch lock, which the adapter and the client process held, must be free, no process of the client's process group may remain, and, without `--evidence`, the run's recorded completion must show that the adapter observed the process's end and captured its output whole.
 A session id and a note are never enough alone, and you never read the client's own session records to find out.
-When the end is uncertain (no completion recorded, because the adapter was lost before or after the start, or a capture a process outside the group kept open), a free lock and an empty group are no evidence either: the run stays pending with its baseline (`coordinate.termination_uncertain`).
+When the end is uncertain (no completion recorded, because the adapter was lost before or after the start, a capture a process outside the group kept open, or a process of the client's group that still ran after the adapter ended the group), a free lock and an empty group are no evidence either: the run stays pending with its baseline (`coordinate.termination_uncertain`).
 Refused (`coordinate.launch_active`, `coordinate.evidence_unavailable` or `coordinate.termination_uncertain`), the run stays pending and blocks a second reviewer; show the refusal and stop, and leave how to go on to the owner.
 
 Any archive of the result is written by you, the coordinator, from the printed output; the reviewer writes nothing.

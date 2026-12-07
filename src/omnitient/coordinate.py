@@ -573,6 +573,7 @@ def build_packet(
     references: Sequence[ReferenceSource] = (),
     reference_problems: Sequence[str] = (),
     collection_problem: str | None = None,
+    preparation_problems: Sequence[str] = (),
     delivery_budget: int = DELIVERY_BUDGET_BYTES,
     context_budget: int = CONTEXT_BUDGET_TOKENS,
 ) -> Packet:
@@ -584,10 +585,12 @@ def build_packet(
     filtered out, cut short or replaced by a path the reviewer would have to
     open. The package handoff and the change evidence are screened for review
     material, and the change evidence also for material whose eligibility is
-    ambiguous. ``collection_problem`` is a budget the change evidence already
-    exceeded while it was read (:func:`omnitient.gitref.change_evidence`).
+    ambiguous. ``collection_problem`` is a budget the change evidence or the
+    required references already exceeded while they were read
+    (:func:`omnitient.gitref.change_evidence`), and ``preparation_problems`` say
+    why the bundle is not what its own sources give now.
     """
-    problems: list[str] = []
+    problems: list[str] = list(preparation_problems)
     coverage: list[PathCoverage] = []
     parts: list[tuple[str, str]] = []
     evidence_parts: list[tuple[str, str]] = []
@@ -1135,6 +1138,12 @@ class ClientInputs:
     # Where the new working directory is made, and why it is not neutral if not.
     workdir_parent: str
     workdir_problem: str | None
+    # The programs that start the client: each interpreter its program's ``#!``
+    # line names (for ``env``, the program found on the client's PATH), as
+    # (where it is named, its real path, its file's identity), and why they
+    # cannot be established. Checked again immediately before the start.
+    start_chain: tuple[tuple[str, str, str], ...] = ()
+    start_problems: tuple[str, ...] = ()
 
     @property
     def environment_sha256(self) -> str:
@@ -1175,6 +1184,11 @@ def client_problems(inputs: ClientInputs, descriptor: Descriptor | None) -> list
     found += [
         f"an unbounded client input source: the environment: {text}"
         for text in inputs.environment_problems
+    ]
+    found += [
+        "the programs that start the client cannot be established as trusted: "
+        + escape_text(text)
+        for text in inputs.start_problems
     ]
     if inputs.workdir_problem is not None:
         found.append(
@@ -1265,6 +1279,40 @@ def client_input_lines(
         (
             f"    client: {escape_text(inputs.executable)}, {version}; its file: "
             f"{inputs.identity}"
+        ),
+        *(
+            [
+                "    the programs that start it (each interpreter its program names):",
+                *(
+                    f"        interpreter: {escape_text(named)} -> "
+                    f"{escape_text(real)}; its file: {identity}"
+                    for named, real, identity in inputs.start_chain
+                ),
+            ]
+            if inputs.start_chain
+            else [
+                (
+                    "    the programs that start it: the client program alone (it "
+                    "is not a script)"
+                )
+            ]
+        ),
+        *(
+            f"        NOT ESTABLISHED: {escape_text(text)}"
+            for text in inputs.start_problems
+        ),
+        (
+            "    checked again immediately before the start, against what is shown "
+            "here: the client program's file, the programs that start it, the "
+            "environment derived for it, the managed (policy) settings, the "
+            "packet's digest and the qualified argument vector; a change of any "
+            "starts nothing"
+        ),
+        (
+            "    not observed: the interval between that check and the start (the "
+            "system starts the programs as they are then), and what the client "
+            "loads or reads once it runs (its own files, libraries and modules, "
+            "and managed settings that appear after the start)"
         ),
         (
             "    stated client-side limits, accepted under decision D3: what the "
@@ -1729,8 +1777,9 @@ def token(
 
     The descriptor (and through it the packet's digest, the comparison and the
     reviewer configuration), the coordinator's inspection of the packet (its
-    vetting record's digest), the client program and its file, the environment
-    it is given, where its working directory is made, the ledger and its
+    vetting record's digest), the client program and its file, the programs that
+    start it, the environment it is given, where its working directory is made,
+    the ledger and its
     directory's identity, the runs of this key, the history of the same review
     under other keys, and the number of the run the launch records.
     """
@@ -1741,6 +1790,7 @@ def token(
         "client_identity": inputs.identity,
         "environment": inputs.environment_sha256,
         "workdir_parent": inputs.workdir_parent,
+        "start_chain": [list(entry) for entry in inputs.start_chain],
         "arguments": sha256_text(_canonical(arguments(inputs.executable, descriptor))),
         "ledger": ledger_path,
         "ledger_identity": ledger_identity,
@@ -2248,6 +2298,10 @@ def decide(descriptor: Descriptor, evidence: ProcessEvidence) -> Decision:
             (name,) = usage
             if isinstance(name, str) and ENGINE_ID.fullmatch(name):
                 reported = name
+    if evidence.capture_complete and evidence.note:
+        # What the adapter found once the client ended (a process left in its
+        # group, say), and how it was resolved before this decision.
+        reasons.append(evidence.note)
     raw = evidence.stdout if len(evidence.stdout) == evidence.stdout_total else b""
     kept = ""
     if kind == "completed":
@@ -2301,6 +2355,12 @@ def decide(descriptor: Descriptor, evidence: ProcessEvidence) -> Decision:
     )
     if result.outcome == "mismatched" or verdict is None:
         verdict = Verdict("inconclusive", (), ())
+    verdict = replace(
+        verdict,
+        binding=dispatch.verdict_binding(
+            descriptor.launch_id, evidence.stdout_sha256, verdict
+        ),
+    )
     return Decision(completion, result, verdict, reported)
 
 
@@ -2340,7 +2400,8 @@ def replay_problems(
             "the kept raw output does not establish the completion this run records"
         )
     if (
-        again.verdict != verdict
+        again.verdict is None
+        or again.verdict.items != verdict.items
         or again.result is None
         or (again.result.outcome != result.outcome)
     ):
@@ -2593,9 +2654,11 @@ def _section(record: Record) -> Coordinated:
     """The coordinated section of a run this version writes, or the fence's refusal.
 
     A run of protocol 2 is not written here, and neither is a coordinated run of
-    record version 5: it was written before a completion recorded whether its
-    capture was complete, so it is read and shown as written, and a run of it
-    that may still be active stays pending.
+    record version 5 or 6: it was written before a completion established that
+    the client's process group had ended (version 5 did not even record whether
+    its capture was complete) and before a verdict was bound to its output, so
+    it is read and shown as written, and a run of it that may still be active
+    stays pending.
     """
     section = record.coordinated
     if section is None:
@@ -2609,10 +2672,11 @@ def _section(record: Record) -> Coordinated:
         raise refusal(
             dispatch.PROTOCOL_FENCED,
             f"run {record.run:02d} is a coordinated run of record version "
-            f"{record.version}, written before a completion recorded whether its "
-            "output was captured whole; it is read and shown as written, and this "
-            "version does not rewrite it. A run of it that may still be active "
-            "stays pending and keeps blocking a second reviewer; nothing was changed",
+            f"{record.version}, written before a completion established that the "
+            "client's process group had ended and before a verdict was bound to "
+            "its output; it is read and shown as written, and this version does "
+            "not rewrite it. A run of it that may still be active stays pending "
+            "and keeps blocking a second reviewer; nothing was changed",
         )
     return section
 

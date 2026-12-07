@@ -12,6 +12,7 @@ import contextlib
 import json
 import os
 import re
+import stat
 import sys
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -19,7 +20,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path
-from typing import Any, Literal, NoReturn, TextIO
+from typing import Any, Literal, NoReturn, TextIO, cast
 
 from omnitient import (
     __version__,
@@ -2814,47 +2815,83 @@ def _reference_source(
     host_roots: Mapping[str, object],
     repository: Path,
     candidate: str,
-) -> coordinate.ReferenceSource:
+    *,
+    room: int,
+    known: Mapping[str, bytes],
+) -> tuple[coordinate.ReferenceSource, int, bool]:
     """A required reference's content at the candidate commit, or why there is none.
 
     The file is located through the host roots the bundle recorded; it is read
     from the candidate commit with Git, never from the working tree, and only
-    when it lies in the repository under review.
+    when it lies in the repository under review. A changed path whose content
+    the change evidence already holds (``known``) is not read again; any other
+    is read only when it fits in ``room``, what is left of the delivery budget.
+    Also returned: the bytes read, and whether it did not fit in ``room``.
     """
     problem = rules.relative_path_problem(reference.path)
     root_dir = host_roots.get(reference.root)
     if problem is not None:
-        return coordinate.ReferenceSource(reference, None, None, f"its path {problem}")
+        return (
+            coordinate.ReferenceSource(reference, None, None, f"its path {problem}"),
+            0,
+            False,
+        )
     if not isinstance(root_dir, str) or not root_dir.startswith("/"):
-        return coordinate.ReferenceSource(
-            reference, None, None, "its root is not mapped in the verified bundle"
+        return (
+            coordinate.ReferenceSource(
+                reference, None, None, "its root is not mapped in the verified bundle"
+            ),
+            0,
+            False,
         )
     repo = repository.resolve()
     located = Path(root_dir).resolve() / reference.path
     if not (repo in located.parents):
-        return coordinate.ReferenceSource(
-            reference,
-            None,
-            None,
-            "it lies outside the repository under review, so its content at the "
-            "candidate cannot be read from the comparison",
+        return (
+            coordinate.ReferenceSource(
+                reference,
+                None,
+                None,
+                "it lies outside the repository under review, so its content at the "
+                "candidate cannot be read from the comparison",
+            ),
+            0,
+            False,
         )
     repo_path = located.relative_to(repo).as_posix()
-    content, problem = gitref.source_at(
-        repo,
-        commit=candidate,
-        path=repo_path,
-        max_bytes=coordinate.DELIVERY_BUDGET_BYTES,
+    if repo_path in known:
+        return (
+            coordinate.ReferenceSource(reference, repo_path, known[repo_path], None),
+            0,
+            False,
+        )
+    content, problem, size = gitref.source_at(
+        repo, commit=candidate, path=repo_path, max_bytes=max(room, 0)
     )
-    return coordinate.ReferenceSource(reference, repo_path, content, problem)
+    too_large = content is None and size is not None and size > room
+    return (
+        coordinate.ReferenceSource(reference, repo_path, content, problem),
+        len(content or b""),
+        too_large,
+    )
 
 
 def _packet_for(
-    prepared: dispatch.Prepared, request_text: str, host_roots: Mapping[str, object]
+    prepared: dispatch.Prepared,
+    request_text: str,
+    host_roots: Mapping[str, object],
+    manifest: Mapping[str, object],
 ) -> coordinate.Packet:
-    """The packet of a verified bundle's comparison, derived from the repository."""
+    """The packet of a verified bundle's comparison, derived from the repository.
+
+    The bundle is checked against what it was prepared from
+    (:func:`_preparation_problems`), and every read is bounded by what is left of
+    one delivery budget: the change evidence first, then each required
+    reference, so their sum is never read beyond it.
+    """
     key = prepared.key
     repository = Path(prepared.repository)
+    budget = coordinate.DELIVERY_BUDGET_BYTES
     evidence = gitref.change_evidence(
         repository,
         basis_commit=prepared.basis_commit,
@@ -2862,15 +2899,36 @@ def _packet_for(
         candidate_commit=key.candidate_commit,
         candidate_tree=key.candidate_tree,
         max_paths=coordinate.MAX_PATHS,
-        budget=coordinate.DELIVERY_BUDGET_BYTES,
+        budget=budget,
     )
     handoff = coordinate.handoff_of(request_text, key.candidate_commit)
     references, reference_problems = coordinate.required_references(handoff)
-    sources = [
-        _reference_source(r, host_roots, repository, key.candidate_commit)
-        for r in references
-    ]
     collection_problem = evidence.over_budget
+    used = sum(len(c.diff) + len(c.source or b"") for c in evidence.changes)
+    known = {c.path: c.source for c in evidence.changes if c.source is not None}
+    sources: list[coordinate.ReferenceSource] = []
+    for reference in references:
+        if collection_problem is not None or evidence.total is None:
+            skipped = (
+                "it was not read: what was read before it already exceeds the "
+                "delivery budget"
+            )
+            sources.append(coordinate.ReferenceSource(reference, None, None, skipped))
+            continue
+        source, read, too_large = _reference_source(
+            reference, host_roots, repository, key.candidate_commit,
+            room=budget - used, known=known,
+        )  # fmt: skip
+        used += read
+        if too_large:
+            collection_problem = (
+                "over the delivery budget: the change evidence and the required "
+                f"references read up to the required context "
+                f"{escape_text(reference.context_id)[:80]} already exceed the budget "
+                f"of {budget} bytes, so the rest was not read; nothing is cut short, "
+                "so no launch is offered"
+            )
+        sources.append(source)
     total = evidence.total
     if total is None:
         collection_problem = (
@@ -2890,18 +2948,111 @@ def _packet_for(
         references=sources,
         reference_problems=reference_problems,
         collection_problem=collection_problem,
-        delivery_budget=coordinate.DELIVERY_BUDGET_BYTES,
+        preparation_problems=_preparation_problems(
+            prepared, handoff, host_roots, manifest
+        ),
+        delivery_budget=budget,
         context_budget=coordinate.CONTEXT_BUDGET_TOKENS,
     )
 
 
+def _preparation_problems(
+    prepared: dispatch.Prepared,
+    handoff: str | None,
+    host_roots: Mapping[str, object],
+    manifest: Mapping[str, object],
+) -> list[str]:
+    """Why the bundle is not what its own sources give now, if it is not.
+
+    A bundle that verifies against its manifest can still be restored from an
+    older copy or edited consistently, manifest included. So what it says is
+    derived again from where it came from: the basis, from the base and the
+    candidate in the repository (an exact basis is the base; a merge base is the
+    one merge base of the two), and the package's review-stage handoff, rendered
+    again from the package file the manifest names, at the revision the bundle
+    names, with the host roots it recorded. A changed or dropped required
+    reference, a substituted basis, or a package, context or approval changed
+    since the preparation gives another result, and withholds the launch.
+    """
+    key = prepared.key
+    found: list[str] = []
+    try:
+        again = gitref.resolve(
+            Path(prepared.repository), key.base_commit, key.candidate_commit,
+            cast(review.Basis, prepared.basis),
+        )  # fmt: skip
+    except OmnitientError as exc:
+        found.append(
+            "the comparison cannot be resolved again from the repository: "
+            + "; ".join(d.message for d in exc.diagnostics)
+        )
+    else:
+        if (again.basis_commit, again.basis_tree, again.candidate_tree) != (
+            prepared.basis_commit,
+            prepared.basis_tree,
+            key.candidate_tree,
+        ):
+            found.append(
+                f"restored or edited preparation: the bundle names the basis "
+                f"{prepared.basis_commit} (tree {prepared.basis_tree}), and its base "
+                f"and candidate give the {prepared.basis} basis {again.basis_commit} "
+                f"(tree {again.basis_tree}) in the repository now; prepare again"
+            )
+    package_file = manifest.get("package_file")
+    if not isinstance(package_file, str) or not package_file.startswith("/"):
+        found.append("the bundle does not name the package file it was prepared from")
+        return found
+    try:
+        loaded = load_package(Path(package_file))
+        mapping = build_host_mapping(
+            [f"{name}={path}" for name, path in sorted(host_roots.items())]
+        )
+    except (OmnitientError, OSError, ValueError) as exc:
+        why = (
+            "; ".join(d.message for d in exc.diagnostics)
+            if isinstance(exc, OmnitientError)
+            else str(exc)
+        )
+        found.append(
+            "the package file and the roots the bundle was prepared from cannot be "
+            f"read again ({escape_text(why)[:300]}), so its handoff cannot be "
+            "established"
+        )
+        return found
+    pkg = loaded.package
+    revision = content_digest(pkg)
+    if revision != key.package_revision:
+        found.append(
+            f"the package file now has the revision {revision}, not the revision "
+            f"{key.package_revision} the bundle was prepared from; prepare again"
+        )
+        return found
+    rendered = render.render_format(
+        render.build_handoff(
+            review.independent_view(pkg),
+            resolve_context(pkg, mapping),
+            review.REVIEW_STAGE,
+        ),
+        "md",
+    ).decode("utf-8")
+    if handoff != rendered.rstrip("\n") + "\n":
+        found.append(
+            "restored or edited preparation: the bundle's package handoff is not the "
+            "review-stage handoff the package renders now (from the package file it "
+            "names, at its revision, with the roots it recorded), so a required "
+            "reference, an embedded context or another approved part may have been "
+            "dropped or changed; prepare again"
+        )
+    return found
+
+
 def _bundle_for_packet(
     bundle: Path,
-) -> tuple[dispatch.Prepared, str, Mapping[str, object]]:
-    """A verified bundle's identity, its request text and the host roots it recorded."""
+) -> tuple[dispatch.Prepared, str, Mapping[str, object], Mapping[str, object]]:
+    """A verified bundle's identity, its request text, its host roots and manifest."""
     prepared, _, request_text, manifest = _verified_bundle_read(bundle)
     roots = manifest.get("host_roots")
-    return prepared, request_text, roots if isinstance(roots, dict) else {}
+    return prepared, request_text, roots if isinstance(roots, dict) else {}, manifest
 
 
 def _outside(path: Path, repository: Path, what: str) -> Path:
@@ -3040,7 +3191,7 @@ def _frozen(launch_arg: Path, client_arg: Path | None) -> _Frozen:
     launch = launch_arg.resolve()
     descriptor, coordinator, packet, problems = _frozen_files(launch)
     problems += coordinate.route_problems(descriptor)
-    prepared, request_text, host_roots = _bundle_for_packet(
+    prepared, request_text, host_roots, manifest = _bundle_for_packet(
         Path(coordinator.source_bundle)
     )
     key = coordinate.key_of(descriptor)
@@ -3078,7 +3229,7 @@ def _frozen(launch_arg: Path, client_arg: Path | None) -> _Frozen:
         )
     again: coordinate.Packet | None = None
     try:
-        again = _packet_for(prepared, request_text, host_roots)
+        again = _packet_for(prepared, request_text, host_roots, manifest)
     except OmnitientError as exc:
         problems.append(
             "the packet cannot be derived again from the repository: "
@@ -3129,9 +3280,9 @@ def _frozen(launch_arg: Path, client_arg: Path | None) -> _Frozen:
 
 def cmd_coordinate_freeze(args: argparse.Namespace) -> int:
     _check_coordinated_protocol(args)
-    prepared, request_text, host_roots = _bundle_for_packet(args.bundle)
+    prepared, request_text, host_roots, manifest = _bundle_for_packet(args.bundle)
     repository = Path(prepared.repository)
-    packet = _packet_for(prepared, request_text, host_roots)
+    packet = _packet_for(prepared, request_text, host_roots, manifest)
     client = headless.resolve_client(args.client, repository)
     inputs = headless.client_inputs(client, repository)
     problems = list(packet.problems) + coordinate.client_problems(inputs, None)
@@ -3491,6 +3642,7 @@ def _launch_locked(
     key = frozen.prepared.key
     path = _dispatch_ledger(args.ledger, frozen.prepared)
     first_use = ledger.identity(path) == ledger.ABSENT
+    unconfirmed: str | None = None
     try:
         with ledger.locked(path, create=True) as held:
             here = held.identity()
@@ -3552,7 +3704,15 @@ def _launch_locked(
                 launch_lock=lock_identity,
                 vetting=vetting.record(),
             )
-            held.create(record)
+            try:
+                held.create(record)
+            except OSError as exc:
+                if not _holds(held, record):
+                    raise
+                # The reservation became visible and its write then failed (a
+                # directory that was not synced, say): it exists, and no process
+                # does, which is proven, so it does not stay pending.
+                unconfirmed = _failure_text(exc)
     except OSError as exc:
         # The reservation could not be written; no process exists.
         raise refusal(
@@ -3560,6 +3720,22 @@ def _launch_locked(
             f"the reservation could not be written to the ledger ({exc}); nothing "
             "was started",
         ) from exc
+    if unconfirmed is not None:
+        _err(
+            "omnitient review coordinate: the reservation is in the ledger, and its "
+            f"write then reported a failure ({escape_text(unconfirmed)}); the launch "
+            "does not go on with a ledger that may not keep what it records, so no "
+            "client process is started"
+        )
+        code = _record_not_started(
+            path,
+            here,
+            key.key_id,
+            record,
+            "the reservation's write reported a failure after the reservation "
+            f"became visible ({unconfirmed}), so the launch did not go on",
+        )
+        return EXIT_REFUSED if code == EXIT_NOT_READY else code
     _out("omnitient review coordinate: launch reserved before the process is started")
     _out(f"dispatch key: {record.key_id}")
     _out(f"run: {record.run}")
@@ -3586,8 +3762,9 @@ def _launch_locked(
                     )
         except _WRITE_FAILURES as exc:
             notes.append(
-                f"the start of the process was not recorded ({_failure_text(exc)}); "
-                "the run stays reserved as launching"
+                "the ledger reported a failure when the start of the process was "
+                f"recorded ({_failure_text(exc)}); the record shown below is what "
+                "the ledger holds"
             )
 
     try:
@@ -3607,8 +3784,13 @@ def _launch_locked(
     try:
         after = _record_completion(path, here, key.key_id, record, decision)
     except _WRITE_FAILURES as exc:
-        return _evidence_not_recorded(
-            frozen.launch, record, descriptor, evidence, decision, exc
+        visible = _recorded_anyway(path, here, key.key_id, record, decision)
+        if visible is None:
+            return _evidence_not_recorded(
+                frozen.launch, record, descriptor, evidence, decision, exc
+            )
+        return _recorded_unconfirmed(
+            frozen.launch, path, record, descriptor, evidence, exc
         )
     # What every later 'show' prints: the record as the ledger holds it.
     shown, _ = ledger.read_run(path, key.key_id, record.run)
@@ -3616,6 +3798,85 @@ def _launch_locked(
     _show_coordinated(shown)
     matched = after.result is not None and after.result.outcome == "matched"
     return EXIT_OK if after.state == "returned" and matched else EXIT_NOT_READY
+
+
+def _holds(held: ledger.Ledger, record: dispatch.Record) -> bool:
+    """Whether the locked ledger holds exactly this record (read back)."""
+    try:
+        found = held.run(record.key_id, record.run)
+    except _WRITE_FAILURES:
+        return False
+    return dispatch.dumps_record(found) == dispatch.dumps_record(record)
+
+
+def _recorded_anyway(
+    path: Path,
+    here: str,
+    key_id: str,
+    record: dispatch.Record,
+    decision: coordinate.Decision,
+) -> dispatch.Record | None:
+    """The run as the ledger holds it, if it holds this decision despite a failure.
+
+    A final write can fail after its rename made the record visible (a directory
+    that was not synced, say): every reconnect then reads the outcome, so the
+    launch reports it as the ledger holds it, never as pending.
+    """
+    try:
+        with ledger.locked(path) as held:
+            found = held.run(key_id, record.run)
+            if held.identity() != here:
+                return None
+    except _WRITE_FAILURES:
+        return None
+    section = found.coordinated
+    if section is None or section.completion != decision.completion:
+        return None
+    return found
+
+
+def _recorded_unconfirmed(
+    launch: Path,
+    path: Path,
+    record: dispatch.Record,
+    descriptor: dispatch.Descriptor,
+    evidence: coordinate.ProcessEvidence,
+    exc: BaseException,
+) -> int:
+    """The outcome is in the ledger, and its write reported a failure afterwards."""
+    _err(
+        "omnitient review coordinate: the outcome is in the ledger, and its write "
+        "then reported a failure, so its durability is not confirmed; it is shown "
+        "as the ledger holds it, as every reconnect reads it"
+    )
+    _shown([f"    {_failure_text(exc)}"])
+    try:
+        kept = headless.preserve_evidence(
+            launch,
+            key_id=record.key_id,
+            run=record.run,
+            descriptor=descriptor,
+            evidence=evidence,
+        )
+    except OSError as error:
+        _shown(
+            [f"    the evidence could not be kept beside the launch as well ({error})"]
+        )
+    else:
+        _shown(
+            [
+                (
+                    f"    the completion evidence is also kept in {kept}: should the "
+                    "record not survive, 'omnitient review coordinate reconcile "
+                    "--evidence' with that file records it again; delivered to the "
+                    "record as it is, it changes nothing"
+                )
+            ]
+        )
+    shown, _ = ledger.read_run(path, record.key_id, record.run)
+    _out(f"omnitient review coordinate: run {shown.run:02d} is now {shown.state}")
+    _show_coordinated(shown)
+    return EXIT_REFUSED
 
 
 def _vetting_again(frozen: _Frozen) -> coordinate.VettingFile:
@@ -3792,17 +4053,86 @@ def _evidence_not_recorded(
     return EXIT_REFUSED
 
 
+def _preserved_evidence(
+    record: dispatch.Record, section: dispatch.Coordinated, given: Path
+) -> bytes:
+    """The evidence file this run's adapter kept beside its launch, and only that.
+
+    Preserved evidence settles a pending run, so where it comes from matters: it
+    must be the file of this run's name in the launch directory the run records,
+    whose launch lock is still the file the launch held (not a directory
+    restored or copied elsewhere), created there by the adapter as a regular
+    file of the current user that no one else can write or read (a link, a copy
+    from another place or a file others could have written is no evidence of
+    this launch). What this cannot establish is that a process running as the
+    same user did not write it: that would need an authority the local account
+    does not have (docs/review-coordinate-contract.md section 12).
+    """
+
+    def unavailable(why: str) -> OmnitientError:
+        return refusal(
+            "coordinate.evidence_unavailable",
+            f"{escape_text(str(given))[:300]} is not evidence that this run's adapter "
+            f"kept: {why}. Only the file it created beside the launch, private to "
+            "you, is taken; nothing was changed",
+        )
+
+    if not record.bundle:
+        raise unavailable("the run records no launch directory")
+    launch = Path(record.bundle)
+    names = (
+        coordinate.evidence_file_name(record.run),
+        coordinate.not_started_file_name(record.run),
+    )
+    try:
+        here = given.absolute().parent.resolve(strict=True)
+        expected = launch.resolve(strict=True)
+        lock = os.lstat(launch / headless.LOCK_FILE)
+    except (OSError, RuntimeError) as exc:
+        raise unavailable(f"its place cannot be examined ({exc})") from exc
+    if here != expected or given.name not in names:
+        raise unavailable(
+            f"it is not {' or '.join(names)} in the run's launch directory {launch}"
+        )
+    if f"device {lock.st_dev} inode {lock.st_ino}" != section.launch_lock:
+        raise unavailable(
+            "the launch directory's lock is not the file the launch held, so the "
+            "directory was restored or replaced"
+        )
+    try:
+        fd = os.open(
+            launch / given.name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+        )
+    except OSError as exc:
+        raise unavailable(f"it cannot be opened as a file ({exc.strerror})") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise unavailable("it is not a regular file")
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            raise unavailable(
+                "it is not a file of yours that only you can read and write, as the "
+                "adapter creates it"
+            )
+        if info.st_size > coordinate.MAX_EVIDENCE_BYTES:
+            raise unavailable("it is larger than preserved evidence can be")
+        with os.fdopen(os.dup(fd), "rb") as handle:
+            return handle.read(coordinate.MAX_EVIDENCE_BYTES + 1)
+    finally:
+        os.close(fd)
+
+
 def cmd_coordinate_reconcile(args: argparse.Namespace) -> int:
     _check_coordinated_protocol(args)
+    unconfirmed: str | None = None
     with ledger.locked(_ledger_path(args)) as held:
         before = _run_of(held, args.key, args.run)
         section = coordinate.section_of(before)  # the protocol fence
         decision = None
         never_started: str | None = None
         if args.evidence is not None:
-            raw = _read_launch_file(
-                args.evidence.parent, args.evidence.name, coordinate.MAX_EVIDENCE_BYTES
-            )
+            raw = _preserved_evidence(before, section, args.evidence)
             if coordinate.preserved_schema(raw) == coordinate.NOT_STARTED_SCHEMA:
                 never_started = coordinate.parse_not_started(raw, before)
             else:
@@ -3844,9 +4174,22 @@ def cmd_coordinate_reconcile(args: argparse.Namespace) -> int:
                     lock=lock,
                 )
             if after != before:
-                held.replace(before, after)
+                try:
+                    held.replace(before, after)
+                except OSError as exc:
+                    if not _holds(held, after):
+                        raise
+                    unconfirmed = _failure_text(exc)
+    if unconfirmed is not None:
+        _err(
+            "omnitient review coordinate: the run is recorded in the ledger, and the "
+            f"write then reported a failure ({escape_text(unconfirmed)}), so its "
+            "durability is not confirmed; it is shown as the ledger holds it"
+        )
     _out(f"omnitient review coordinate: run {after.run:02d} is now {after.state}")
     _show_coordinated(after)
+    if unconfirmed is not None:
+        return EXIT_REFUSED
     if after.state in dispatch.ACTIVE:
         return EXIT_NOT_READY
     _out(

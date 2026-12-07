@@ -954,7 +954,9 @@ def change_evidence(
     commits must still have the trees the comparison was resolved to. A path the
     credential exclusions name (:func:`omnitient.rules.forbidden_reason`), at
     either end and also when it is deleted, is listed with the reason and nothing
-    of it is read. Every read is bounded as it happens: the listing, each diff and
+    of it is read, also below a path that is a file at one end and a directory at
+    the other: each diff is asked for its own path alone (:func:`_exactly`).
+    Every read is bounded as it happens: the listing, each diff and
     each content stop at what is left of ``budget`` (the delivery budget), so no
     comparison is held in memory beyond it before the budget is reported.
     """
@@ -1019,14 +1021,21 @@ def change_evidence(
         left = budget - used
         code, diff, err, exceeded = git.run_bounded(
             max(left, 0),
-            "--literal-pathspecs", "diff-tree", "-p", "-r", *_DIFF_FORM,
-            basis_commit, candidate_commit, "--", path,
+            "diff-tree", "-p", "-r", *_DIFF_FORM,
+            basis_commit, candidate_commit, "--", *_exactly(path),
         )  # fmt: skip
         if exceeded:
             return Evidence(changes, len(entries), _over_budget(budget, path))
         if code != 0 or err.strip():
             raise _evidence_failed(
                 _text(err).strip() or f"Git did not give the diff of {path!r}"
+            )
+        if len(_DIFF_HEADER.findall(diff)) != 1:
+            # Defensive: the pathspecs name exactly one path, so this is never
+            # another path's diff; nothing of it is kept or shown.
+            raise _evidence_failed(
+                f"Git gave a diff for {_escaped_path(path)} that is not of that "
+                "path alone"
             )
         used += len(diff)
         source: bytes | None = None
@@ -1042,6 +1051,22 @@ def change_evidence(
             )
         )
     return Evidence(changes, len(entries), None)
+
+
+_DIFF_HEADER = re.compile(rb"^diff --git ", re.MULTILINE)
+
+
+def _exactly(path: str) -> tuple[str, str]:
+    """The pathspecs of exactly one path of the listing, and nothing below it.
+
+    A path is also a directory prefix: at a file-to-directory or a
+    directory-to-file change, the pathspec ``conf`` matches ``conf/.env`` as
+    well, so the diff of ``conf`` would carry the patch of a path the credential
+    exclusions name, added or deleted, before its own entry is rejected. The
+    second pathspec excludes everything below the path, and both are literal,
+    so a name with glob characters is only itself.
+    """
+    return f":(literal){path}", f":(literal,exclude){path}/"
 
 
 def _over_budget(budget: int, path: str) -> str:
@@ -1076,16 +1101,22 @@ def _blob(git: _Git, blob: str, path: str, room: int) -> tuple[int, bytes | None
 
 def source_at(
     repo: Path, *, commit: str, path: str, max_bytes: int
-) -> tuple[bytes | None, str | None]:
-    """The content of one file at ``commit``, or why it cannot be given.
+) -> tuple[bytes | None, str | None, int | None]:
+    """The content of one file at ``commit``, or why it cannot be given; its size.
 
     For a required context the package gives by reference: a file or a link of
     the commit's tree at exactly ``path`` (a literal path, never a pattern), at
-    most ``max_bytes`` long. A path the credential exclusions name is never read.
+    most ``max_bytes`` long; a larger one is not read, and its size (known before
+    anything is read) says so. A path the credential exclusions name is never
+    read.
     """
     excluded = rules.forbidden_reason(path)
     if excluded is not None:
-        return None, f"a credential path ({excluded}), which is never read or sent"
+        return (
+            None,
+            f"a credential path ({excluded}), which is never read or sent",
+            None,
+        )
     try:
         root = repo.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
@@ -1103,14 +1134,15 @@ def source_at(
     entries = [e for e in out.split(b"\0") if e]
     match = _TREE_ENTRY.fullmatch(entries[0]) if len(entries) == 1 else None
     if match is None or os.fsdecode(match.group(4)) != path:
-        return None, "it is not a file of the candidate commit at that path"
+        return None, "it is not a file of the candidate commit at that path", None
     mode, kind, blob = (g.decode("ascii") for g in match.groups()[:3])
     if kind != "blob" or mode not in _SOURCE_MODES:
-        return None, f"it is not a file at the candidate (mode {mode})"
+        return None, f"it is not a file at the candidate (mode {mode})", None
     size, content = _blob(git, blob, path, max_bytes)
     if content is None:
-        return None, (
+        too_large = (
             f"its content at the candidate is {size} bytes, more than can be "
             "delivered whole"
         )
-    return content, None
+        return None, too_large, size
+    return content, None, size
