@@ -1587,7 +1587,7 @@ class TestAmbiguousRecoveryAndDuplicatePrevention:
         assert client.launches() == []
 
     def test_a_held_launch_lock_blocks_a_second_adapter_and_reconciliation(
-        self, coordinator: Coordinator, client: Client,
+        self, coordinator: Coordinator, client: Client, cli: Run, bundle: Bundle,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:  # fmt: skip
         assert coordinator.freeze()[0] == 0
@@ -1618,14 +1618,42 @@ class TestAmbiguousRecoveryAndDuplicatePrevention:
             assert bytes_of(coordinator.ledger) == before
         finally:
             os.close(fd)
-        # A lock file replaced at the same path is no evidence of this launch.
+        # A lock file replaced at the same path is no evidence of this launch. The
+        # other file is made while the original still exists, so it cannot get the
+        # original's inode: removing the original first and then creating a file
+        # lets a file system such as ext4 give the new file the freed inode, and
+        # with it the identity the run recorded (the same-identity case is the
+        # interruption above, which stays pending as an uncertain end).
         lock = coordinator.launch_dir / headless.LOCK_FILE
-        lock.unlink()
-        lock.write_text("")
+        recorded = coordinator.record().coordinated
+        assert recorded is not None
+        original = os.lstat(lock)
+        assert (
+            recorded.launch_lock == f"device {original.st_dev} inode {original.st_ino}"
+        )
+        other = lock.with_name(f"{headless.LOCK_FILE}.other")
+        other.write_text("")
+        replacement = os.lstat(other)
+        assert (replacement.st_dev, replacement.st_ino) != (
+            original.st_dev,
+            original.st_ino,
+        )
+        other.replace(lock)  # atomic: the path never lacks a lock file
         code, _, err = self.reconcile_on_lock(coordinator)
         assert code == 1
         assert "coordinate.evidence_unavailable" in err
+        assert f"device {replacement.st_dev} inode {replacement.st_ino}" in err
+        assert recorded.launch_lock in err
         assert bytes_of(coordinator.ledger) == before
+        record = coordinator.record()
+        assert record.state == "launching"
+        assert record.observation is None
+        assert record.baseline is not None  # the original baseline is kept
+        assert record.coordinated is not None
+        assert record.coordinated.process is None  # termination stays unproven
+        assert record.coordinated.completion is None
+        self.assert_blocked(coordinator, cli, bundle)
+        assert client.launches() == []
 
     def test_a_process_group_that_still_runs_keeps_the_run_pending(self) -> None:
         descriptor = _descriptor_only()

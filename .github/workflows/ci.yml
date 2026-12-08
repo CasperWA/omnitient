@@ -112,6 +112,8 @@ jobs:
     env:
       PYTHON_VERSION: ${{ matrix.python-version }}
       CI_JOB_KEY: ${{ matrix.python-version }}
+      # Coloured pytest output in the Actions log; local runs keep pytest's default.
+      PYTEST_ADDOPTS: --color=yes
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7

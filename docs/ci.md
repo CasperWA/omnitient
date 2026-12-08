@@ -20,6 +20,17 @@ Python 3.15 is an ordinary lane; it is not allowed to fail.
 Jobs time out after 30 minutes (checks) and 20 minutes (tests).
 Each lane asks `actions/setup-python` for its minor version, which resolves to the newest patch release in the runner's tool cache or, failing that, the latest stable one it can download, and then checks that the interpreter it got is that minor version, a standard (GIL) build, and the one running inside the job's own virtual environment.
 
+The `Tests` job sets `PYTEST_ADDOPTS=--color=yes`, so both pytest hooks colour their output in the Actions log.
+pre-commit writes a hook's captured output as it was produced, and without a terminal pytest would not colour it.
+Local runs keep pytest's default.
+
+## Tests that need the repository's history
+
+`actions/checkout` fetches only the tested commit (`fetch-depth: 1`).
+The tests in `tests/test_dispatch.py` that load an earlier writer's code from a named commit (`git show` or `git archive`) therefore skip in CI with "`<commit>` is not in this checkout's history".
+In run [48105443759](https://github.com/CasperWA/omnitient/actions/runs/48105443759) each lane skipped 32 such tests, for 10 historical commits; an earlier run skipped 29, and why the count rose was not determined.
+They run in a clone with full history, and CI does not cover them.
+
 ## Manual runs
 
 A maintainer can run the same checks on demand against `main`.
