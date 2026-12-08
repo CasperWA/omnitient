@@ -38,6 +38,8 @@ from omnitient import coordinate, dispatch, gitref, headless, ledger
 from omnitient.cli import main
 from omnitient.errors import OmnitientError
 from omnitient.model import ContextRef, WorkPackage
+from omnitient.serialize import content_digest, dumps
+from omnitient.store import load_package
 from test_dispatch import (
     Bundle,
     FixtureDispatcher,
@@ -96,6 +98,16 @@ if args == ["--version"]:
             stderr=subprocess.DEVNULL,
         )
         (here / "version-child").write_text(str(kept.pid))
+    # The synchronization point of a change made while the launch waits for the
+    # probe: the probe itself renames, then records that it did, before it
+    # answers. The launch asks the version only after its earlier checks and
+    # the confirmation, so the change falls between them and the reservation.
+    for action in conf.get("version_actions", []):
+        if action[0] == "rename":
+            os.rename(action[1], action[2])
+    if conf.get("version_actions"):
+        with (here / "version-acted").open("a") as acted:
+            acted.write(str(len(conf["version_actions"])) + "\n")
     print(conf.get("version", "2.1.335") + " (Claude Code)")
     sys.exit(0)
 limit = conf.get("read_limit")
@@ -3094,8 +3106,6 @@ class TestEligibilityCompletenessAndCompatibility:
         """
         from omnitient import render, review
         from omnitient.context import build_host_mapping, resolve_context
-        from omnitient.serialize import content_digest, dumps
-        from omnitient.store import load_package
 
         package = Path(json.loads(
             (bundle_dir / "handoff-review.meta.json").read_text()
@@ -4172,6 +4182,133 @@ class TestEligibilityAtTheStart:
             assert needed in out, needed
 
 
+class TestReadinessAtTheReservation:
+    """Case 5: readiness and the required inputs, observed last before reserving.
+
+    The fixture client changes the package file or a required input while it
+    answers the launch's version probe: after the launch's earlier readiness
+    check and the owner's single confirmation, before the reservation. The
+    probe performs the change itself and records that it did before answering,
+    so the order is fixed by the probe, not by a sleep.
+    """
+
+    @staticmethod
+    def confirmed(coordinator: Coordinator, client: Client) -> int:
+        """Freeze, vet and preview with readiness intact; the probes so far."""
+        code, out, err = coordinator.freeze()
+        assert code == 0, out + err
+        code, out, err = coordinator.preview()
+        assert code == 0, out + err
+        assert coordinator.token  # the earlier checks offer the one confirmation
+        return len(asked(client))
+
+    @staticmethod
+    def during_probe(client: Client, *renames: tuple[Path, Path]) -> None:
+        client.set(version_actions=[["rename", str(a), str(b)] for a, b in renames])
+
+    @staticmethod
+    def acted(client: Client) -> list[str]:
+        marker = client.directory / "version-acted"
+        return marker.read_text().splitlines() if marker.exists() else []
+
+    def assert_refused(
+        self, coordinator: Coordinator, client: Client, probes: int, code: int,
+        printed: str, *reasons: str,
+    ) -> None:  # fmt: skip
+        assert code == 3, printed
+        # The expected version probe ran once, after the confirmation, and made
+        # its change; no reviewer process was started and nothing was reserved.
+        assert len(asked(client)) == probes + 1
+        assert self.acted(client) == ["1"]
+        assert client.launches() == []
+        assert records(coordinator.ledger) == []
+        assert "observed immediately before the reservation" in printed
+        assert "nothing was reserved or started" in printed
+        assert "prepare again and confirm the new preparation" in printed
+        for reason in reasons:
+            assert reason in printed, reason
+
+    def test_an_approval_withdrawn_during_the_version_probe_refuses_the_launch(
+        self, coordinator: Coordinator, client: Client, preparer: Prepare
+    ) -> None:
+        probes = self.confirmed(coordinator, client)
+        pkg = load_package(preparer.pkg_file).package
+        withdrawn = replace(
+            pkg, approvals=tuple(a for a in pkg.approvals if a.stage != "review")
+        )
+        assert content_digest(withdrawn) == content_digest(pkg)  # same revision
+        staged = preparer.pkg_file.with_name("withdrawn.json")
+        staged.write_bytes(dumps(withdrawn))
+        self.during_probe(client, (staged, preparer.pkg_file))
+        code, out, err = coordinator.launch()
+        self.assert_refused(
+            coordinator, client, probes, code, out + err,
+            "the package is not ready for review now", "approval.missing",
+        )  # fmt: skip
+        now = load_package(preparer.pkg_file).package
+        assert all(a.stage != "review" for a in now.approvals)  # it was withdrawn
+
+    @pytest.mark.parametrize(
+        ("how", "blocker"),
+        [("changed", "context.digest_mismatch"), ("removed", "context.missing")],
+    )
+    def test_a_required_input_changed_during_the_version_probe_refuses_the_launch(
+        self, coordinator: Coordinator, client: Client, preparer: Prepare,
+        tmp_path: Path, how: str, blocker: str,
+    ) -> None:  # fmt: skip
+        probes = self.confirmed(coordinator, client)
+        package_bytes = preparer.pkg_file.read_bytes()
+        spec = preparer.context / "docs" / "spec.md"
+        staged = spec.with_name("spec.staged")
+        if how == "changed":
+            staged.write_text(spec.read_text() + "changed while the probe ran\n")
+            self.during_probe(client, (staged, spec))
+        else:
+            self.during_probe(client, (spec, tmp_path / "spec.removed"))
+        code, out, err = coordinator.launch()
+        self.assert_refused(
+            coordinator, client, probes, code, out + err,
+            "the package is not ready for review now", blocker, "docs/spec.md",
+        )  # fmt: skip
+        assert preparer.pkg_file.read_bytes() == package_bytes  # not edited
+
+    def test_a_revision_changed_during_the_version_probe_refuses_the_launch(
+        self, coordinator: Coordinator, client: Client, preparer: Prepare
+    ) -> None:
+        probes = self.confirmed(coordinator, client)
+        pkg = load_package(preparer.pkg_file).package
+        edited = replace(pkg, objective=pkg.objective + " Edited during the probe.")
+        assert content_digest(edited) != content_digest(pkg)
+        staged = preparer.pkg_file.with_name("edited.json")
+        staged.write_bytes(dumps(edited))
+        self.during_probe(client, (staged, preparer.pkg_file))
+        code, out, err = coordinator.launch()
+        self.assert_refused(
+            coordinator, client, probes, code, out + err,
+            f"the package file now has the revision {content_digest(edited)}",
+            f"not the revision {content_digest(pkg)}",
+        )  # fmt: skip
+
+    def test_unchanged_readiness_reserves_once_and_starts_one_reviewer(
+        self, coordinator: Coordinator, client: Client, preparer: Prepare
+    ) -> None:
+        """The positive fixture: rewritten with the same bytes, nothing changed."""
+        probes = self.confirmed(coordinator, client)
+        spec = preparer.context / "docs" / "spec.md"
+        same_package = preparer.pkg_file.with_name("same.json")
+        same_package.write_bytes(preparer.pkg_file.read_bytes())
+        same_spec = spec.with_name("spec.same")
+        same_spec.write_bytes(spec.read_bytes())
+        self.during_probe(client, (same_package, preparer.pkg_file), (same_spec, spec))
+        code, out, err = coordinator.launch()
+        assert code == 0, out + err
+        assert self.acted(client) == ["2"]  # both rewritten during the probe
+        assert len(asked(client)) == probes + 1
+        assert len(client.launches()) == 1  # one reviewer process
+        assert len(records(coordinator.ledger)) == 1  # one reservation
+        assert coordinator.record().state == "returned"
+
+
 class TestPacketAndVerdictIntegrity:
     """Cases 2 and 5: what the packet holds, and what a record may show.
 
@@ -4540,12 +4677,39 @@ class TestTheContractAndTheSkill:
             "the baseline is of the checkout the descriptor names",
             "**The freeze runs the program it is given before its version is known.**",
             "that changes who authorizes the client, so it is the owner's decision",
-            "**Readiness is checked before the locks.**",
+            "**Readiness is observed last, before the reservation.**",
             "TestTheQualifiedInterpreterIsTheOneUsed",
             "TestPreservedEvidenceRoundTrips",
             "TestOneFrozenLaunchInTwoLedgers",
             "TestRestoredSlotsAndBaselines",
             "TestTypeChangesAndLinkedReferences",
+        ):
+            assert needed in contract, needed
+
+    def test_the_contract_states_the_last_readiness_observation_and_its_boundary(
+        self,
+    ) -> None:
+        contract = (self.ROOT / "docs" / "review-coordinate-contract.md").read_text()
+        action = contract[contract.index("## 2.") : contract.index("## 3.")]
+        order = [
+            "checks the token and the whole ledger",
+            "asks the confirmed client its version",
+            "reads the coordinator's determination once more",
+            "observes the checkout",
+            "observes the package and its required inputs once more, last",
+            "records the reservation",
+        ]
+        places = [action.index(step) for step in order]
+        assert places == sorted(places)  # the launch order, as the launch runs
+        assert "**Readiness is checked before the locks.**" not in contract
+        for needed in (
+            "**Readiness is observed last.**",
+            "a second hash of the frozen packet does not establish these facts",
+            "it writes no record and starts no reviewer",
+            "needs a new preparation, freeze and confirmation",
+            "The ledger's lock serializes the ledger's writers",
+            "it cannot prevent an external writer from changing one of them",
+            "TestReadinessAtTheReservation",
         ):
             assert needed in contract, needed
 

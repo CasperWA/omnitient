@@ -3010,6 +3010,27 @@ def _preparation_problems(
                 f"and candidate give the {prepared.basis} basis {again.basis_commit} "
                 f"(tree {again.basis_tree}) in the repository now; prepare again"
             )
+    return found + _package_problems(key, handoff, host_roots, manifest)
+
+
+def _package_problems(
+    key: dispatch.RunKey,
+    handoff: str | None,
+    host_roots: Mapping[str, object],
+    manifest: Mapping[str, object],
+) -> list[str]:
+    """Why the package and its required inputs are not what was prepared, now.
+
+    The package file the manifest names is read again, its revision compared
+    with the one the bundle (and the descriptor) names, its context resolved
+    again from the host roots it recorded, its review-stage readiness evaluated
+    as 'review prepare' evaluates it, and its review-stage handoff rendered and
+    compared with the confirmed one. Each read is of the sources as they are
+    now: a withdrawn approval, a changed or vanished required input, another
+    revision, or a file that cannot be read gives a reason, and nothing here
+    trusts an earlier result.
+    """
+    found: list[str] = []
     package_file = manifest.get("package_file")
     if not isinstance(package_file, str) or not package_file.startswith("/"):
         found.append("the bundle does not name the package file it was prepared from")
@@ -3149,6 +3170,12 @@ class _Frozen:
     # The coordinator's inspection of the packet, as read now, or why it cannot be.
     vetting: coordinate.VettingFile | None = None
     vetting_unreadable: str | None = None
+    # What the package was confirmed as: the bundle's review-stage handoff, and
+    # the host roots and manifest it was prepared with, from which the launch
+    # observes the package and its required inputs again before the reservation.
+    handoff: str | None = None
+    host_roots: Mapping[str, object] | None = None
+    manifest: Mapping[str, object] | None = None
 
     @property
     def vetting_sha256(self) -> str:
@@ -3315,6 +3342,8 @@ def _frozen(
     return _Frozen(
         launch, descriptor, coordinator, packet, keyed, again, client, inputs,
         problems, vetting, unreadable,
+        coordinate.handoff_of(request_text, prepared.key.candidate_commit),
+        host_roots, manifest,
     )  # fmt: skip
 
 
@@ -3748,6 +3777,24 @@ def _launch_locked(
                 )
             vetting = _vetting_again(frozen)
             baseline = _observe_checkout(frozen.prepared)
+            # The last observation before the reservation, after the version
+            # probe and every other slow step: the package and its required
+            # inputs, read again from their sources (docs/review-coordinate-
+            # contract.md section 6.1). The ledger's lock orders this against
+            # other ledger writers only; a file can still change after it.
+            changed = _package_problems(
+                key, frozen.handoff, frozen.host_roots or {}, frozen.manifest or {}
+            )
+            if changed:
+                _err(
+                    "omnitient review coordinate: no launch: the package or its "
+                    "required inputs are not what the owner confirmed, as observed "
+                    "immediately before the reservation; nothing was reserved or "
+                    "started. Updated inputs need a new preparation: prepare again "
+                    "and confirm the new preparation"
+                )
+                _shown(f"    {reason}" for reason in changed)
+                return EXIT_NOT_READY
             record = coordinate.reserve(
                 descriptor=descriptor,
                 source_bundle=frozen.coordinator.source_bundle,
