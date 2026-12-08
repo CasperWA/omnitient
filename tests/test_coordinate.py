@@ -21,10 +21,12 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import signal
 import stat
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 from collections.abc import Callable
@@ -125,7 +127,13 @@ entry = {
     "stdin_bytes": len(data),
     "cwd": os.getcwd(),
     "cwd_entries": sorted(os.listdir(".")),
-    "env": sorted(os.environ),
+    # The launcher that started this stand-in may add the loader path the runner's
+    # Python needs; the adapter did not pass it, so it is not recorded. Any other
+    # value of that variable is the adapter's and stays visible.
+    "env": sorted(
+        name for name in os.environ
+        if not (name == "LD_LIBRARY_PATH" and os.environ[name] == "{loader}")
+    ),
     "pid": os.getpid(),
     "pgid": os.getpgid(0),
     "sid": os.getsid(0),
@@ -261,6 +269,65 @@ def bundle(preparer: Prepare, tmp_path: Path) -> Bundle:
     )
 
 
+class _Launcher:
+    """The trusted program the fixture client names as its interpreter."""
+
+    path = ""
+    loader = ""
+
+
+_LAUNCHER = _Launcher()
+
+
+def _python() -> str:
+    """The interpreter a fixture client names: a launcher of the runner's Python."""
+    return _LAUNCHER.path
+
+
+def _loader_directory() -> str:
+    """Where this interpreter's shared libpython lies, or "" if it has none."""
+    if not sysconfig.get_config_var("Py_ENABLE_SHARED"):
+        return ""
+    library = sysconfig.get_config_var("LDLIBRARY") or ""
+    for directory in (
+        sysconfig.get_config_var("LIBDIR"),
+        Path(sys.base_prefix) / "lib",
+    ):
+        if directory and library and (Path(directory) / library).exists():
+            return str(directory)
+    return ""
+
+
+@pytest.fixture(scope="session", autouse=True)
+def trusted_python(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A private ``#!/bin/sh`` launcher that runs this run's own Python.
+
+    The adapter starts the client with only HOME, LANG and PATH, and its checks
+    refuse an interpreter, or a directory above it, that others can change. The
+    runner's Python (a hosted runner's tool cache is world-writable) is not one
+    of those, so the stand-in client names this launcher instead: a file in a
+    directory only this user can change, whose own interpreter is ``/bin/sh``.
+    It runs the runner's Python by its real path, so each matrix lane tests its
+    own version, and it supplies the library directory a shared build needs,
+    which the adapter's environment does not carry (the fixture leaves that one
+    value out of what it records). What the launcher starts is past what the
+    chain observes (docs/review-coordinate-contract.md section 12).
+    """
+    directory = tmp_path_factory.mktemp("python")
+    launcher = directory / "python"
+    loader = _loader_directory()
+    # env removes what a shell adds to the environment it passes on, so the
+    # program gets what the adapter passed, plus the loader path when needed.
+    words = ["/usr/bin/env", "-u", "PWD", "-u", "OLDPWD", "-u", "SHLVL", "-u", "_"]
+    if loader:
+        words.append(f"LD_LIBRARY_PATH={loader}")
+    words.append(os.path.realpath(sys.executable))
+    launcher.write_text("#!/bin/sh\nexec " + shlex.join(words) + ' "$@"\n')
+    launcher.chmod(0o700)
+    _LAUNCHER.path, _LAUNCHER.loader = str(launcher), loader
+    return launcher
+
+
 @pytest.fixture(autouse=True)
 def managed_policy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     """The managed policy root of every test is a temporary directory."""
@@ -276,11 +343,13 @@ class Client:
         directory.mkdir(mode=0o700)
         self.directory = directory
         self.program = directory / "claude"
-        # The interpreter by its real path: the virtual environment's own link
-        # may lie in a directory others can change (as a PATH entry would), and
-        # the programs that start the client must not.
+        # A launcher the tests own, not the runner's interpreter: the programs that
+        # start the client must not be changeable by others, and a hosted runner's
+        # tool cache is (its interpreter files are world-writable).
         self.program.write_text(
-            FIXTURE.replace("{python}", interpreter or os.path.realpath(sys.executable))
+            FIXTURE.replace("{python}", interpreter or _python()).replace(
+                "{loader}", _LAUNCHER.loader
+            )
         )
         self.program.chmod(0o700)
         self.set()
@@ -4018,7 +4087,7 @@ class TestEligibilityAtTheStart:
         bin_dir = tmp_path / "interpreter-bin"
         bin_dir.mkdir(mode=0o700)
         link = bin_dir / "python3"
-        link.symlink_to(sys.executable)
+        link.symlink_to(_python())
         other_dir = tmp_path / "other-bin"
         other_dir.mkdir(mode=0o700)
         other = other_dir / "python3"
@@ -4147,7 +4216,7 @@ class TestEligibilityAtTheStart:
         assert "interpreter" in (again.version_problem or "")
         assert asked(client) == []
         link.unlink()
-        link.symlink_to(sys.executable)
+        link.symlink_to(_python())
         assert headless.asked_version(confirmed, checkout_tree.path).version == (
             coordinate.QUALIFIED_VERSION
         )
@@ -4717,10 +4786,6 @@ class TestTheContractAndTheSkill:
 # --- the corrections after the review of the structured protocol (f35accb) ------
 
 
-def _python() -> str:
-    return os.path.realpath(sys.executable)
-
-
 class TestTheQualifiedInterpreterIsTheOneUsed:
     """Cases 1 and 5: the interpreter qualified is the interpreter that runs.
 
@@ -4827,6 +4892,68 @@ class TestTheQualifiedInterpreterIsTheOneUsed:
         assert code == 0, out + err
         assert len(client.launches()) == 1
         assert coordinator.record().state == "returned"
+
+    def test_the_launcher_starts_this_runs_python_from_an_empty_environment(
+        self,
+    ) -> None:
+        """The stand-in's interpreter is the lane's own version, started as the
+        adapter starts a client: with nothing of the runner's environment."""
+        done = subprocess.run(
+            [_python(), "-c", "import sys; print(sys.version)"],
+            env={}, capture_output=True, text=True, check=False,
+        )  # fmt: skip
+        assert done.returncode == 0, done.stderr
+        assert done.stdout.strip() == sys.version
+
+    @pytest.mark.parametrize("how", ["the interpreter's file", "a directory above it"])
+    def test_an_interpreter_others_can_change_is_withheld(
+        self, cli: Run, bundle: Bundle, tmp_path: Path, how: str
+    ) -> None:
+        """The refusal a hosted runner's tool-cache interpreter met stays in force."""
+        loose = tmp_path / "loose-bin"
+        loose.mkdir(mode=0o700)
+        interpreter = loose / "python"
+        interpreter.write_bytes(Path(_python()).read_bytes())
+        interpreter.chmod(0o777 if how == "the interpreter's file" else 0o700)
+        if how == "a directory above it":
+            loose.chmod(0o770)
+        client = Client(tmp_path / "client-u", interpreter=str(interpreter))
+        coordinator = Coordinator(
+            cli, bundle.directory, tmp_path / "ledger", client, tmp_path
+        )
+        code, out, err = coordinator.freeze()
+        assert code == 3, out + err
+        assert "the programs that start the client cannot be established" in out
+        assert (
+            f"the interpreter {interpreter}, or a directory above it, can be changed "
+            "by someone other than you and root"
+        ) in out
+        assert asked(client) == []  # the version was not asked
+        assert client.launches() == []
+        assert not coordinator.launch_dir.exists()  # nothing was frozen
+
+    def test_a_path_entry_others_can_change_is_left_out_and_is_no_blocker(
+        self, coordinator: Coordinator, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A PATH entry that is not trusted is not given to the client; it does not
+        withhold a launch whose interpreter and client are trusted."""
+        loose = tmp_path / "loose-path"
+        loose.mkdir(mode=0o700)
+        loose.chmod(0o770)
+        monkeypatch.setenv("PATH", f"{loose}{os.pathsep}{os.environ['PATH']}")
+        code, out, err = coordinator.freeze()
+        assert code == 0, out + err
+        assert (
+            f"not given to the client: the PATH entry {loose}: can be changed by "
+            "someone other than you and root"
+        ) in out
+        given = re.search(r"^\s+PATH=(.*)$", out, re.MULTILINE)
+        assert given is not None
+        assert str(loose) not in given.group(1).split(os.pathsep)
+        assert coordinator.preview()[0] == 0
+        code, out, err = coordinator.launch()
+        assert code == 0, out + err
+        assert len(coordinator.client.launches()) == 1
 
     @pytest.mark.parametrize("mode", ["flood", "stall", "hold", "linger"])
     def test_the_version_probe_is_bounded_and_leaves_no_process(

@@ -68,6 +68,10 @@ The packaging test builds a wheel with `--no-build-isolation --no-index`, instal
 It needs `flit_core`, which the `dev` extra installs.
 The render tests parse every handoff with `markdown-it-py` (a CommonMark parser, installed by the `dev` extra) to check that author text cannot change the document's structure; it is a test dependency only.
 Tests that could block, such as opening a FIFO, run the command in a child process with a timeout, so a regression fails the test instead of hanging the run.
+The coordinated-review tests run the adapter's real checks, which refuse an interpreter, or a directory above it, that others can change.
+The tool-cache Python of a GitHub-hosted runner is world-writable, so the fixture client names a private launcher instead: a `#!/bin/sh` file in pytest's own temporary directory that runs the lane's own Python by its real path.
+It also supplies the library directory of a shared Python build, which the adapter's environment (`HOME`, `LANG` and `PATH`) does not carry.
+No check is relaxed; `tests/test_coordinate.py` asserts that an interpreter, or a directory above it, that others can change is still withheld.
 
 CI runs the full suite and the installed-wheel test on Python 3.12, 3.13, 3.14 and 3.15 as `actions/setup-python` provides them; each run's log records the exact versions (run 39587221044: 3.12.15, 3.13.16, 3.14.8 and 3.15.0).
 Before CI, the same checks passed locally on 3.12.15 (the development environment), 3.13.16, 3.14.4 from the Linux distribution and 3.15.0.
