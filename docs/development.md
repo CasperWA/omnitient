@@ -68,6 +68,10 @@ The packaging test builds a wheel with `--no-build-isolation --no-index`, instal
 It needs `flit_core`, which the `dev` extra installs.
 The render tests parse every handoff with `markdown-it-py` (a CommonMark parser, installed by the `dev` extra) to check that author text cannot change the document's structure; it is a test dependency only.
 Tests that could block, such as opening a FIFO, run the command in a child process with a timeout, so a regression fails the test instead of hanging the run.
+The coordinated-review tests run the adapter's real checks, which refuse an interpreter, or a directory above it, that others can change.
+The tool-cache Python of a GitHub-hosted runner is world-writable, so the fixture client names a private launcher instead: a `#!/bin/sh` file in pytest's own temporary directory that runs the lane's own Python by its real path.
+It also supplies the library directory of a shared Python build, which the adapter's environment (`HOME`, `LANG` and `PATH`) does not carry.
+No check is relaxed; `tests/test_coordinate.py` asserts that an interpreter, or a directory above it, that others can change is still withheld.
 
 CI runs the full suite and the installed-wheel test on Python 3.12, 3.13, 3.14 and 3.15 as `actions/setup-python` provides them; each run's log records the exact versions (run 39587221044: 3.12.15, 3.13.16, 3.14.8 and 3.15.0).
 Before CI, the same checks passed locally on 3.12.15 (the development environment), 3.13.16, 3.14.4 from the Linux distribution and 3.15.0.
@@ -120,10 +124,16 @@ That is specific to this example: a handoff generated from other packages embeds
 | `src/omnitient/delivery.py` | Delivery records (O3): requests, replay and conflict, status and summaries, the withdrawal reserve, with no I/O. |
 | `src/omnitient/start.py` | Wording of the start preview and the change check, with no I/O. |
 | `src/omnitient/review.py` | Wording of the review preparation: the comparison, the two tracks' instructions and the request file, with no I/O ([review-handoff-contract.md](review-handoff-contract.md)). |
-| `src/omnitient/gitref.py` | The only module that starts another program: read-only Git questions that resolve the review comparison once, and that observe a checkout for the commit mode of `start`. |
+| `src/omnitient/dispatch.py` | The dispatch record of one regular review: the key, the states, the one-run decision (also across keys), the check of a returned report, the coordinator's snapshot comparison, the recovery listing and the preview wording, with no I/O and no reviewer launching ([review-dispatch-contract.md](review-dispatch-contract.md)). |
+| `src/omnitient/coordinate.py` | The coordinated review protocol: the self-contained packet and its coverage, the coordinator's inspection plan and the check of its recorded determination, the launch descriptor, the version 1 payload, the attribution of a process's completion and the adjudication of its payload, and when a pending run may be reconciled, with no I/O ([review-coordinate-contract.md](review-coordinate-contract.md)). |
+| `src/omnitient/headless.py` | The execution adapter of the coordinated protocol: it establishes the client program, its environment and a neutral working directory from trusted local inputs, holds the launch lock, starts the one headless client process in its own process group with the qualified configuration, delivers the frozen packet and captures its output and its end within bounds. |
+| `src/omnitient/ledger.py` | The private, locked ledger directory that holds the dispatch records, written crash-safely (a temporary file, then its final name). |
+| `src/omnitient/gitref.py` | With the adapter, the only module that starts another program: read-only Git questions that resolve the review comparison once, that observe a checkout for the commit mode of `start`, and that take the coordinator's snapshots of a checkout around a review dispatch, and that read the change evidence of a coordinated review packet (refused where `git status` could start a configured helper, and never complete on a warning). |
 | `src/omnitient/cli.py` | All terminal and file I/O. |
 | `src/omnitient/data/` | Packaged JSON Schemas: v1 (`work-package.schema.json`) and v2 (`work-package.v2.schema.json`). |
 | `.claude/skills/omnitient-start/` | The project skill that wraps `omnitient start` ([start-contract.md](start-contract.md)). |
+| `.claude/skills/omnitient-review-dispatch/` | The project skill that dispatches one regular review ([review-dispatch-contract.md](review-dispatch-contract.md)). |
+| `.claude/skills/omnitient-review-coordinate/` | The project skill that obtains one regular review through the coordinated protocol ([review-coordinate-contract.md](review-coordinate-contract.md)). |
 | `tests/` | One test module per area. |
 | `examples/` | A worked work package and its handoff. |
 

@@ -157,6 +157,8 @@ Evidence summaries and approval and recommendation notes are left out of both; t
 A package that is not ready for review, a ref that does not resolve or is ambiguous, an untrusted Git (its program, directory and every directory above must be the owner's or root's and not group- or other-writable) or too old Git (2.32 is the minimum), or an ambiguous comparison gets a diagnostic and no instruction.
 Nothing is launched, fetched or changed in Git.
 See [docs/review-handoff-contract.md](docs/review-handoff-contract.md).
+Dispatching one regular review from a Claude Code session, with a durable record that prevents a second reviewer, is the project skill `/omnitient-review-dispatch`, specified in [docs/review-dispatch-contract.md](docs/review-dispatch-contract.md).
+The opt-in coordinated review protocol (dispatch protocol 3) freezes a complete inline review packet and a launch descriptor before the owner confirms, has the coordinator inspect the frozen packet in full and records that determination against its SHA-256, runs one headless reviewer through omnitient's own adapter, and records an attributed completion and a strict structured verdict; it is the project skill `/omnitient-review-coordinate`, specified in [docs/review-coordinate-contract.md](docs/review-coordinate-contract.md).
 
 ```bash
 omnitient review prepare --root repo=$HOME/src/my-repo --repo $HOME/src/my-repo --base origin/main --candidate my-branch --track regular --out /tmp/review-1 -- work/my-package
@@ -210,6 +212,8 @@ The report is built completely before it is written, but a delivery failure can 
 - [docs/o2-overview-contract.md](docs/o2-overview-contract.md): the O2 contract for `omnitient overview`: discovery rules, output schema, completeness and limits.
 - [docs/start-contract.md](docs/start-contract.md): `omnitient start` and the `/omnitient-start` project skill.
 - [docs/review-handoff-contract.md](docs/review-handoff-contract.md): `omnitient review prepare`, the comparison it pins and the two review tracks.
+- [docs/review-dispatch-contract.md](docs/review-dispatch-contract.md): the `/omnitient-review-dispatch` project skill, the dispatch record and ledger, and the specifications for the VS Code view and quota-aware scheduling.
+- [docs/review-coordinate-contract.md](docs/review-coordinate-contract.md): the coordinated review protocol (`omnitient review coordinate`) and the `/omnitient-review-coordinate` project skill: the frozen packet and descriptor, the headless adapter, attribution and the version 1 payload.
 - [docs/development.md](docs/development.md): environment, checks, tests and conventions.
 - [docs/ci.md](docs/ci.md): the CI workflow, runner selection and the steps for making the repository public.
 - [docs/github-handoff.md](docs/github-handoff.md): the state of the GitHub repository, its templates and labels, and the independent review handoff.

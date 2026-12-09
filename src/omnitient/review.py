@@ -111,11 +111,16 @@ class Comparison:
 
     @property
     def object_format(self) -> str:
-        return "sha256" if len(self.candidate) == 64 else "sha1"
+        return object_format_of(self.candidate)
 
     @property
     def head_is_candidate(self) -> bool:
         return self.head == self.candidate
+
+
+def object_format_of(object_id: str) -> str:
+    """The object format a full object id of that length belongs to."""
+    return "sha256" if len(object_id) == 64 else "sha1"
 
 
 def literal(text: str) -> str:
@@ -374,13 +379,26 @@ def codex_instruction(pkg: WorkPackage, digest: str, comparison: Comparison) -> 
     return text
 
 
+def end_marker_for(candidate: str) -> str:
+    """The last line of a complete request file, from the candidate commit id."""
+    return f"End of review request {candidate[:12]}."
+
+
 def end_marker(comparison: Comparison) -> str:
     """The last line of a complete request file."""
-    return f"End of review request {comparison.candidate[:12]}."
+    return end_marker_for(comparison.candidate)
 
 
 def regular_instruction(request_file: Path, comparison: Comparison) -> str:
-    """The short instruction for a fresh read-only session, naming the file.
+    """The short instruction for a fresh read-only session, naming the file."""
+    return regular_instruction_for(request_file, comparison.candidate)
+
+
+def regular_instruction_for(request_file: Path, candidate: str) -> str:
+    """:func:`regular_instruction` from the candidate commit id alone.
+
+    The dispatch record (docs/review-dispatch-contract.md) rebuilds the
+    instruction from a verified bundle, which holds the id and not a comparison.
 
     The file is written before the manifest, and a file can stop anywhere if the
     preparation is interrupted, so the reader applies the reader rule of
@@ -393,7 +411,7 @@ def regular_instruction(request_file: Path, comparison: Comparison) -> str:
         "independent read-only review: do not edit, commit or push anything. First "
         "verify the bundle as the file's first paragraph says: "
         f"{MANIFEST_FILE} beside it must list the file with its SHA-256, and the "
-        f'last line must be "{end_marker(comparison)}". Stop and report if either '
+        f'last line must be "{end_marker_for(candidate)}". Stop and report if either '
         "check fails or cannot be made."
     )
 
@@ -411,6 +429,132 @@ def _checkout_section(comparison: Comparison) -> list[str]:
     return lines
 
 
+# The generated comparison header of a regular request: section A, which
+# ``regular_document`` writes at fixed lines before any package content. Each
+# line is made by one function below, which ``regular_document`` writes with and
+# :func:`header_disagreements` reads with, so the two cannot drift apart.
+SECTION_A = "## A. What to review"
+_TITLE = "# Independent review request: "
+_SECTION_A_AT = 6  # the index of SECTION_A among the request's lines
+_APPROVAL_PREFIX = "- Review approval at this revision: "
+_BASE_PREFIX = "- Base as given: "
+_CANDIDATE_PREFIX = "- Candidate as given: "
+_AFTER_HEADER = "Review exactly the change from the basis commit to the candidate"
+
+
+def package_line(package_id: str) -> str:
+    return f"- Package: {code_span(package_id)}"
+
+
+def revision_line(digest: str) -> str:
+    return (
+        f"- Package revision (content digest, not a Git identity): {code_span(digest)}"
+    )
+
+
+def repository_line(repository: str) -> str:
+    """The line of a regular request that names its repository, escaped."""
+    return f"- Repository: {code_span(escape_text(repository))} (escaped)"
+
+
+def resolved_suffix(commit_id: str) -> str:
+    return f", resolved once to commit {code_span(commit_id)}"
+
+
+def tree_line(tree: str) -> str:
+    return f"- Candidate tree: {code_span(tree)}"
+
+
+def basis_line(basis: str, basis_commit: str, basis_tree: str) -> str:
+    basis_text = (
+        "merge base of the base and the candidate"
+        if basis == "merge-base"
+        else "the base commit itself"
+    )
+    return (
+        f"- Comparison basis: {basis}, {basis_text}: commit "
+        f"{code_span(basis_commit)}, tree {code_span(basis_tree)}"
+    )
+
+
+def object_format_line(object_format: str) -> str:
+    return f"- Object format: {object_format}"
+
+
+@dataclass(frozen=True)
+class HeaderFacts:
+    """What a regular request's generated comparison header must state."""
+
+    package_revision: str
+    repository: str
+    base_commit: str
+    candidate_commit: str
+    candidate_tree: str
+    basis: str
+    basis_commit: str
+    basis_tree: str
+
+
+_PACKAGE_LINE = re.compile(r"- Package: `([^`\n]+)`")
+
+
+def header_package(text: str) -> str | None:
+    """The package id that a regular request's generated header names, or ``None``
+    when the request does not have the generated header at its fixed lines."""
+    lines = text.split("\n")
+    if len(lines) <= _SECTION_A_AT + 12 or not lines[0].startswith(_TITLE):
+        return None
+    if (
+        lines[_SECTION_A_AT] != SECTION_A
+        or lines[_SECTION_A_AT + 1]
+        or lines[_SECTION_A_AT + 11]
+        or not lines[_SECTION_A_AT + 12].startswith(_AFTER_HEADER)
+    ):
+        return None
+    match = _PACKAGE_LINE.fullmatch(lines[_SECTION_A_AT + 2])
+    if match is None or lines[0] != _TITLE + match.group(1):
+        return None
+    return match.group(1)
+
+
+def header_disagreements(text: str, facts: HeaderFacts) -> list[str]:
+    """The facts that the generated comparison header of ``text`` does not state.
+
+    Only the header is read, line by line at the fixed positions where
+    ``regular_document`` writes it, before any package content: a line of the
+    same form further down (quoted in the package handoff of section D) is never
+    read, so it cannot stand in for the header or resolve a disagreement. The
+    caller first establishes that the header is there (:func:`header_package`).
+    """
+    lines = text.split("\n")
+    at = _SECTION_A_AT
+    wrong: list[str] = []
+    if lines[at + 3] != revision_line(facts.package_revision):
+        wrong.append("package revision")
+    if not lines[at + 4].startswith(_APPROVAL_PREFIX):
+        wrong.append("review approval")
+    if lines[at + 5] != repository_line(facts.repository):
+        wrong.append("repository")
+    base, candidate = lines[at + 6], lines[at + 7]
+    if not (
+        base.startswith(_BASE_PREFIX)
+        and base.endswith(resolved_suffix(facts.base_commit))
+    ):
+        wrong.append("base commit")
+    if not (
+        candidate.startswith(_CANDIDATE_PREFIX)
+        and candidate.endswith(resolved_suffix(facts.candidate_commit))
+    ):
+        wrong.append("candidate commit")
+    if lines[at + 8] != tree_line(facts.candidate_tree):
+        wrong.append("candidate tree")
+    if lines[at + 9] != basis_line(facts.basis, facts.basis_commit, facts.basis_tree):
+        wrong.append("comparison basis")
+    if lines[at + 10] != object_format_line(object_format_of(facts.candidate_commit)):
+        wrong.append("object format")
+    return wrong
+
+
 def regular_document(
     handoff_markdown: str,
     pkg: WorkPackage,
@@ -421,18 +565,15 @@ def regular_document(
 
     ``handoff_markdown`` is the renderer's review-stage handoff for the
     independent view of ``pkg``. It is included whole, after the renderer-owned
-    sections that identify the comparison.
+    sections that identify the comparison. Section A, the comparison header, is
+    written by the line functions above at fixed lines, which is where
+    :func:`header_disagreements` reads it.
     """
     c = comparison
     git_prefix = reader_git(c)
     approvals = review_approvals(pkg, digest)
-    basis_text = (
-        "merge base of the base and the candidate"
-        if c.basis == "merge-base"
-        else "the base commit itself"
-    )
     out = [
-        f"# Independent review request: {pkg.package_id}",
+        _TITLE + pkg.package_id,
         "",
         (
             "**This is a request for one independent, read-only review. Preparing it "
@@ -456,32 +597,24 @@ def regular_document(
             "is intact."
         ),
         "",
-        "## A. What to review",
+        SECTION_A,
         "",
-        f"- Package: {code_span(pkg.package_id)}",
-        f"- Package revision (content digest, not a Git identity): {code_span(digest)}",
+        package_line(pkg.package_id),
+        revision_line(digest),
+        _APPROVAL_PREFIX + (", ".join(code_span(a) for a in approvals) or "none"),
+        repository_line(str(c.repo)),
+        _BASE_PREFIX + code_span(escape_text(c.base_ref)) + resolved_suffix(c.base),
         (
-            "- Review approval at this revision: "
-            + (", ".join(code_span(a) for a in approvals) or "none")
+            _CANDIDATE_PREFIX
+            + code_span(escape_text(c.candidate_ref))
+            + resolved_suffix(c.candidate)
         ),
-        f"- Repository: {code_span(escape_text(str(c.repo)))} (escaped)",
-        (
-            f"- Base as given: {code_span(escape_text(c.base_ref))}, resolved once to "
-            f"commit {code_span(c.base)}"
-        ),
-        (
-            f"- Candidate as given: {code_span(escape_text(c.candidate_ref))}, resolved "
-            f"once to commit {code_span(c.candidate)}"
-        ),
-        f"- Candidate tree: {code_span(c.candidate_tree)}",
-        (
-            f"- Comparison basis: {c.basis}, {basis_text}: commit "
-            f"{code_span(c.basis_commit)}, tree {code_span(c.basis_tree)}"
-        ),
-        f"- Object format: {c.object_format}",
+        tree_line(c.candidate_tree),
+        basis_line(c.basis, c.basis_commit, c.basis_tree),
+        object_format_line(c.object_format),
         "",
         (
-            "Review exactly the change from the basis commit to the candidate commit. "
+            f"{_AFTER_HEADER} commit. "
             "Every Git identity above is a full object id that was resolved once; a "
             "branch that moves afterwards does not change this comparison."
         ),
