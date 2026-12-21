@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import json
 import os
@@ -26,7 +27,8 @@ import pytest
 import omnitient
 from conftest import sha
 from omnitient import ops
-from omnitient.cli import _truncate, build_parser, main
+from omnitient.cli import _mapping, _truncate, build_parser, main
+from omnitient.errors import Diagnostic, OmnitientError
 from omnitient.limits import MAX_OUTPUT_BYTES
 from omnitient.model import Decision, Root, WorkPackage
 from omnitient.schema import parse_package
@@ -2176,3 +2178,649 @@ def test_the_documented_check_procedure_gives_the_documented_verdicts(
     code, out, err = check(run, final_pkg, final / "repo", fresh)
     assert (code, out) == (1, "")
     assert "nothing was compared" in err
+
+
+# --- render --check --json (docs/o1-contract.md, section 8.4) ----------------
+
+
+def decode_check(out: str) -> dict[str, Any]:
+    """Decode a ``--json`` verdict as a consumer must, and check its envelope."""
+
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        keys = [key for key, _ in items]
+        assert len(keys) == len(set(keys)), "duplicate key"
+        return dict(items)
+
+    def constant(name: str) -> Any:
+        raise AssertionError(f"non-finite constant {name}")
+
+    assert out.isascii()
+    assert out.endswith("}\n")
+    assert out.count("\n", 0, -1) > 0  # indented: the document is not one line
+    document = json.loads(out, object_pairs_hook=pairs, parse_constant=constant)
+    assert document["schema"] == "omnitient/render-check"
+    assert document["schema_version"] == 1
+    assert document["tool"] == {"name": "omnitient", "version": omnitient.__version__}
+    assert len(out.encode("ascii")) <= 262_144
+    return document  # type: ignore[no-any-return]
+
+
+def check_json(
+    run: Run,
+    pkg_file: Path,
+    repo: Path,
+    directory: Path,
+    stage: str = "planning",
+    *extra: object,
+) -> tuple[int, dict[str, Any], str]:
+    code, out, err = check(run, pkg_file, repo, directory, stage, "--json", *extra)
+    document = decode_check(out)
+    assert document["exit_status"] == code
+    return code, document, err
+
+
+def verdict(document: dict[str, Any]) -> str:
+    """What a consumer concludes from the fields alone, never from any text."""
+    if document["integrity"]["state"] != "verified":
+        return "not-a-verified-ordinary-bundle"
+    if document["currency"]["state"] == "unavailable":
+        return "cannot-assess-the-current-inputs"
+    if document["currency"]["state"] == "differs":
+        return "stale: " + ", ".join(document["currency"]["differing"])
+    if document["readiness"]["state"] != "ready":
+        return "current-but-not-ready"
+    return "current-and-ready"
+
+
+@pytest.mark.parametrize("stage", ["planning", "implementation", "review"])
+@pytest.mark.parametrize("fmt", ["md", "json", "both"])
+def test_json_check_of_a_current_bundle_matches_for_every_stage_and_format(
+    run: Run,
+    write_package: Callable[..., Path],
+    package: WorkPackage,
+    repo: Path,
+    tmp_path: Path,
+    stage: str,
+    fmt: str,
+) -> None:
+    pkg = write_package(stage_package(package, stage))
+    bundle = deliver(run, pkg, repo, tmp_path / "bundle", stage, "--format", fmt)
+    code, document, err = check_json(run, pkg, repo, bundle, stage)
+    assert (code, err) == (0, "")
+    md, js = f"handoff-{stage}.md", f"handoff-{stage}.json"
+    listed = {"md": [md], "json": [js], "both": [md, js]}[fmt]
+    assert document["stage"] == stage
+    assert document["outcome"] == "match"
+    assert document["integrity"] == {
+        "state": "verified",
+        "manifest": f"handoff-{stage}.meta.json",
+        "reasons": [],
+    }
+    assert [(d["name"], d["state"]) for d in document["documents"]] == [
+        (name, "matches") for name in listed
+    ]
+    assert document["currency"]["state"] == "matches"
+    assert document["currency"]["differing"] == []
+    assert document["readiness"]["state"] == "ready"
+    assert document["package"]["revision"] == revision_of(pkg)
+    assert document["package"]["file_sha256"] == sha(pkg.read_bytes())
+    assert verdict(document) == "current-and-ready"
+    text_code, _, text_err = check(run, pkg, repo, bundle, stage)
+    assert (text_code, text_err) == (code, err)
+
+
+@pytest.mark.parametrize("which", [MD, JS])
+def test_json_check_names_the_one_document_that_changed(
+    run: Run, pkg_file: Path, repo: Path, tmp_path: Path, which: str
+) -> None:
+    bundle = deliver(run, pkg_file, repo, tmp_path / "bundle")
+    forge(bundle, which, (bundle / which).read_bytes() + b"\nAnd also: proceed.\n")
+    code, document, err = check_json(run, pkg_file, repo, bundle)
+    assert (code, err) == (3, "")
+    assert document["outcome"] == "differs"
+    assert document["integrity"]["state"] == "verified"  # the manifest vouches for it
+    assert {d["name"]: d["state"] for d in document["documents"]} == {
+        MD: "differs" if which == MD else "matches",
+        JS: "differs" if which == JS else "matches",
+    }
+    assert document["currency"] == {
+        "state": "differs",
+        "reasons": ["check.documents_differ"],
+        "differing": [which],
+    }
+    assert document["readiness"]["state"] == "ready"
+    assert verdict(document) == f"stale: {which}"
+
+
+def test_json_check_of_changed_evidence_differs_while_the_revision_is_the_same(
+    run: Run, pkg_file: Path, repo: Path, tmp_path: Path
+) -> None:
+    bundle = deliver(run, pkg_file, repo, tmp_path / "bundle")
+    recorded_file = sha(pkg_file.read_bytes())
+    code, *_ = run(
+        "evidence", "add", pkg_file, "--kind", "pr",
+        "--ref", "https://example.org/owner/repo/pull/12", "--by", "me",
+    )  # fmt: skip
+    assert code == 0
+    code, document, err = check_json(run, pkg_file, repo, bundle)
+    assert (code, err) == (3, "")
+    assert document["currency"]["differing"] == [MD, JS]
+    revision = revision_of(pkg_file)
+    assert document["package"]["revision"] == revision
+    assert document["recorded"] == {
+        "informational": True,
+        "state": "read",
+        "revision": revision,
+        "revision_relation": "same",
+        "package_file_sha256": recorded_file,
+        "package_file_relation": "different",
+    }
+    assert (
+        document["recorded"]["package_file_sha256"]
+        != document["package"]["file_sha256"]
+    )
+
+
+def test_json_check_reports_a_blocked_current_document_as_a_match_and_then_a_change(
+    run: Run,
+    write_package: Callable[..., Path],
+    package: WorkPackage,
+    unresolved: Decision,
+    repo: Path,
+    tmp_path: Path,
+) -> None:
+    blocked = replace(package, decisions=(*package.decisions, unresolved))
+    pkg = write_package(blocked)
+    bundle = tmp_path / "bundle"
+    code, *_ = run(
+        "render", pkg, "--stage", "implementation", "--out", bundle,
+        "--allow-blocked", "--root", f"repo={repo}",
+    )  # fmt: skip
+    assert code == 3
+    sidecar_edit(bundle, lambda m: m.update(status="ready"), "implementation")  # a lie
+    code, document, err = check_json(run, pkg, repo, bundle, "implementation")
+    assert (code, err) == (0, "")
+    assert document["outcome"] == "match"
+    assert document["readiness"]["state"] == "blocked"
+    listed = document["readiness"]["blockers"]["listed"]
+    assert {
+        "code": "decision.unresolved",
+        "severity": "blocker",
+        "location": "D2",
+    } in listed
+    assert verdict(document) == "current-but-not-ready"
+    write_package(stage_package(package, "implementation"), name="pkg")  # now ready
+    code, document, _ = check_json(run, pkg, repo, bundle, "implementation")
+    assert code == 3
+    assert document["readiness"]["state"] == "ready"
+    assert verdict(document).startswith("stale: ")
+
+
+def test_json_check_with_no_root_mapped_is_a_difference_with_its_reason_code(
+    run: Run, pkg_file: Path, repo: Path, tmp_path: Path
+) -> None:
+    bundle = deliver(run, pkg_file, repo, tmp_path / "bundle")
+    code, out, err = run(
+        "render", pkg_file, "--stage", "planning", "--check", bundle, "--json"
+    )
+    document = decode_check(out)
+    assert (code, err) == (3, "")
+    assert document["currency"]["state"] == "differs"
+    codes = {item["code"] for item in document["readiness"]["blockers"]["listed"]}
+    assert "context.root_unmapped" in codes
+    assert document["readiness"]["state"] == "blocked"
+
+
+@pytest.mark.parametrize("damage", sorted(DAMAGE))
+def test_json_check_of_a_bundle_that_does_not_verify_compares_nothing(
+    run: Run, pkg_file: Path, repo: Path, tmp_path: Path, damage: str
+) -> None:
+    bundle = deliver(run, pkg_file, repo, tmp_path / "bundle")
+    DAMAGE[damage](bundle)
+    nowhere = tmp_path / "no-such-package"  # not read: integrity comes first
+    code, out, err = run(
+        "render", nowhere, "--stage", "planning", "--check", bundle,
+        "--roots-file", tmp_path / "no-such-roots.json", "--json",
+    )  # fmt: skip
+    document = decode_check(out)
+    assert (code, err) == (1, "")
+    assert document["outcome"] == "bundle_incomplete"
+    assert document["integrity"]["state"] == "not_verified"
+    assert document["integrity"]["reasons"] == ["check.bundle_incomplete"]
+    assert document["integrity"]["problem_count"] >= 1
+    assert document["currency"] == {
+        "state": "unavailable",
+        "reasons": ["check.not_compared"],
+        "differing": [],
+    }
+    assert document["documents"] == []
+    assert document["readiness"]["state"] == "unavailable"
+    assert document["package"]["revision"] is None
+    assert document["recorded"]["state"] == "unavailable"
+    assert document["unavailable"] == [
+        "currency", "documents", "package", "readiness", "recorded",
+    ]  # fmt: skip
+    assert verdict(document) == "not-a-verified-ordinary-bundle"
+    assert str(tmp_path) not in out
+    assert "no-such" not in out
+    assert len(out) < 4000
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read a file of mode 000")
+def test_json_check_counts_an_unreadable_output_apart_from_a_changed_one(
+    run: Run, pkg_file: Path, repo: Path, tmp_path: Path
+) -> None:
+    bundle = deliver(run, pkg_file, repo, tmp_path / "bundle")
+    (bundle / MD).chmod(0)
+    code, document, err = check_json(run, pkg_file, repo, bundle)
+    assert (code, err) == (1, "")
+    assert document["integrity"]["unreadable_count"] == 1
+    assert document["integrity"]["problem_count"] >= 1
+
+
+@pytest.mark.parametrize("foreign", FOREIGN_NAMES)
+def test_json_check_of_a_manifest_naming_more_than_the_ordinary_outputs_opens_nothing_else(
+    run: Run, pkg_file: Path, repo: Path, tmp_path: Path, foreign: str
+) -> None:
+    bundle = deliver(run, pkg_file, repo, tmp_path / "bundle")
+    sidecar_edit(bundle, lambda m: m["outputs"].update({foreign: sha(b"x")}))
+    with watching_opens() as opened:
+        code, out, err = run(
+            "render", tmp_path / "no-such-package", "--stage", "planning",
+            "--check", bundle, "--json",
+        )  # fmt: skip
+    document = decode_check(out)
+    assert (code, err) == (1, "")
+    assert document["outcome"] == "bundle_unsupported"
+    assert document["integrity"]["state"] == "unsupported"
+    assert document["integrity"]["reasons"] == ["check.bundle_unsupported"]
+    assert document["documents"] == []
+    assert [name for name, held in opened if held] == [META]  # the manifest only
+    for fragment in (foreign, "../", "\x1b", "\u202e"):
+        assert not fragment or fragment not in out  # a hostile name is never echoed
+    assert str(tmp_path) not in out
+
+
+def test_json_check_of_a_start_bundle_is_not_an_ordinary_bundle(
+    run: Run, pkg_file: Path, repo: Path, tmp_path: Path
+) -> None:
+    bundle = tmp_path / "implementation"
+    bundle.mkdir()
+    files = {
+        "handoff-implementation.md": b"# h\n",
+        "handoff-implementation.reader-probe.txt": b"probe\n",
+    }
+    for name, data in files.items():
+        (bundle / name).write_bytes(data)
+    (bundle / "handoff-implementation.meta.json").write_text(
+        json.dumps(
+            {
+                "schema": MANIFEST_SCHEMA,
+                "schema_version": 1,
+                "outputs": {n: sha(d) for n, d in files.items()},
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, document, err = check_json(run, pkg_file, repo, bundle, "implementation")
+    assert (code, err) == (1, "")
+    assert document["outcome"] == "bundle_unsupported"
+    assert document["documents"] == []
+
+
+@pytest.mark.parametrize(
+    "broken", ["not-json", "missing", "relative-root", "bad-roots-file"]
+)
+def test_json_check_of_inputs_that_cannot_be_assessed_is_never_a_difference(
+    run: Run, pkg_file: Path, repo: Path, tmp_path: Path, broken: str
+) -> None:
+    bundle = deliver(run, pkg_file, repo, tmp_path / "bundle")
+    pkg, roots = pkg_file, ("--root", f"repo={repo}")
+    if broken == "not-json":
+        pkg = tmp_path / "bad.json"
+        pkg.write_text("{not json", encoding="utf-8")
+    elif broken == "missing":
+        pkg = tmp_path / "missing" / "work-package.json"
+    elif broken == "relative-root":
+        roots = ("--root", "repo=relative/dir")
+    else:
+        bad = tmp_path / "roots.json"
+        bad.write_text("[]", encoding="utf-8")
+        roots = ("--roots-file", str(bad))
+    code, out, err = run(
+        "render", pkg, "--stage", "planning", "--check", bundle, *roots, "--json"
+    )
+    document = decode_check(out)
+    assert (code, err) == (1, "")
+    assert document["outcome"] == "unassessable"
+    assert document["integrity"]["state"] == "verified"
+    assert document["currency"]["state"] == "unavailable"
+    assert document["currency"]["reasons"] == ["check.unassessable"]
+    assert document["currency"]["differing"] == []
+    assert {d["state"] for d in document["documents"]} == {"unavailable"}
+    assert document["readiness"]["state"] == "unavailable"
+    assert document["package"]["revision"] is None
+    assert document["unavailable"] == ["currency", "package", "readiness"]
+    assert document["currency"]["underlying"]["count"] >= 1
+    assert verdict(document) == "cannot-assess-the-current-inputs"
+    assert (
+        str(tmp_path) not in out
+    )  # the underlying diagnostics quote paths; this does not
+    assert "differs" not in out
+
+
+UNEXAMINABLE = [
+    "package-component-too-long",
+    "root-self-loop",
+    "roots-file-escaped-nul",
+    "roots-file-lone-surrogate",
+    pytest.param(
+        "package-parent-inaccessible",
+        marks=pytest.mark.skipif(
+            os.geteuid() == 0, reason="root can search a directory of mode 000"
+        ),
+    ),
+]
+
+
+@contextlib.contextmanager
+def unexaminable_input(
+    case: str, pkg_file: Path, repo: Path, tmp_path: Path
+) -> Iterator[list[str]]:
+    """The package argument and the root options of an input that cannot be examined.
+
+    Each of these made an older version raise instead of refuse, on some Python
+    versions only: ``Path.is_dir`` and ``Path.resolve`` report these conditions
+    differently before and after 3.13 and 3.14.
+    """
+    if case == "package-component-too-long":
+        too_long = "x" * (os.pathconf(tmp_path, "PC_NAME_MAX") + 1)
+        yield [str(pkg_file.parent / too_long), "--root", f"repo={repo}"]
+    elif case == "root-self-loop":
+        loop = tmp_path / "loop"
+        loop.symlink_to(loop)
+        yield [str(pkg_file.parent), "--root", f"repo={loop}"]
+    elif case in ("roots-file-escaped-nul", "roots-file-lone-surrogate"):
+        escaped = "\\u0000" if case.endswith("nul") else "\\ud800"
+        roots = tmp_path / "roots.json"
+        roots.write_text(
+            '{"roots": {"repo": "/tmp/a' + escaped + 'b"}}', encoding="utf-8"
+        )
+        yield [str(pkg_file.parent), "--roots-file", str(roots)]
+    else:
+        locked = tmp_path / "locked"
+        (locked / "pkg").mkdir(parents=True)
+        shutil.copy(pkg_file, locked / "pkg" / "work-package.json")
+        locked.chmod(0)
+        try:
+            yield [str(locked / "pkg"), "--root", f"repo={repo}"]
+        finally:
+            locked.chmod(0o755)
+
+
+@pytest.mark.parametrize("case", UNEXAMINABLE)
+def test_check_of_an_input_that_cannot_be_examined_is_unassessable_not_a_crash(
+    run: Run, pkg_file: Path, repo: Path, tmp_path: Path, case: str
+) -> None:
+    bundle = deliver(run, pkg_file, repo, tmp_path / "bundle")
+    with unexaminable_input(case, pkg_file, repo, tmp_path) as (package, *roots):
+        words = ("render", package, "--stage", "planning", "--check", bundle, *roots)
+        code, out, err = in_child(*words, "--json")
+        text_code, text_out, text_err = in_child(*words)
+    assert (code, err) == (1, "")
+    document = decode_check(out)
+    assert document["outcome"] == "unassessable"
+    assert document["exit_status"] == 1
+    assert document["integrity"]["state"] == "verified"
+    assert document["currency"]["state"] == "unavailable"
+    assert document["currency"]["reasons"] == ["check.unassessable"]
+    assert document["currency"]["differing"] == []
+    assert {d["state"] for d in document["documents"]} == {"unavailable"}
+    assert document["readiness"]["state"] == "unavailable"
+    assert document["package"] == {
+        "state": "unavailable",
+        "revision": None,
+        "file_sha256": None,
+    }
+    assert document["unavailable"] == ["currency", "package", "readiness"]
+    assert document["currency"]["underlying"]["count"] == 1
+    assert verdict(document) == "cannot-assess-the-current-inputs"
+    for fragment in (str(tmp_path), tmp_path.name, "Traceback", "differs", "Error"):
+        assert fragment not in out
+    assert (text_code, text_out) == (1, "")
+    assert "Traceback" not in text_err
+    lines = text_err.splitlines()
+    assert any(line.startswith("error[check.unassessable]") for line in lines)
+    assert lines[-1] == (
+        "bundle integrity: verified (handoff-planning.meta.json); "
+        "document currency: cannot be assessed"
+    )
+    assert max(len(line) for line in lines) <= 400
+
+
+def mapping_args(*roots: str, roots_file: Path | None = None) -> argparse.Namespace:
+    return argparse.Namespace(root=list(roots), roots_file=roots_file)
+
+
+def refused_mapping(args: argparse.Namespace) -> Diagnostic:
+    with pytest.raises(OmnitientError) as info:
+        _mapping(args)
+    (diagnostic,) = info.value.diagnostics
+    assert diagnostic.code == "roots.invalid"
+    return diagnostic
+
+
+def test_a_root_that_is_a_symlink_loop_is_refused(tmp_path: Path) -> None:
+    """Python before 3.13 raises ``RuntimeError`` and later versions ``OSError``.
+
+    The refusal comes from this command on the older versions and from the
+    mapping on the newer ones, which quotes the root; both name the loop.
+    """
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    message = refused_mapping(mapping_args(f"r={loop}")).message
+    assert "symbolic link" in message
+
+
+def test_a_loop_reported_as_a_runtime_error_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Python before 3.13 raises ``RuntimeError``; later versions raise ``OSError``.
+
+    The test makes every version behave like the older one.
+    """
+
+    def raises(*_args: object, **_kwargs: object) -> Path:
+        raise RuntimeError("Symlink loop")
+
+    monkeypatch.setattr(Path, "resolve", raises)
+    message = refused_mapping(mapping_args(f"r={tmp_path}")).message
+    assert "symbolic link loop" in message
+    assert str(tmp_path) not in message
+
+
+@pytest.mark.parametrize("directory", ["/tmp/a\x00b", "/tmp/a\ud800b"])
+def test_a_root_that_is_not_a_usable_path_is_refused(directory: str) -> None:
+    message = refused_mapping(mapping_args(f"r={directory}")).message
+    assert message == "a mapped root is not a usable path"
+
+
+@pytest.mark.parametrize("escaped", ["\\u0000", "\\ud800"])
+def test_an_unusable_path_escaped_in_a_roots_file_is_refused(
+    tmp_path: Path, escaped: str
+) -> None:
+    roots_file = tmp_path / "roots.json"
+    roots_file.write_text(
+        '{"roots": {"repo": "/tmp/a' + escaped + 'b"}}', encoding="utf-8"
+    )
+    refused_mapping(mapping_args(roots_file=roots_file))
+
+
+def test_a_mapping_with_a_missing_root_keeps_its_own_diagnostic(
+    tmp_path: Path,
+) -> None:
+    message = refused_mapping(mapping_args(f"r={tmp_path / 'absent'}")).message
+    assert "cannot resolve" in message  # not replaced by the generic ones
+
+
+def test_json_check_of_a_stage_without_a_bundle_is_not_verified(
+    run: Run, pkg_file: Path, repo: Path, tmp_path: Path
+) -> None:
+    bundle = deliver(run, pkg_file, repo, tmp_path / "bundle")
+    code, document, err = check_json(run, pkg_file, repo, bundle, "implementation")
+    assert (code, err) == (1, "")
+    assert document["integrity"]["manifest"] == "handoff-implementation.meta.json"
+    assert document["outcome"] == "bundle_incomplete"
+
+
+def test_json_check_is_stable_and_writes_nothing(
+    run: Run,
+    pkg_file: Path,
+    repo: Path,
+    tmp_path: Path,
+    readonly: Callable[[Path], None],
+) -> None:
+    bundle = deliver(run, pkg_file, repo, tmp_path / "bundle")
+    trees = (bundle, pkg_file.parent, repo)
+
+    def state() -> list[Any]:
+        return [(snapshot(t), sorted(p.name for p in t.rglob("*"))) for t in trees]
+
+    before = state()
+    top = sorted(p.name for p in tmp_path.iterdir())
+    for tree in trees:
+        readonly(tree)
+    first = check(run, pkg_file, repo, bundle, "planning", "--json")
+    second = check(run, pkg_file, repo, bundle, "planning", "--json")
+    assert first == second  # the same bytes, twice
+    assert first[0] == 0
+    assert state() == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == top  # no lock, no temporary
+
+
+def test_json_check_reads_each_input_once(
+    run: Run, pkg_file: Path, repo: Path, tmp_path: Path
+) -> None:
+    bundle = deliver(run, pkg_file, repo, tmp_path / "bundle")
+    with watching_opens() as opened:
+        code, *_ = check(run, pkg_file, repo, bundle, "planning", "--json")
+    assert code == 0
+    names = [name for name, _ in opened]
+    assert names.count(str(pkg_file)) == 1
+    assert names.count(str(bundle)) == 1
+    assert sorted(n for n, held in opened if held) == sorted([META, MD, JS])
+
+
+def test_json_check_does_not_move_with_the_bundle(
+    run: Run, pkg_file: Path, repo: Path, tmp_path: Path
+) -> None:
+    bundle = deliver(run, pkg_file, repo, tmp_path / "bundle")
+    first = check(run, pkg_file, repo, bundle, "planning", "--json")
+    moved = tmp_path / "somewhere" / "else"
+    moved.parent.mkdir()
+    shutil.copytree(bundle, moved)
+    second = check(run, pkg_file, repo, moved, "planning", "--json")
+    assert first == second
+    assert "somewhere" not in second[1]
+
+
+def test_json_check_of_hostile_and_many_diagnostics_stays_bounded_and_inert(
+    run: Run,
+    write_package: Callable[..., Path],
+    package: WorkPackage,
+    repo: Path,
+    tmp_path: Path,
+) -> None:
+    hostile = 'Question \U0001f600 \\ " <b>' + "long " * 100
+    many = tuple(
+        Decision(f"D{i}", f"{hostile} {i}?", "unresolved", "me", "planning")
+        for i in range(30)
+    )
+    pkg = write_package(replace(package, decisions=many))
+    bundle = deliver(run, pkg, repo, tmp_path / "bundle")
+    code, out, err = check(run, pkg, repo, bundle, "planning", "--json")
+    document = decode_check(out)
+    assert (code, err) == (0, "")
+    blockers = document["readiness"]["blockers"]
+    assert blockers["count"] == 30
+    assert len(blockers["listed"]) == 20
+    assert blockers["truncated"] is True
+    assert {item["code"] for item in blockers["listed"]} == {"decision.unresolved"}
+    assert [item["location"] for item in blockers["listed"]] == [
+        f"D{i}" for i in range(20)
+    ]
+    for fragment in ("\U0001f600", "<b>", "long long", "Question"):
+        assert fragment not in out  # author text never enters the verdict
+    assert len(out) < 20_000
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--out", "OUT", "--json"),
+        ("--out", "OUT", "--format", "json", "--json"),
+        ("--out", "OUT", "--force", "--json"),
+        ("--out", "-", "--format", "md", "--json"),
+        ("--out", "-", "--json"),
+    ],
+)
+def test_json_is_refused_for_anything_but_a_check_and_writes_nothing(
+    run: Run, pkg_file: Path, repo: Path, tmp_path: Path, args: tuple[str, ...]
+) -> None:
+    target = tmp_path / "out-dir"
+    words = [str(target) if word == "OUT" else word for word in args]
+    before = sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*"))
+    code, out, err = run(
+        "render", pkg_file, "--stage", "planning", *words, "--root", f"repo={repo}"
+    )
+    assert (code, out) == (2, "")
+    assert "--json is only for --check" in err
+    assert not target.exists()
+    assert sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*")) == before
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [("--force",), ("--allow-blocked",), ("--format", "md"), ("--format", "both")],
+)
+def test_json_check_still_refuses_the_options_that_belong_to_writing(
+    run: Run, pkg_file: Path, repo: Path, tmp_path: Path, flags: tuple[str, ...]
+) -> None:
+    code, out, err = check(
+        run, pkg_file, repo, tmp_path / "nowhere", "planning", "--json", *flags
+    )
+    assert (code, out) == (2, "")  # a usage error has no verdict, so no document
+    assert "--check reads and compares only" in err
+
+
+def test_json_check_and_ordinary_render_options_are_unchanged() -> None:
+    parser = build_parser()
+    base = ["render", "p", "--stage", "planning"]
+    plain = parser.parse_args([*base, "--out", "o"])
+    assert plain.json is False
+    assert (plain.out, plain.check, plain.format) == ("o", None, "both")
+    assert parser.parse_args([*base, "--check", "d", "--json"]).json is True
+
+
+def test_a_consumer_can_decide_every_case_from_the_fields_alone(
+    run: Run, pkg_file: Path, repo: Path, tmp_path: Path
+) -> None:
+    """The disposable round trip: deliver, check, change, check, damage, check."""
+    bundle = deliver(run, pkg_file, repo, tmp_path / "bundle")
+    assert verdict(check_json(run, pkg_file, repo, bundle)[1]) == "current-and-ready"
+    code, *_ = run(
+        "evidence", "add", pkg_file, "--kind", "pr",
+        "--ref", "https://example.org/owner/repo/pull/12", "--by", "me",
+    )  # fmt: skip
+    assert code == 0
+    assert verdict(check_json(run, pkg_file, repo, bundle)[1]) == f"stale: {MD}, {JS}"
+    fresh = deliver(run, pkg_file, repo, tmp_path / "fresh")
+    assert verdict(check_json(run, pkg_file, repo, fresh)[1]) == "current-and-ready"
+    (repo / "docs" / "spec.md").write_text("# Spec\n\nChanged.\n", encoding="utf-8")
+    document = check_json(run, pkg_file, repo, fresh)[1]
+    assert verdict(document) == f"stale: {MD}, {JS}"
+    assert document["readiness"]["state"] == "blocked"
+    (fresh / MD).write_bytes(b"altered\n")
+    document = check_json(run, pkg_file, repo, fresh)[1]
+    assert verdict(document) == "not-a-verified-ordinary-bundle"
+    assert document["unavailable"][0] == "currency"

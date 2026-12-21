@@ -207,7 +207,7 @@ omnitient review prepare --root repo=$HOME/src/my-repo --repo $HOME/src/my-repo 
 | `new` | Scaffold a draft, unapproved package. |
 | `validate` | Schema validity, then readiness for each handoff stage. |
 | `show` | Compact read-only inspection. |
-| `render` | Generate `handoff-<stage>.md`, `.json` and a metadata sidecar that doubles as the bundle's completion manifest; with `--out -`, one document on standard output and no sidecar. |
+| `render` | Generate `handoff-<stage>.md`, `.json` and a metadata sidecar that doubles as the bundle's completion manifest; with `--out -`, one document on standard output and no sidecar; with `--check DIR`, a read-only comparison of a delivered bundle with the current inputs, as text or, with `--json`, as one JSON document ([docs/development.md](docs/development.md#the-json-verdict)). |
 | `approve` | Record approval of the present revision for a stage. |
 | `evidence add` | Append a report, PR or commit reference. A local report reference needs a root the package already declares (it cannot declare one); see "evidence, context or both" in the tour. |
 | `context add` / `context pin` | Add a context file (declaring its root if needed), or accept its changed digest. |
