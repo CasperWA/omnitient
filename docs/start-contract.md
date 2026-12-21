@@ -137,6 +137,15 @@ Its advice is limited to what this command supports: it has no `--force`, so eve
 The bundle is published and verified as `render --out` does (o1-contract.md section 8.4): the Markdown handoff `handoff-implementation.md`, a reader probe `handoff-implementation.reader-probe.txt` (section 1.4) and the manifest, which lists both with their SHA-256.
 The Markdown is the bytes `render --stage implementation --format md` produces.
 The manifest records host paths, as `render`'s does, and is not to be committed.
+It is a bundle of its own kind: its manifest lists the Markdown handoff and the reader probe and no JSON handoff, which tells it from the bundle of `render --stage implementation`, whose sidecar has the same name ([o1-contract.md](o1-contract.md) section 8.4 tells the three producers apart).
+
+**Moving a bundle.**
+The manifest names the package file and the root directories as they were when the bundle was written, and a copy does not change them, though its digests verify.
+Nothing here moves a bundle: the command has no `--force`, never writes into an existing directory, and a token binds the package file's location, the root mappings and the proposed directory (section 1.2), so an earlier token is no go-ahead for another place (`start.changed`, nothing created).
+To place the handoff in its final location, preview again from the final package file, roots and target, naming a new `--out`, let the owner confirm that preview and start with its token.
+Under the assumptions of o1-contract.md section 8.2 the Markdown handoff is then byte for byte the old one, and the old bundle is left as it was.
+`render --force` in the directory of a start bundle is not a way to move it: it replaces the manifest with one that lists the Markdown and JSON handoffs and not the probe, and reports success.
+The reading plan (section 1.4) is printed once and is not in the bundle, so a copy does not carry it.
 
 On success it prints the files, the byte count and SHA-256 of the handoff, a statement that it verified the stored bytes and does not verify what a reader's tool presents, and the reading plan.
 It prints `handoff delivered` only after the bundle verified, and a render or write failure exits 1 before anything is reported as ready to read.
@@ -466,6 +475,7 @@ With `--checkout` (section 2.1) the preview, `git-check` and every Git command r
 | Host paths and control characters cannot forge lines of any `start` output, including refusals; other commands are unchanged | `TestDisplayIsEscaped` |
 | Spaces and shell metacharacters in arguments and package text are never executed | `TestArgumentsAreData` |
 | Misuse of the token or options is a usage error | `TestUsage` |
+| A start bundle lists the handoff and the probe and no JSON, holds the Markdown `render` writes, and moves by previewing again into a new directory, which leaves the old bundle as it was; an earlier token is no go-ahead for another place | `TestMovingABundle` |
 | The reading plan, probe and procedure detect skipped ranges, early ends, unread pages and cut lines | `TestReadingPlan`, `TestReadingProcedure` |
 | A plan that arrives cut, in the middle or at the end, or inconsistent with the confirmed preview, stops the procedure before any file is read | `TestPlanIsVerifiedFirst` |
 | Anchors are decoded from the `escape_text` notation and compared as literal text, including a backslash, a tab, a carriage return and a character the reader cannot observe | `TestAnchorsAreLiteralText` |

@@ -556,14 +556,39 @@ def _check_evidence_ref(
     else:
         root, sep, path = item.ref.partition(":")
         declared = rules.SLUG.fullmatch(root) if roots is None else root in roots
-        if not sep or path.startswith("//") or not declared:
+        path_problem = (
+            None
+            if not sep or path.startswith("//")
+            else rules.relative_path_problem(path) or rules.forbidden_reason(path)
+        )
+        if (
+            roots is not None
+            and sep
+            and not path.startswith("//")
+            and not declared
+            and rules.SLUG.fullmatch(root)
+            and not path_problem
+        ):
+            # Otherwise valid: only the root is missing. The same check runs for a
+            # reference 'evidence add' is appending and for one a package file
+            # already holds, so the wording must fit both. 'evidence add' cannot
+            # declare a root, and no command can read the second kind of file.
+            bad(
+                f"root '{root}' is not declared in 'roots'; declare it first. "
+                "For a reference being added with 'evidence add', 'omnitient "
+                f"context add PACKAGE {root}:PATH --root {root}=DIRECTORY' "
+                "declares it when the report also belongs in the handoff (it "
+                "pins the file as context and changes the package revision). A "
+                "package file that already holds this reference is refused by "
+                "every command that reads it until its 'roots' list names "
+                f"'{root}' (a hand edit, which changes the revision too)"
+            )
+        elif not sep or path.startswith("//") or not declared:
             bad(
                 "must be an https:// URL or 'declared-root:relative/path' for kind 'report'"
             )
-        elif problem := rules.relative_path_problem(path) or rules.forbidden_reason(
-            path
-        ):
-            bad(problem)
+        elif path_problem:
+            bad(path_problem)
 
 
 def _cross_check(pkg: WorkPackage, diags: list[Diagnostic]) -> None:

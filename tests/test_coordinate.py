@@ -41,7 +41,7 @@ from omnitient.cli import main
 from omnitient.errors import OmnitientError
 from omnitient.model import ContextRef, WorkPackage
 from omnitient.serialize import content_digest, dumps
-from omnitient.store import load_package
+from omnitient.store import load_package, read_bundle
 from test_dispatch import (
     Bundle,
     FixtureDispatcher,
@@ -5544,3 +5544,121 @@ class TestTypeChangesAndLinkedReferences:
             path, commit=git(path, "rev-parse", "HEAD"), path="real/ref.txt", within=""
         )
         assert (found, problem) == ("real/ref.txt", None)
+
+
+class TestMovingARegularBundle:
+    """What each reader of a regular bundle needs to still be where it was.
+
+    docs/o1-contract.md section 8.4: the sidecar names the package file, the roots
+    and the repository the bundle was prepared from. The dispatch commands verify
+    the bundle and observe that repository; the coordinated commands also open
+    the package file and the roots again. A bundle moves by preparing again.
+    """
+
+    META = "handoff-review.meta.json"
+
+    @staticmethod
+    def tree_bytes(directory: Path) -> dict[str, bytes]:
+        return {p.name: p.read_bytes() for p in sorted(directory.iterdir())}
+
+    @staticmethod
+    def dispatch_preview(cli: Run, bundle: Path, ledger_dir: Path) -> tuple[int, str]:
+        code, out, err = cli(
+            "review", "dispatch", "preview", "--bundle", bundle, "--ledger", ledger_dir,
+            "--model", "opus", "--effort", "high",
+            "--protocol", dispatch.PROTOCOL, *continuity(ledger_dir),
+            "--standing-context-eligible",
+        )  # fmt: skip
+        return code, out + err
+
+    @pytest.fixture
+    def copied(self, bundle: Bundle, tmp_path: Path) -> Path:
+        """A copy of the prepared bundle, which verifies and names the old places."""
+        copy = tmp_path / "copied-bundle"
+        shutil_copy(bundle.directory, copy)
+        verified = read_bundle(copy, self.META)
+        assert verified.manifest["package_file"] != ""
+        return copy
+
+    def test_the_dispatch_commands_need_the_bundle_and_its_repository_only(
+        self, cli: Run, preparer: Prepare, copied: Path, tmp_path: Path
+    ) -> None:
+        moved = tmp_path / "moved-package.json"
+        preparer.pkg_file.rename(moved)  # the package file is no longer where it was
+        code, printed = self.dispatch_preview(cli, copied, tmp_path / "ledger-d")
+        assert code == 0, printed
+        assert "launch confirmation: OFFERED" in printed
+
+    def test_the_coordinated_commands_open_the_package_file_and_roots_again(
+        self, cli: Run, preparer: Prepare, copied: Path, client: Client, tmp_path: Path
+    ) -> None:
+        coordinator = Coordinator(cli, copied, tmp_path / "ledger-c", client, tmp_path)
+        original = preparer.pkg_file.read_bytes()
+        moved = tmp_path / "moved-package.json"
+        preparer.pkg_file.rename(moved)
+        code, out, err = coordinator.freeze(vet=False)
+        assert code == 3, out + err
+        assert "the package file and the roots the bundle was prepared from" in out
+        assert "cannot be read again" in out
+        assert "nothing was frozen, nothing was written" in out
+        assert not coordinator.launch_dir.exists()
+        assert moved.read_bytes() == original  # and nothing touched the package
+
+    def test_preparing_again_from_the_final_places_leaves_the_old_bundle_as_it_was(
+        self,
+        cli: Run,
+        preparer: Prepare,
+        bundle: Bundle,
+        client: Client,
+        tmp_path: Path,
+    ) -> None:
+        old = bundle.directory
+        before = self.tree_bytes(old)
+
+        # The final package file, roots and repository, each in its own place.
+        final_pkg = tmp_path / "final" / "work-package.json"
+        final_pkg.parent.mkdir()
+        final_pkg.write_bytes(preparer.pkg_file.read_bytes())
+        final_roots = tmp_path / "final-roots"
+        shutil_copy(preparer.context, final_roots)
+        final_repo = tmp_path / "final-project"
+        shutil_copy(preparer.tree.path, final_repo)
+        final_tree = Tree(
+            final_repo, preparer.tree.base, preparer.tree.candidate, preparer.tree.tree
+        )
+        again = Prepare(cli, final_pkg, final_roots, final_tree)
+        fresh = tmp_path / "fresh-bundle"
+        code, _, err = again("regular", out=fresh)
+        assert code == 0, err
+
+        # Both verify, in separate directories, and say where each was prepared.
+        old_bundle = read_bundle(old, self.META)
+        new_bundle = read_bundle(fresh, self.META)
+        assert self.tree_bytes(old) == before
+        assert old_bundle.manifest["package_file"] == str(preparer.pkg_file.resolve())
+        assert new_bundle.manifest["package_file"] == str(final_pkg.resolve())
+        assert new_bundle.manifest["host_roots"] == {"repo": str(final_roots.resolve())}
+        assert new_bundle.manifest["content_digest"] == bundle.revision
+        assert new_bundle.manifest["review"]["candidate_commit"] == (
+            old_bundle.manifest["review"]["candidate_commit"]
+        )  # the same review, prepared from other places
+        assert fresh != old
+
+        # Once the old places are gone only the new bundle can be coordinated.
+        shutil_rmtree(preparer.pkg_file.parent)
+        shutil_rmtree(preparer.context)
+        stale = Coordinator(cli, old, tmp_path / "ledger-old", client, tmp_path)
+        code, out, err = stale.freeze(vet=False)
+        assert code == 3, out + err
+        assert "cannot be read again" in out
+        current = Coordinator(cli, fresh, tmp_path / "ledger-new", client, tmp_path)
+        code, out, err = current.freeze(vet=False)
+        assert code == 0, out + err
+        assert self.tree_bytes(old) == before  # still untouched, still verifying
+        read_bundle(old, self.META)
+
+
+def shutil_rmtree(path: Path) -> None:
+    import shutil
+
+    shutil.rmtree(path)

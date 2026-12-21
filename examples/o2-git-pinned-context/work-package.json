@@ -43,14 +43,10 @@
       "id": "contract",
       "root": "omnitient",
       "path": "docs/o1-contract.md",
-      "sha256": "0c9c191908dc346438afd762b8c757ec988d5b14c39a016836a752bd591e23f1",
+      "sha256": "3803045236239fd27baa772b569273cdded455b438ce57ce6ec662f25ad0ff7f",
       "required": true,
       "mode": "embed",
-      "purpose": "The O1 contract this slice extends: section 3.1 defines git provenance and section 6 context resolution.",
-      "git": {
-        "revision": "5c554a24cf22822a3e96b78b2941953a0b603a6c",
-        "repository": "omnitient"
-      }
+      "purpose": "The O1 contract this slice extends: section 3.1 defines git provenance and section 6 context resolution."
     },
     {
       "id": "context-module",

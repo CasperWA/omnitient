@@ -3848,3 +3848,74 @@ class TestIgnoreBoundary:
         self, tmp_path: Path, path: str
     ) -> None:
         assert self.ignored(tmp_path, path)
+
+
+class TestMovingABundle:
+    """A start bundle is a third kind of bundle (docs/o1-contract.md section 8.4).
+
+    It is written once, into a directory that is new, and moves by starting again.
+    """
+
+    META = "handoff-implementation.meta.json"
+
+    @staticmethod
+    def files(directory: Path) -> dict[str, bytes]:
+        return {p.name: p.read_bytes() for p in sorted(directory.iterdir())}
+
+    def test_it_lists_the_handoff_and_the_probe_and_no_json(
+        self, session: Session, out: Path
+    ) -> None:
+        assert session.handoff(session.token())[0] == 0
+        bundle = read_bundle(out, self.META)
+        assert sorted(bundle.files) == [HANDOFF_FILE, PROBE_FILE]
+        assert sorted(bundle.manifest["outputs"]) == [HANDOFF_FILE, PROBE_FILE]
+
+    def test_the_handoff_is_the_markdown_that_render_writes(
+        self, session: Session, out: Path, run: Run
+    ) -> None:
+        assert session.handoff(session.token())[0] == 0
+        code, stdout, _ = run(
+            "render", session.pkg_file, "--stage", "implementation",
+            "--format", "md", "--out", "-", "--root", f"repo={session.repo}",
+        )  # fmt: skip
+        assert code == 0
+        assert (out / HANDOFF_FILE).read_bytes() == stdout.encode("utf-8")
+
+    def test_a_copy_verifies_and_still_names_where_it_was_written(
+        self, session: Session, out: Path, tmp_path: Path
+    ) -> None:
+        assert session.handoff(session.token())[0] == 0
+        copy = tmp_path / "copy"
+        shutil.copytree(out, copy)
+        copied = read_bundle(copy, self.META)  # the digests verify all the same
+        assert copied.manifest["package_file"] == str(session.pkg_file.resolve())
+        assert copied.manifest["host_roots"] == {"repo": str(session.repo.resolve())}
+
+    def test_it_moves_by_starting_again_into_a_new_directory(
+        self, session: Session, run: Run, out: Path, tmp_path: Path
+    ) -> None:
+        old_token = session.token()
+        assert session.handoff(old_token)[0] == 0
+        written = self.files(out)
+
+        final_pkg = tmp_path / "final" / "work-package.json"
+        final_pkg.parent.mkdir()
+        shutil.copy(session.pkg_file, final_pkg)
+        final_repo = tmp_path / "final-repo"
+        shutil.copytree(session.repo, final_repo)
+        final = Session(run, final_pkg, final_repo, tmp_path / "final-out")
+
+        # What the owner confirmed for the old location is not a go-ahead for the
+        # new one, and a refusal creates nothing.
+        code, stdout, err = final.handoff(old_token)
+        assert (code, stdout) == (1, "")
+        assert "start.changed" in err
+        assert not final.out.exists()
+
+        assert final.handoff(final.token())[0] == 0  # a fresh preview, a new go-ahead
+        moved = read_bundle(final.out, self.META)
+        assert moved.manifest["package_file"] == str(final_pkg.resolve())
+        assert moved.manifest["host_roots"] == {"repo": str(final_repo.resolve())}
+        # The same handoff and probe bytes, and the old bundle as it was.
+        assert moved.files == {name: written[name] for name in moved.files}
+        assert self.files(out) == written

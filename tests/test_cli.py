@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import threading
 from collections.abc import Callable, Iterator
 from dataclasses import replace
@@ -20,7 +21,9 @@ import pytest
 
 from conftest import sha
 from omnitient.cli import _truncate, main
-from omnitient.model import Decision, WorkPackage
+from omnitient.model import Decision, Root, WorkPackage
+from omnitient.schema import parse_package
+from omnitient.serialize import content_digest
 from omnitient.store import (
     MANIFEST_SCHEMA,
     IncompleteBundleError,
@@ -942,3 +945,471 @@ def test_a_forced_render_whose_bundle_was_replaced_does_not_claim_it(
     assert forced_renders(pkg_file, other, repo, out_dir) == {"A": 1, "B": 0}
     bundle = read_bundle(out_dir, META)
     assert b"Other writer" in bundle.files[MD]
+
+
+# --- local report references and relocating a bundle (docs/o1-contract.md 3.4, 8.4) ---
+
+
+def revision_of(path: Path) -> str:
+    package = parse_package(path.read_bytes()).package
+    assert package is not None
+    return content_digest(package)
+
+
+def evidence_refs(path: Path) -> list[str]:
+    return [e["ref"] for e in json.loads(path.read_text(encoding="utf-8"))["evidence"]]
+
+
+@pytest.fixture
+def reports(tmp_path: Path) -> Path:
+    directory = tmp_path / "reports-dir"
+    directory.mkdir()
+    (directory / "09.md").write_text("# A handback\n", encoding="utf-8")
+    return directory
+
+
+def test_evidence_for_an_undeclared_root_names_the_root_and_how_to_declare_it(
+    run: Run, pkg_file: Path
+) -> None:
+    ok = "https://example.org/report"
+    assert (
+        run("evidence", "add", pkg_file, "--kind", "report", "--ref", ok, "--by", "me")[
+            0
+        ]
+        == 0
+    )
+    before = pkg_file.read_bytes()
+    code, out, err = run(
+        "evidence",
+        "add",
+        pkg_file,
+        "--kind",
+        "report",
+        "--ref",
+        "reports:09.md",
+        "--by",
+        "me",
+    )
+    assert code == 1
+    assert out == ""
+    assert "schema.invalid" in err
+    assert "$.evidence[1].ref" in err
+    assert "root 'reports' is not declared" in err
+    assert "declare it first" in err
+    assert "omnitient context add PACKAGE reports:PATH --root reports=DIRECTORY" in err
+    assert "also belongs in the handoff" in err
+    assert pkg_file.read_bytes() == before
+    assert evidence_refs(pkg_file) == [ok]
+
+
+@pytest.mark.parametrize(
+    ("ref", "message"),
+    [
+        ("reports:../09.md", "declared-root:relative/path"),
+        ("reports:/etc/passwd", "declared-root:relative/path"),
+        ("reports:.env", "declared-root:relative/path"),
+        ("reports://09.md", "declared-root:relative/path"),
+        ("reports:", "declared-root:relative/path"),
+        ("Bad Root:09.md", "declared-root:relative/path"),
+        ("no-colon", "declared-root:relative/path"),
+        ("ftp://example.org/x", "declared-root:relative/path"),
+        ("https://[::1", "not a well-formed URL"),
+    ],
+)
+def test_evidence_add_keeps_its_existing_validation_for_malformed_references(
+    run: Run, pkg_file: Path, ref: str, message: str
+) -> None:
+    before = pkg_file.read_bytes()
+    code, _, err = run(
+        "evidence", "add", pkg_file, "--kind", "report", "--ref", ref, "--by", "me"
+    )
+    assert code == 1
+    assert message in err
+    assert "is not declared in 'roots'" not in err
+    assert pkg_file.read_bytes() == before
+
+
+def test_a_valid_https_report_still_works_offline(run: Run, pkg_file: Path) -> None:
+    before = revision_of(pkg_file)
+    code, out, _ = run(
+        "evidence",
+        "add",
+        pkg_file,
+        "--kind",
+        "report",
+        "--ref",
+        "https://example.org/report",
+        "--by",
+        "me",
+    )
+    assert code == 0
+    assert "recorded E1" in out
+    assert revision_of(pkg_file) == before
+
+
+def test_declaring_the_root_with_context_changes_the_revision_but_evidence_does_not(
+    run: Run, pkg_file: Path, reports: Path
+) -> None:
+    start = revision_of(pkg_file)
+    code, _, _ = run(
+        "context",
+        "add",
+        pkg_file,
+        "reports:09.md",
+        "--root",
+        f"reports={reports}",
+        "--mode",
+        "embed",
+        "--purpose",
+        "The handback",
+    )
+    assert code == 0
+    declared = revision_of(pkg_file)
+    assert declared != start  # required pinned context is covered by the digest
+    code, out, _ = run(
+        "evidence",
+        "add",
+        pkg_file,
+        "--kind",
+        "report",
+        "--ref",
+        "reports:09.md",
+        "--by",
+        "me",
+    )
+    assert code == 0
+    assert "recorded E1: report reports:09.md" in out
+    assert revision_of(pkg_file) == declared  # evidence is outside the digest
+    assert evidence_refs(pkg_file) == ["reports:09.md"]
+
+
+def test_evidence_alone_works_for_a_declared_root_without_a_context_entry(
+    run: Run, write_package: Callable[..., Path], package: WorkPackage
+) -> None:
+    path = write_package(
+        replace(package, roots=(*package.roots, Root("reports", "Handbacks")))
+    )
+    before = revision_of(path)
+    code, _, _ = run(
+        "evidence",
+        "add",
+        path,
+        "--kind",
+        "report",
+        "--ref",
+        "reports:09.md",
+        "--by",
+        "me",
+    )  # no --root: the report is never read
+    assert code == 0
+    assert revision_of(path) == before
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert [c["id"] for c in stored["context"]] == ["spec", "notes"]
+    assert evidence_refs(path) == ["reports:09.md"]
+
+
+def edit_package(pkg_file: Path, edit: Callable[[dict[str, Any]], None]) -> bytes:
+    """Edit the package file by hand, as the diagnostic tells the owner to."""
+    data = json.loads(pkg_file.read_text(encoding="utf-8"))
+    edit(data)
+    pkg_file.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return pkg_file.read_bytes()
+
+
+def hold_a_reference(pkg_file: Path, ref: str) -> bytes:
+    """Put a report reference into the package file by hand; return its bytes.
+
+    This is how a package file comes to hold a reference that ``evidence add``
+    would not have appended: a hand edit, or a root that was removed later.
+    """
+    entry = {
+        "id": "E1",
+        "kind": "report",
+        "ref": ref,
+        "recorded_by": "me",
+        "recorded_at": "2026-01-02T03:04:05Z",
+    }
+    return edit_package(pkg_file, lambda data: data["evidence"].append(entry))
+
+
+def reading_command(name: str, pkg_file: Path, reports: Path) -> tuple[object, ...]:
+    """One normal entry point per command that loads a package file."""
+    return {
+        "validate": ("validate", pkg_file),
+        "validate-json": ("validate", pkg_file, "--json"),
+        "show": ("show", pkg_file),
+        "render": (
+            "render",
+            pkg_file,
+            "--stage",
+            "planning",
+            "--out",
+            "-",
+            "--format",
+            "md",
+        ),
+        "approve": ("approve", pkg_file, "--stage", "planning", "--by", "me"),
+        "context-add": (
+            "context",
+            "add",
+            pkg_file,
+            "reports:09.md",
+            "--root",
+            f"reports={reports}",
+        ),
+        "evidence-add": (
+            "evidence",
+            "add",
+            pkg_file,
+            "--kind",
+            "pr",
+            "--ref",
+            "https://example.org/pr/1",
+            "--by",
+            "me",
+        ),
+    }[name]
+
+
+def reference_message(err: str) -> str:
+    """The text of the one diagnostic on a reference, without its location."""
+    lines = [line for line in err.splitlines() if "schema.invalid" in line]
+    assert len(lines) == 1, err
+    return lines[0].split(".ref: ", 1)[1]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "validate",
+        "validate-json",
+        "show",
+        "render",
+        "approve",
+        "context-add",
+        "evidence-add",
+    ],
+)
+def test_a_held_reference_to_an_undeclared_root_is_refused_by_every_command(
+    run: Run, pkg_file: Path, reports: Path, command: str
+) -> None:
+    held = hold_a_reference(pkg_file, "reports:09.md")
+    code, out, err = run(*reading_command(command, pkg_file, reports))
+    assert code == 1  # refused: neither "not ready" (3) nor a success
+    assert out == ""
+    assert "error[schema.invalid] $.evidence[0].ref: " in err
+    assert "root 'reports' is not declared in 'roots'" in err
+    assert pkg_file.read_bytes() == held  # not even a refused update rewrote it
+    assert not pkg_file.with_name(pkg_file.name + ".lock").exists()
+
+
+def test_the_guidance_fits_a_new_entry_and_a_file_that_already_holds_one(
+    run: Run, pkg_file: Path, tmp_path: Path
+) -> None:
+    adding = tmp_path / "adding" / "work-package.json"
+    adding.parent.mkdir()
+    adding.write_bytes(pkg_file.read_bytes())
+    code, _, added = run(
+        "evidence",
+        "add",
+        adding,
+        "--kind",
+        "report",
+        "--ref",
+        "reports:09.md",
+        "--by",
+        "me",
+    )
+    assert code == 1
+    hold_a_reference(pkg_file, "reports:09.md")
+    code, _, loaded = run("validate", pkg_file)
+    assert code == 1
+    # One check, one message, whichever way the reference got there.
+    assert reference_message(added) == reference_message(loaded)
+    message = reference_message(loaded)
+    # It says what is true for a reference that is still being added ...
+    assert "For a reference being added with 'evidence add'" in message
+    assert "'omnitient context add PACKAGE reports:PATH --root reports=DIRECTORY'" in (
+        message
+    )
+    assert "changes the package revision" in message
+    # ... and for one the file already holds, which no command can read, so it
+    # cannot be "added" again and the root is listed by hand.
+    assert "already holds this reference" in message
+    assert "'roots' list names 'reports'" in message
+    assert "then add the evidence" not in message
+
+
+def test_a_held_reference_is_valid_once_the_root_is_listed(
+    run: Run, pkg_file: Path
+) -> None:
+    before = revision_of(pkg_file)
+    hold_a_reference(pkg_file, "reports:09.md")
+    assert run("validate", pkg_file)[0] == 1
+    edit_package(
+        pkg_file,
+        lambda data: data["roots"].append(
+            {"name": "reports", "description": "Handbacks"}
+        ),
+    )
+    assert run("validate", pkg_file)[0] == 0
+    assert evidence_refs(pkg_file) == ["reports:09.md"]
+    assert revision_of(pkg_file) != before  # a listed root is covered content
+    declared = revision_of(pkg_file)
+    code, _, _ = run(
+        "evidence",
+        "add",
+        pkg_file,
+        "--kind",
+        "report",
+        "--ref",
+        "reports:10.md",
+        "--by",
+        "me",
+    )
+    assert code == 0
+    assert revision_of(pkg_file) == declared  # more evidence is not
+    assert evidence_refs(pkg_file) == ["reports:09.md", "reports:10.md"]
+
+
+@pytest.mark.parametrize(
+    ("ref", "message"),
+    [
+        ("reports:../09.md", "declared-root:relative/path"),
+        ("reports:/etc/passwd", "declared-root:relative/path"),
+        ("reports:.env", "declared-root:relative/path"),
+        ("reports://09.md", "declared-root:relative/path"),
+        ("reports:", "declared-root:relative/path"),
+        ("Bad Root:09.md", "declared-root:relative/path"),
+        ("no-colon", "declared-root:relative/path"),
+        ("ftp://example.org/x", "declared-root:relative/path"),
+        ("https://[::1", "not a well-formed URL"),
+    ],
+)
+def test_a_held_malformed_reference_keeps_its_general_message_when_loaded(
+    run: Run, pkg_file: Path, ref: str, message: str
+) -> None:
+    held = hold_a_reference(pkg_file, ref)
+    code, out, err = run("validate", pkg_file)
+    assert code == 1
+    assert out == ""
+    assert "error[schema.invalid] $.evidence[0].ref: " in err
+    assert message in err
+    assert "is not declared in 'roots'" not in err
+    assert pkg_file.read_bytes() == held
+
+
+def test_a_bad_path_under_a_listed_root_is_not_blamed_on_the_root(
+    run: Run, pkg_file: Path
+) -> None:
+    edit_package(
+        pkg_file,
+        lambda data: data["roots"].append(
+            {"name": "reports", "description": "Handbacks"}
+        ),
+    )
+    held = hold_a_reference(pkg_file, "reports:../09.md")
+    code, _, err = run("validate", pkg_file)
+    assert code == 1
+    assert "$.evidence[0].ref" in err
+    assert "is not declared in 'roots'" not in err
+    assert pkg_file.read_bytes() == held
+
+
+@pytest.mark.parametrize("difference", ["optional-context-absent", "evidence-added"])
+def test_rendering_again_is_byte_identical_only_for_the_same_inputs(
+    run: Run,
+    pkg_file: Path,
+    repo: Path,
+    tmp_path: Path,
+    difference: str,
+) -> None:
+    """Moving is not what makes a handoff change; its inputs are.
+
+    The assumptions of docs/o1-contract.md section 8.2: the same package content
+    (including the evidence the revision does not cover) and the same bytes and
+    availability of every listed context file, whatever the host mapping.
+    """
+    staging_out = tmp_path / "staging-out"
+    assert run(*render_args(pkg_file, repo, staging_out))[0] == 0
+    final_out = tmp_path / "final-out"
+    shutil.copytree(staging_out, final_out)
+    final_pkg = tmp_path / "final" / "work-package.json"
+    final_pkg.parent.mkdir()
+    final_pkg.write_bytes(pkg_file.read_bytes())
+    final_repo = tmp_path / "final-repo"
+    shutil.copytree(repo, final_repo)
+
+    if difference == "optional-context-absent":
+        (final_repo / "docs" / "notes.md").unlink()  # 'notes' is not required
+    else:
+        code, _, _ = run(
+            "evidence",
+            "add",
+            final_pkg,
+            "--kind",
+            "pr",
+            "--ref",
+            "https://example.org/owner/repo/pull/12",
+            "--by",
+            "me",
+        )
+        assert code == 0
+        assert revision_of(final_pkg) == revision_of(pkg_file)  # same revision
+
+    code, _, _ = run(*render_args(final_pkg, final_repo, final_out, "--force"))
+    assert code == 0  # an optional input never blocks; neither does evidence
+    assert check_bundle(final_out, META) == []
+    assert (final_out / MD).read_bytes() != (staging_out / MD).read_bytes()
+    assert (final_out / JS).read_bytes() != (staging_out / JS).read_bytes()
+    rendered = json.loads((final_out / META).read_text(encoding="utf-8"))
+    assert rendered["outputs"][MD] == sha((final_out / MD).read_bytes())
+    # The package revision is the same in both bundles either way.
+    original = json.loads((staging_out / META).read_text(encoding="utf-8"))
+    assert rendered["content_digest"] == original["content_digest"]
+
+
+def test_a_copied_bundle_keeps_its_render_time_paths_until_rendered_again(
+    run: Run, pkg_file: Path, repo: Path, tmp_path: Path
+) -> None:
+    staging_out = tmp_path / "staging-out"
+    assert run(*render_args(pkg_file, repo, staging_out))[0] == 0
+
+    final_pkg = tmp_path / "final" / "work-package.json"
+    final_pkg.parent.mkdir()
+    final_pkg.write_bytes(pkg_file.read_bytes())
+    final_repo = tmp_path / "final-repo"
+    shutil.copytree(repo, final_repo)
+    final_out = tmp_path / "final-out"
+    shutil.copytree(staging_out, final_out)
+
+    def sidecar(directory: Path) -> dict[str, Any]:
+        text = (directory / META).read_text(encoding="utf-8")
+        return json.loads(text)  # type: ignore[no-any-return]
+
+    copied = sidecar(final_out)
+    assert copied["package_file"] == str(pkg_file.resolve())  # still the staging paths
+    assert copied["host_roots"] == {"repo": str(repo.resolve())}
+    assert check_bundle(final_out, META) == []  # the digests verify all the same
+
+    # without --force the existing bundle is refused and untouched
+    code, _, err = run(*render_args(final_pkg, final_repo, final_out))
+    assert code == 1
+    assert "output.exists" in err
+    assert sidecar(final_out) == copied
+
+    code, _, _ = run(*render_args(final_pkg, final_repo, final_out, "--force"))
+    assert code == 0
+    assert check_bundle(final_out, META) == []
+    for name in (MD, JS):  # the semantic handoff is byte for byte the same
+        assert (final_out / name).read_bytes() == (staging_out / name).read_bytes()
+    again = sidecar(final_out)
+    assert again["package_file"] == str(final_pkg.resolve())
+    assert again["host_roots"] == {"repo": str(final_repo.resolve())}
+    moved = {"generated_at", "package_file", "host_roots"}
+    assert {k: v for k, v in again.items() if k not in moved} == {
+        k: v for k, v in copied.items() if k not in moved
+    }
+    assert again["outputs"] == copied["outputs"]
+    assert again["content_digest"] == copied["content_digest"]
+    assert again["package_file_sha256"] == copied["package_file_sha256"]

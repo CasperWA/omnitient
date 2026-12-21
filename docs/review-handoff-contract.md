@@ -114,6 +114,11 @@ It contains:
 - `review-request.md`, a self-contained file: renderer-owned sections that identify the comparison and say how to review, the checkout observation, and the review-stage handoff for the package;
 - `handoff-review.meta.json`, the completion manifest of o1-contract.md section 8.4 (it also records the host path and the Git ids, and is not to be committed).
 
+The manifest names the package file, the root directories and the repository the bundle was prepared from, and a copy keeps them, though its digests verify.
+The bundle is not moved: `review prepare` has no `--force` and never writes into an existing directory (`review.out_exists`), and `render --force` in its directory would replace the manifest with one that lists the handoff files and not `review-request.md`.
+To place the review in its final location, prepare again from the final package file, roots and repository into a new directory; the old bundle is left as it was, and o1-contract.md section 8.4 says what to check in the new one.
+`review dispatch` needs of a bundle only that it verifies and that the repository it names is observable; `review coordinate` also opens the package file and the roots it names again (review-coordinate-contract.md section 3), so a copy is refused there once those places have changed.
+
 The file starts with a paragraph that applies the reader rule of o1-contract.md section 8.4 to it, then the package, the package revision, the review approval, the repository, each ref as given and as resolved, the candidate tree, the basis and the object format.
 The paragraph says that `handoff-review.meta.json`, beside the file, must be a regular file of valid JSON of schema `omnitient/handoff-manifest` with `schema_version` the integer 1, whose `outputs` object lists 1 to 8 plain file names including `review-request.md`, and that each listed file must be a regular file of at most 1048576 bytes whose SHA-256 equals the 64 lowercase hexadecimal digits listed.
 It says that unlisted files are not part of the bundle, that a failed or impossible check is a stop, and that passing shows that the stored bytes match the manifest and not what the reader's tool presented.

@@ -352,6 +352,10 @@ These codes are part of the command-line interface; each is printed on standard 
 | `dispatch.report_unreadable` | The report file cannot be used (section 5.2) | `result` |
 | `dispatch.protocol_fenced` | The run is a run of the coordinated protocol (schema version 5, 6 or 7), which only `omnitient review coordinate` writes; nothing is changed | `mark`, `result` |
 
+A bundle that was copied still verifies, because the manifest vouches for the files and not for where they lie, and it still names the package file, roots and repository it was prepared from.
+The dispatch commands use only the repository of those places: they do not open the package file or the roots again, so a preview of a copy can offer a launch after the others changed, which `review coordinate` would withhold ([review-coordinate-contract.md](review-coordinate-contract.md) section 3).
+A review is moved by preparing again from the final places into a new directory ([o1-contract.md](o1-contract.md) section 8.4); the old bundle is not touched.
+
 Review completion accepts nothing: it does not record an approval, mark the candidate accepted or close the package, and the package file is not touched.
 
 ## 6. Enforced, instructed and observed
@@ -621,6 +625,7 @@ Without such evidence the run stays as it is and blocks a second reviewer, and t
 | Criterion | Tests (`tests/test_dispatch.py`) |
 | --- | --- |
 | One owner action takes a package and a comparison through readiness, `prepare`, one dispatch and the return, with `prepare` unchanged | `TestPreparation`, `TestProtocol`, and the unchanged `tests/test_review.py` |
+| A copied bundle verifies and a preview of it needs only the bundle and its repository, where the coordinated commands also open the package file and roots again; a review is moved by preparing again into a new directory | `tests/test_coordinate.py::TestMovingARegularBundle` |
 | The facts and the requested reviewer are shown before launch; a blocked preparation launches nothing; the reviewer gets the generated request only | `TestPreparation` |
 | Requested, selectable and reported are recorded apart; an unsupported selection is shown before a run is consumed | `TestProtocol`, `TestPreparation`, `TestRecords` |
 | The record is written before the launch; the handle survives a wait; an ambiguous launch and a reconnect never start a duplicate, also after the checkout moved or a preparation is blocked; a confirmation is bound to the ledger and the request | `TestProtocol`, `TestDuplicatePrevention`, `TestRecords`, `TestRecoveryBeforeAnyNewPreparation`, `TestPreparingAgainAfterTheCheckoutMoved`, `TestConfirmationIsBoundToTheLedger` |
