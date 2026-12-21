@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import json
 import os
 import re
@@ -812,15 +811,15 @@ def _publish_for_start(
     handoff: render.Handoff,
     inputs: StartInputs,
 ) -> list[Path]:
-    """Create ``out`` (it must be new), publish into it and leave nothing half-claimed."""
+    """Create ``out`` (it must be new), publish into it and leave nothing half-claimed.
+
+    The directory has the bits 0o700 and the files 0o600 from the moment each
+    exists, whatever the umask, and the caller's umask is kept: the handoff holds
+    package content, the manifest holds host paths, and the parent may be shared.
+    Nothing that exists is given other bits.
+    """
     try:
-        out.mkdir()
-    except FileExistsError as exc:
-        raise refusal(
-            "start.out_exists",
-            "the handoff directory already exists; an existing file or directory "
-            "is never reused. Preview again naming a new directory with --out.",
-        ) from exc
+        parent_fd = os.open(out.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except OSError as exc:
         raise refusal(
             "start.out_unwritable",
@@ -828,10 +827,48 @@ def _publish_for_start(
             "naming another new directory with --out.",
         ) from exc
     try:
-        return _publish_handoff(out, stage, outputs, handoff, inputs, force=False)
+        return _publish_private(parent_fd, out, stage, outputs, handoff, inputs)
+    finally:
+        os.close(parent_fd)
+
+
+def _publish_private(
+    parent_fd: int,
+    out: Path,
+    stage: HandoffStage,
+    outputs: dict[str, bytes],
+    handoff: render.Handoff,
+    inputs: StartInputs,
+) -> list[Path]:
+    try:
+        dir_fd, made = create_private_directory(parent_fd, out.name)
+    except FileExistsError as exc:
+        raise refusal(
+            "start.out_exists",
+            "the handoff directory already exists; an existing file or directory "
+            "is never reused. Preview again naming a new directory with --out.",
+        ) from exc
+    except DestinationChangedError as exc:
+        raise refusal(
+            "start.out_unwritable",
+            "the handoff directory changed while it was being created, so nothing "
+            "is written into it. Preview again naming another new directory with "
+            "--out.",
+        ) from exc
+    except OSError as exc:
+        raise refusal(
+            "start.out_unwritable",
+            f"cannot create the handoff directory: {exc.strerror}. Preview again "
+            "naming another new directory with --out.",
+        ) from exc
+    os.close(dir_fd)
+    try:
+        return _publish_handoff(
+            out, stage, outputs, handoff, inputs, force=False, mode=0o600
+        )
     except OmnitientError as exc:
-        with contextlib.suppress(OSError):
-            out.rmdir()  # only if empty: nothing that was written is removed
+        # Only the directory made here, and only if empty: nothing written is removed.
+        remove_directory(parent_fd, out.name, made)
         raise OmnitientError(
             [
                 Diagnostic(

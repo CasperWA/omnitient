@@ -147,6 +147,23 @@ Under the assumptions of o1-contract.md section 8.2 the Markdown handoff is then
 `render --force` in the directory of a start bundle is not a way to move it: it replaces the manifest with one that lists the Markdown and JSON handoffs and not the probe, and reports success.
 The reading plan (section 1.4) is printed once and is not in the bundle, so a copy does not carry it.
 
+**Permissions.**
+The handoff holds package content and the manifest holds host paths, and the parent directory may be shared, so the bundle is the owner's alone whatever the umask.
+This is a rule of `start handoff` only: `render`, `review` and the other commands keep their own modes, and o1-contract.md section 10 is unchanged for them.
+
+- The directory is created with exactly the bits 0o700, in the parent opened once, with the umask set to 0o077 for the one `mkdir` and restored at once; its bits are then set on the open directory.
+- The Markdown handoff, the reader probe and the manifest are each created exclusively with the bits 0o600 masked by the caller's umask, and set to exactly 0o600 on the open file before any data is written.
+- So no group or other bit is set at any moment, during creation or after a failure: nothing is created broadly accessible and narrowed afterwards.
+- The caller's umask is the same after the command as before, on success and on every refusal.
+- A umask that masks the owner's own bits (for example 0o277 or 0o777) still gives a 0o700 directory and 0o600 files, which the command reads back and verifies.
+- Nothing that exists is given other bits: an existing `--out` is refused (`start.out_exists`) and keeps its own, and no other path is changed.
+- Exclusive creation, the manifest last, the read-back, the diagnostics, the removal of the directory only while it is the one created and still empty, and the preview's facts and token are as before.
+
+Limits: the bits are the POSIX permission bits on a local filesystem, under the trust assumptions of o1-contract.md section 10.
+Access that the parent's or the filesystem's own controls grant (an ACL that is not derived from the mode, a mount that ignores or fixes modes, or a privileged user) is not something these bits can withdraw, and a process of the same user is not defended against.
+The parent must be readable to be opened; one that is only writable and searchable is refused (`start.out_unwritable`).
+A bundle that an earlier version delivered keeps the modes it was created with; nothing here changes it.
+
 On success it prints the files, the byte count and SHA-256 of the handoff, a statement that it verified the stored bytes and does not verify what a reader's tool presents, and the reading plan.
 It prints `handoff delivered` only after the bundle verified, and a render or write failure exits 1 before anything is reported as ready to read.
 
@@ -469,6 +486,7 @@ With `--checkout` (section 2.1) the preview, `git-check` and every Git command r
 | An informational preview prints no token: target not the working directory, no or unusable directory, unreadable handoff | `TestNoUsableToken` |
 | The handoff is the renderer's READY output, in a new directory outside the target, verified, with a probe | `TestHandoff` |
 | An existing file or directory is never reused or removed, and advice is one this command supports | `TestHandoff` |
+| The handoff directory is 0o700 and its three files 0o600 from creation, under permissive, usual, private and owner-masking umasks, on failure too, in both modes; the caller's umask is kept, an existing path keeps its bits, and the preview and `render` are unchanged | `TestHandoffIsPrivate`, `TestHandoffAndRecheck` (`tests/test_start_commit.py`) |
 | Missing or stale approval, unmapped root, drifted context and an open decision block, and hand over no work | `TestBlocked` |
 | A change to the package, revision, location, mappings, checkout location or identity, or directory is refused before context is read; a changed rendered handoff is refused before anything is created | `TestChangeSincePreview` |
 | An unusable checkout is refused; a root that differs from the target is information | `TestCheckout`, `TestPreview` |

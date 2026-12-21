@@ -686,6 +686,29 @@ class TestHandoffAndRecheck:
             for l in lines[plan:]
         )
 
+    @pytest.mark.parametrize("mask", [0o000, 0o022], ids=oct)
+    def test_the_handoff_is_private_under_a_permissive_umask(
+        self, commit: Commit, target: Path, out: Path, mask: int
+    ) -> None:
+        token = commit.token()
+        before = git_snapshot(target)
+        previous = os.umask(mask)
+        try:
+            code, stdout, err = commit.handoff(token)
+            kept = os.umask(mask)
+        finally:
+            os.umask(previous)
+        assert code == 0, err
+        assert "no Git write has been made" in stdout
+        assert kept == mask, "the caller's umask is kept"
+        assert git_snapshot(target) == before
+        assert stat.S_IMODE(out.lstat().st_mode) == 0o700
+        assert {e.name: stat.S_IMODE(e.lstat().st_mode) for e in out.iterdir()} == {
+            start.HANDOFF_FILE: 0o600,
+            start.PROBE_FILE: 0o600,
+            f"handoff-{start.START_STAGE}.meta.json": 0o600,
+        }
+
     def test_the_recheck_passes_while_nothing_changed_and_writes_nothing(
         self, commit: Commit, target: Path
     ) -> None:

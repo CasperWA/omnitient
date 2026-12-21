@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import fnmatch
 import os
 import re
@@ -15,7 +17,7 @@ import shutil
 import stat
 import subprocess
 import sys
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,6 +39,7 @@ from omnitient.store import load_package, read_bundle
 
 Run = Callable[..., tuple[int, str, str]]
 Write = Callable[..., Path]
+StrPath = str | os.PathLike[str]
 
 ROOT = Path(__file__).parent.parent
 SKILL = ROOT / ".claude" / "skills" / "omnitient-start"
@@ -722,6 +725,213 @@ class TestHandoff:
         assert "error[start.unreadable]" in err
         assert stdout == ""
         assert not out.exists()
+
+
+MANIFEST_FILE = f"handoff-{start.START_STAGE}.meta.json"
+BUNDLE = (HANDOFF_FILE, PROBE_FILE, MANIFEST_FILE)
+
+
+def current_umask() -> int:
+    mask = os.umask(0o077)
+    os.umask(mask)
+    return mask
+
+
+@contextlib.contextmanager
+def umask(mask: int) -> Iterator[None]:
+    """Run the block under ``mask``, then restore the test process's own umask."""
+    previous = os.umask(mask)
+    try:
+        yield
+    finally:
+        os.umask(previous)
+
+
+def modes(directory: Path) -> dict[str, int]:
+    """The permission bits of ``directory`` (as ``.``) and of every entry in it."""
+    found = {".": stat.S_IMODE(directory.lstat().st_mode)}
+    for entry in directory.iterdir():
+        found[entry.name] = stat.S_IMODE(entry.lstat().st_mode)
+    return found
+
+
+class Creations:
+    """The permission bits each named directory or file had the moment it existed.
+
+    A final mode says nothing about a file that was broadly readable while it was
+    being written and narrowed afterwards, so the creating call is observed.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, names: Collection[str]) -> None:
+        self.seen: dict[str, int] = {}
+        real_mkdir, real_open = os.mkdir, os.open
+
+        def mkdir(
+            path: StrPath, mode: int = 0o777, *, dir_fd: int | None = None
+        ) -> None:
+            real_mkdir(path, mode, dir_fd=dir_fd)
+            name = Path(os.fsdecode(path)).name
+            if name in names:
+                info = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+                self.seen[name] = stat.S_IMODE(info.st_mode)
+
+        def open_(
+            path: StrPath, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+        ) -> int:
+            fd: int = real_open(path, flags, mode, dir_fd=dir_fd)
+            name = Path(os.fsdecode(path)).name
+            if flags & os.O_CREAT and name in names:
+                self.seen[name] = stat.S_IMODE(os.fstat(fd).st_mode)
+            return fd
+
+        monkeypatch.setattr(os, "mkdir", mkdir)
+        monkeypatch.setattr(os, "open", open_)
+
+
+class TestHandoffIsPrivate:
+    """The handoff is the owner's alone under any umask (start-contract.md 1.3)."""
+
+    PRIVATE: ClassVar[dict[str, int]] = {
+        ".": 0o700,
+        HANDOFF_FILE: 0o600,
+        PROBE_FILE: 0o600,
+        MANIFEST_FILE: 0o600,
+    }
+
+    @pytest.fixture
+    def creations(self, monkeypatch: pytest.MonkeyPatch, out: Path) -> Creations:
+        return Creations(monkeypatch, {out.name, *BUNDLE})
+
+    def assert_never_shared(self, creations: Creations, out: Path) -> None:
+        assert set(creations.seen) == {out.name, *BUNDLE}, creations.seen
+        shared = {n: oct(b) for n, b in creations.seen.items() if b & 0o077}
+        assert shared == {}, "group or others had access while it was created"
+
+    def deliver(self, session: Session, mask: int) -> tuple[int, str, str, int]:
+        token = session.token()
+        with umask(mask):
+            code, stdout, err = session.handoff(token)
+            kept = current_umask()
+        return code, stdout, err, kept
+
+    @pytest.mark.parametrize("mask", [0o000, 0o002, 0o022, 0o027, 0o077], ids=oct)
+    def test_the_directory_and_its_files_are_private_under_any_umask(
+        self, session: Session, creations: Creations, mask: int
+    ) -> None:
+        code, stdout, err, kept = self.deliver(session, mask)
+        assert code == 0, err
+        assert "omnitient start: handoff delivered" in stdout
+        assert kept == mask, "the caller's umask is kept"
+        assert modes(session.out) == self.PRIVATE
+        self.assert_never_shared(creations, session.out)
+        bundle = read_bundle(session.out, MANIFEST_FILE)
+        assert bundle.files[HANDOFF_FILE] == (session.out / HANDOFF_FILE).read_bytes()
+
+    @pytest.mark.parametrize("mask", [0o277, 0o477, 0o700, 0o777], ids=oct)
+    def test_a_umask_that_masks_the_owners_own_bits_still_gives_a_private_bundle(
+        self, session: Session, creations: Creations, mask: int
+    ) -> None:
+        code, stdout, err, kept = self.deliver(session, mask)
+        assert code == 0, err
+        assert "omnitient start: handoff delivered" in stdout
+        assert kept == mask
+        assert modes(session.out) == self.PRIVATE
+        self.assert_never_shared(creations, session.out)
+
+    def test_an_existing_directory_keeps_its_own_bits(self, session: Session) -> None:
+        token = session.token()
+        session.out.mkdir()
+        session.out.chmod(0o755)
+        with umask(0o000):
+            code, stdout, err = session.handoff(token)
+            kept = current_umask()
+        assert code == 1
+        assert "error[start.out_exists]" in err
+        assert stdout == ""
+        assert kept == 0o000
+        assert modes(session.out) == {".": 0o755}, "an existing path is never changed"
+
+    def test_a_directory_that_cannot_be_created_keeps_the_umask(
+        self, session: Session, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        token = session.token()
+        real = os.mkdir
+
+        def refused(
+            path: StrPath, mode: int = 0o777, *, dir_fd: int | None = None
+        ) -> None:
+            if Path(os.fsdecode(path)).name == session.out.name:
+                raise PermissionError(errno.EACCES, "Permission denied")
+            real(path, mode, dir_fd=dir_fd)
+
+        monkeypatch.setattr(os, "mkdir", refused)
+        with umask(0o000):
+            code, stdout, err = session.handoff(token)
+            kept = current_umask()
+        assert code == 1
+        assert "error[start.out_unwritable]" in err
+        assert "Permission denied" in err
+        assert stdout == ""
+        assert kept == 0o000
+        assert not session.out.exists()
+
+    def test_a_failed_publication_leaves_nothing_shared_and_keeps_the_umask(
+        self, session: Session, creations: Creations, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        token = session.token()
+        real = cli.read_bundle
+
+        def tampered(directory: Path, name: str) -> object:
+            (directory / HANDOFF_FILE).write_bytes(b"truncated")
+            return real(directory, name)
+
+        monkeypatch.setattr(cli, "read_bundle", tampered)
+        with umask(0o000):
+            code, stdout, err = session.handoff(token)
+            kept = current_umask()
+        assert code == 1
+        assert "output.conflict" in err
+        assert "handoff delivered" not in stdout
+        assert kept == 0o000
+        # What was written is left, as before, and stays the owner's alone.
+        assert modes(session.out) == self.PRIVATE
+        self.assert_never_shared(creations, session.out)
+
+    def test_a_publication_that_fails_before_any_file_removes_the_directory(
+        self, session: Session, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        token = session.token()
+
+        def failing(*_a: object, **_k: object) -> None:
+            raise refusal("output.unwritable", "cannot write")
+
+        monkeypatch.setattr(cli, "publish_bundle", failing)
+        with umask(0o000):
+            code, _, err = session.handoff(token)
+            kept = current_umask()
+        assert code == 1
+        assert "error[output.unwritable]" in err
+        assert kept == 0o000
+        assert not session.out.exists()
+
+    def test_the_preview_and_render_are_unchanged(
+        self, session: Session, tmp_path: Path
+    ) -> None:
+        with umask(0o022):
+            first = session.preview()
+            code, _, err = session.run(
+                "render", session.pkg_file, "--stage", "implementation",
+                "--out", tmp_path / "rendered", "--format", "md",
+                "--root", f"repo={session.repo}",
+            )  # fmt: skip
+        assert first == session.preview()
+        assert not session.out.exists()
+        assert code == 0, err
+        assert modes(tmp_path / "rendered") == {
+            ".": 0o755,
+            "handoff-implementation.md": 0o644,
+            MANIFEST_FILE: 0o644,
+        }, "render keeps the umask's modes (o1-contract.md section 10)"
 
 
 def forge_destination(token: str, destination: Path) -> str:
