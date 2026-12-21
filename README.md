@@ -160,7 +160,11 @@ Context files that a package lists are read under O1's separate symlink rules.
 ```bash
 omnitient overview work --root repo=$HOME/src/my-repo
 omnitient overview work --root repo=$HOME/src/my-repo --json
+omnitient overview work --root repo=$HOME/src/my-repo --index
 ```
+
+`--index` writes a smaller JSON document (`omnitient/overview-index` version 1) from the same single assessment: per package its path, status, identity, delivery summary and, per stage, whether it is ready and which kinds of attention it needs, without messages or blocker lists.
+It is meant for collections whose full `--json` document would exceed the output bound; ask `show --json` or `validate --json` for one package's detail, and compare the fields they share before relying on it (see section 12 of [docs/o2-overview-contract.md](docs/o2-overview-contract.md)).
 
 Start implementing one package from a Claude Code session opened in the project.
 The project skill `/omnitient-start PACKAGE --out DIR [--root NAME=DIR]... [--roots-file FILE] [--checkout DIR]` runs `omnitient start preview`, which only reads and shows the package, revision, target checkout, proposed handoff directory, declared inputs and proposed write scope, and waits for you before anything is written or edited.

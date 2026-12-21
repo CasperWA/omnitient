@@ -2112,7 +2112,12 @@ def test_the_overview_modules_import_nothing_that_could_spawn_or_connect() -> No
         "ctypes",
         "pickle",
     }
-    for name in ("collection.py", "overview.py", "overview_render.py"):
+    for name in (
+        "collection.py",
+        "overview.py",
+        "overview_render.py",
+        "overview_index.py",
+    ):
         tree = ast.parse((source / name).read_text(encoding="utf-8"))
         imported = {
             part

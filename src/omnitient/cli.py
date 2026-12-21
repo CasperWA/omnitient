@@ -31,6 +31,7 @@ from omnitient import (
     headless,
     ledger,
     ops,
+    overview_index,
     overview_render,
     readiness,
     render,
@@ -4906,14 +4907,17 @@ def _abandon_stdout() -> None:
 
 def cmd_overview(args: argparse.Namespace) -> int:
     result = collection_overview(args.collection, args.root or (), args.roots_file)
-    render_fn = (
-        overview_render.render_json if args.json else overview_render.render_text
-    )
+    if args.index:
+        render_fn = overview_index.render_index
+    elif args.json:
+        render_fn = overview_render.render_json
+    else:
+        render_fn = overview_render.render_text
     rendered = render_fn(result)
     delivered = rendered.overview
-    if not args.json and delivered.results_status == "omitted":
-        # Text mode reports a refusal like the other commands do; JSON always
-        # answers with one envelope on stdout.
+    if not (args.json or args.index) and delivered.results_status == "omitted":
+        # Text mode reports a refusal like the other commands do; JSON and the
+        # index always answer with one envelope on stdout.
         for diag in delivered.diagnostics:
             _err(diag.format())
         return EXIT_REFUSED
@@ -5586,7 +5590,13 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="COLLECTION",
         help="directory whose immediate subdirectories hold work-package.json",
     )
-    p.add_argument("--json", action="store_true")
+    form = p.add_mutually_exclusive_group()
+    form.add_argument("--json", action="store_true")
+    form.add_argument(
+        "--index",
+        action="store_true",
+        help="write the bounded index (omnitient/overview-index v1) instead",
+    )
     p.set_defaults(func=cmd_overview)
 
     p = sub.add_parser(

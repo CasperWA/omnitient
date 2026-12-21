@@ -25,8 +25,10 @@ It compares neither `package.project` with a directory name nor one package with
 ## 2. Command
 
 ```text
-omnitient overview COLLECTION [--root NAME=ABSOLUTE_DIRECTORY ...] [--roots-file FILE] [--json]
+omnitient overview COLLECTION [--root NAME=ABSOLUTE_DIRECTORY ...] [--roots-file FILE] [--json | --index]
 ```
+
+`--index` writes the bounded index of section 12 instead of the full JSON document.
 
 `COLLECTION` is a directory chosen by the operator.
 It is the only project boundary: there is no implicit collection, registry, Git discovery or automatic inclusion of examples.
@@ -131,7 +133,7 @@ Keys are in the fixed order below; the text is `json.dumps(..., ensure_ascii=Tru
 | Key | Type | Meaning |
 | --- | --- | --- |
 | `schema` | string | `omnitient/overview` |
-| `schema_version` | integer | `1` |
+| `schema_version` | integer | `2` since O3 ([o3-closeout-contract.md](o3-closeout-contract.md), section 10.2); the O2 release wrote `1` |
 | `discovery_complete` | boolean | Section 6. |
 | `assessment_complete` | boolean | Section 6. |
 | `results_status` | string | `complete`, `partial` or `omitted` (section 6). |
@@ -295,3 +297,83 @@ Every item is an offline pytest test in `tests/test_overview.py` unless noted.
 | Existing commands unchanged; command in the installed distribution | `test_the_overview_command_is_listed_beside_the_o1_commands_in_help` (names only), the O1 modules and their tests, which this slice does not change, `test_packaging.py` (marker `packaging`) |
 
 The read-only test compares content, type, permission bits, size and modification time before and after, and ignores access times: an operating system updating `atime` when a file is read is not an application write.
+
+## 12. Index output (`--index`)
+
+Added on 2026-12-18.
+The full JSON document grows with every blocker and warning of every package, and with every mapped root that no package declares, so a collection of realistic drafts can reach the output bound and be refused, which withholds the list of packages altogether.
+The index is a smaller, opt-in form of the same result that names each package, its status and its readiness, and leaves the detail to `show --json` and `validate --json`.
+
+```text
+omnitient overview COLLECTION [--root NAME=ABSOLUTE_DIRECTORY ...] [--roots-file FILE] --index
+```
+
+- `--index` and `--json` cannot be combined; giving both is an argument error (exit `2`).
+  The text report and `--json` are unchanged, byte for byte.
+- Mapping validation, discovery, assessment order, the bounds of section 7, the delivery rule and the exit statuses of section 6 are those of `--json`.
+  The exit status is `0` exactly when the delivered overview succeeds, as for `--json`.
+- The index is a projection of the one in-memory overview that the assessment built.
+  It reads nothing again, assesses nothing again and does not build the full JSON entries first.
+  It adds no limit, cache, hash or field to the assessment.
+- It is serialised like section 5: `json.dumps(..., ensure_ascii=True, allow_nan=False, indent=2)` plus one final line feed, ASCII only, keys in the order below.
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `schema` | string | `omnitient/overview-index` |
+| `schema_version` | integer | `1` |
+| `discovery_complete`, `assessment_complete`, `results_status` | | As in sections 5 and 6. |
+| `counts` | object or `null` | Exactly the `counts` object of section 5 (seven keys, same order), or `null` when `results_status` is `omitted`. |
+| `diagnostics` | array | The collection diagnostics, collapsed. |
+| `entries` | array | One per candidate, in the order of section 3. |
+
+A collection diagnostic is `{code, severity, location, count}`: one per distinct `(code, severity, location)` of the full document's collection diagnostics, sorted by code, then severity, then location, where `count` is how many of them share it.
+Messages are not carried.
+So a duplicate package id gives `overview.duplicate_id` with a count of the ids that are shared, not the paths, and every mapped root that no package declares adds to the count of one `roots.unknown` diagnostic instead of adding a message that names it.
+
+An entry is `{path, status, package, diagnostic_codes, readiness}`:
+
+- `path` and `status` are those of the full document.
+  A name that is not valid UTF-8 keeps its surrogate escapes (`\udc80` to `\udcff`), as in section 3; a strict decoder outside Python may refuse them.
+- `package` is `null` unless the entry is `valid`.
+  It has `id`, `title`, `declared_stage`, `content_digest`, `manifest_schema_version` and `delivery`, the six-key O3 delivery summary ([o3-closeout-contract.md](o3-closeout-contract.md), section 10.1) unchanged.
+  The digest scheme is not carried; in this release it follows from the manifest version.
+- `diagnostic_codes` lists the distinct codes of the entry's own diagnostics in the order they first occur, without messages or locations.
+- `readiness` is `null` unless the entry is `valid`.
+  It maps `planning`, `implementation` and `review`, in that order, to `{ready, actions}`, where `actions` lists the codes of the section 4.1 categories that the stage has, in their fixed order, without `handoff_ready`, which says no more than `ready`.
+  Blockers and warnings, their messages and the references of each action are not carried; `validate --json` has them.
+
+**Refusal and bound.**
+A refusal is `omitted` with `counts: null`, `entries: []` and exactly one diagnostic with a count of `1`, as in section 6.
+The index has the bound of section 7.
+A document that does not fit is replaced as a whole by the `overview.output_limit` refusal, which keeps the flags as established; it is never cut short and never a subset.
+For 100 entries of the largest shape the calculated size is about 573,000 bytes, but only under assumptions that nothing enforces: directory names of at most 255 bytes, valid entries carrying no entry codes other than `delivery.reserve_deficit` and `overview.duplicate_id`, and entry codes of at most 40 characters from the present vocabulary.
+The guard, not the calculation, is what keeps the output bounded.
+
+**Empty is not unknown.**
+Only `results_status: complete` with non-null `counts` and zero candidates says that the collection holds no package.
+An `omitted` index is a refusal and says nothing about the collection; a `partial` one is not an inventory, because a link or a location that could not be examined may hide packages.
+Absence from an index never means that no work, readiness, approval or acceptance exists.
+
+**Stale detail.**
+An index is one snapshot under one host mapping.
+Before acting on the detail of `show --json` or `validate --json`, compare the fields both carry, under the same mapping: `content_digest`, the declared stage, the delivery summary and `ready` for each stage.
+Any difference means the index is stale: read again, and never merge the two.
+Equality does not prove that the file is unchanged or that the snapshot still holds, and readiness is established for an action only by a fresh `validate` at that point.
+
+**Host mapping.**
+The index does not limit the mapping either: `--root` can be repeated without a count, and the index only collapses what the mapping adds to one counted diagnostic.
+It does not say which roots are unknown; the text report and `--json` do, within their bound.
+
+| Criterion | Tests (in `tests/test_overview_index.py`) |
+| --- | --- |
+| Exact envelope, key order, types and canonical bytes for both manifest versions | `test_index_envelope_key_order_types_and_canonical_bytes`, `test_manifest_v1_and_v2_entries_carry_their_version_and_delivery_summary` |
+| Every shared field equals the full document, over the section 6 rows | `test_index_is_the_projection_of_the_full_document_for_every_row`, `test_entry_order_follows_the_full_document_and_file_system_bytes` |
+| A strict reader of the contract rejects documents and bytes with one fault | `test_the_strict_reader_rejects_documents_with_one_fault`, `test_the_strict_reader_rejects_bytes_with_one_fault` |
+| Empty versus refused versus partial | `test_empty_collection_is_complete_with_zero_candidates`, `test_refusals_are_omitted_with_one_counted_diagnostic`, `test_a_link_makes_the_index_partial`, `test_a_location_that_cannot_be_examined_is_unassessed_and_partial` (skipped as root) |
+| Duplicates, unknown roots, unmapped context, undecodable names | `test_duplicate_ids_are_counted_and_every_carrier_is_flagged`, `test_unknown_roots_collapse_to_one_counted_diagnostic`, `test_unmapped_context_is_supply_context_and_not_ready`, `test_undecodable_names_keep_their_canonical_surrogate_escapes` |
+| Collapsing, distinct codes, no messages | `test_collection_diagnostics_are_distinct_counted_and_sorted`, `test_entry_diagnostic_codes_are_distinct_in_first_seen_order`, `test_index_carries_no_message_host_path_or_context_content` |
+| Bounds: 100 and 101 candidates, 1000 and 1001 entries, the guard, a maximal document | `test_bounds_are_those_of_the_full_document`, `test_a_document_over_the_bound_is_replaced_by_the_whole_refusal`, `test_a_maximal_index_fits_under_the_bound`, `test_diagnostic_growth_does_not_grow_the_index` |
+| A full document refused for its size while the index is complete | `test_many_undeclared_roots_refuse_the_full_document_but_not_the_index`, `test_large_packages_refuse_the_full_document_but_not_the_index` |
+| One assessment, no extra reads, no full entries built | `test_the_index_assesses_once_and_reads_what_json_reads` |
+| Mutual exclusion and unchanged other forms | `test_index_and_json_cannot_be_combined`, `test_text_and_json_outputs_do_not_change_with_the_index` |
+| Delivery: short, zero and `None` counts, raised errors, a real broken pipe | `test_index_delivery_failures_are_those_of_json`, `test_index_to_a_closed_pipe_exits_1` (child process with a timeout) |
