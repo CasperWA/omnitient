@@ -120,6 +120,18 @@ This is the procedure; `test_the_documented_check_procedure_gives_the_documented
    The paths recorded in its sidecar are not opened, so the old places need not exist.
 6. When you are about to act on a verdict, run the check at that moment.
    It describes the instants at which the files were read, it cannot tell an altered bundle whose manifest was rewritten from a changed input, and it is not a signature.
+7. To use the verdict from a program, add `--json`:
+
+   ```bash
+   omnitient render pkg --stage planning --check bundle --root repo=$PWD/repo --json
+   ```
+
+   The command prints one JSON document (`omnitient/render-check`, version 1) and exits with the same status as the text form.
+   Read `outcome`, `integrity.state`, each `documents[].state`, `currency.state` and `readiness.state` as separate fields, and read `unavailable` for what could not be assessed; do not search the text.
+   The document holds no host path, no document content and no diagnostic text, only codes, digests, names and counts, and `omissions` says what it leaves out.
+   It names the program (`tool.name` and `tool.version`) but not the file the code was loaded from, so a caller that must know which source answered checks that itself, for example by importing the module with the same interpreter and `PYTHONPATH`.
+   `--json` is accepted only with `--check`; with `--out` it is a usage error and nothing is written.
+   The fields are listed under "The JSON verdict" below.
 
 A bundle written by `start handoff`, a regular review preparation or `--out -` is not an ordinary render bundle; the check refuses it with `check.bundle_unsupported` before opening any of its files.
 The check applies stricter rules than the readers that verify a bundle after writing it (links are not followed, and only the stage's two document names may be listed), which the contract tabulates.
@@ -137,6 +149,39 @@ current readiness for planning: BLOCKED (1 blocker(s))
   blocker[decision.unresolved] D1: ...
 this compares bytes at the moment they were read; it is no approval, acceptance or authority to proceed, and the manifest does not show who wrote the bundle
 ```
+
+### The JSON verdict
+
+`--check DIR --json` prints the verdict as one JSON document on standard output in place of the text, with the same exit status.
+One typed assessment (`omnitient.render_check`, which does no I/O) drives the text, the document and the exit status, so they cannot disagree, and the text, its streams and its exit statuses are the ones in the O1 contract ([o1-contract.md](o1-contract.md), section 8.4), byte for byte.
+`--json` without `--check` is a usage error, exit `2`, and nothing is written: it has no part in writing a handoff.
+A usage error has no verdict and so no document.
+Every other outcome, the refusals included, has exactly one document and nothing on standard error except the `warning[roots.unknown]` lines that the text form prints too.
+
+| Key | Content |
+| --- | --- |
+| `schema`, `schema_version` | `omnitient/render-check`, `1`. |
+| `tool` | `name` (`omnitient`) and `version` of the program that answered. Where it was loaded from, and whether that source is the one intended, is left to the caller. |
+| `stage`, `outcome`, `exit_status` | The stage; `match`, `differs`, `bundle_incomplete`, `bundle_unsupported` or `unassessable`; and the process exit status (`0`, `3`, `1`, `1`, `1`). |
+| `integrity` | `state` (`verified`, `not_verified` or `unsupported`), the `manifest` name derived from the stage, `reasons` (`check.bundle_incomplete` or `check.bundle_unsupported`), and for a refusal `problem_count` and `unreadable_count`, the number of problems that are a failure to read a file that is there. |
+| `currency` | `state` (`matches`, `differs` or `unavailable`), `reasons` (`check.documents_match`, `check.documents_differ`, `check.not_compared` when integrity stopped the check, `check.unassessable`), and `differing`, the names of the documents that differ. For inputs that cannot be assessed, `underlying` lists the `code` and `severity` of their diagnostics. |
+| `documents` | One entry per listed document: `name`, `format` (`md` or `json`) and `state` (`matches`, `differs` or `unavailable`). Empty when the bundle was refused, because nothing it lists was trusted. |
+| `readiness` | `state` (`ready`, `blocked` or `unavailable`), the `stage`, `reasons`, and for a current readiness `blockers` and `warnings`, each with `count`, `listed` (the `code`, `severity` and `location` of the first 20) and `truncated`. |
+| `package` | `state` (`assessed` or `unavailable`) and the current `revision` and `file_sha256`, or `null`. |
+| `recorded` | `informational` is always `true`. The manifest's revision and package file digest, each only when exactly 64 lowercase hexadecimal characters and otherwise `null`, each beside its `relation` to the current value (`same`, `different` or `unavailable`). They never decide currency. |
+| `unavailable` | The sections that could not be assessed, sorted: `currency`, `documents`, `package`, `readiness`, `recorded`. |
+| `omissions`, `limits` | What no document contains, by name (`authority`, `diagnostic_messages`, `document_content`, `host_paths`, `recorded_metadata_beyond_digests`, `runtime_origin`, `source_verification`, `unlisted_files`), and the cut of each diagnostics list. |
+
+The document is ASCII with a fixed key order, indented, and ends with one newline; the same assessment gives the same bytes.
+It never holds a host path, the content of a document, a credential or the text of a diagnostic.
+The names are derived from the stage, the digests are checked, and every diagnostic is a code, a severity and a location (a decision or context id), cut at 80 characters.
+Every list is cut at 20 entries and says so, so no input makes it longer than 262,144 bytes.
+A section that could not be assessed says `unavailable` with a reason code; a difference or a match is never made up for it.
+A caller decides from the fields and never from the text, and `exit_status` is the status of the process.
+Equality of the documents is still no authority to proceed.
+
+The O1 contract's section 8.4 defines the three questions and the exit statuses; this section is the reference for the document.
+`test_render_check_json.py` tests the assessment without any file, and the `test_json_check_*` tests in `tests/test_cli.py` run the command on synthetic bundles, including a consumer that decides every case from the fields alone.
 
 ## Notices
 
@@ -164,6 +209,7 @@ That is specific to this example: a handoff generated from other packages embeds
 | `src/omnitient/store.py` | Exclusive creation, checked updates, handoff bundle publication and verification, including the read-only reader of a delivered ordinary bundle behind `render --check`. |
 | `src/omnitient/safeio.py` | Bounded regular-file reads and strict JSON parsing. |
 | `src/omnitient/render.py` | Markdown and JSON handoffs, with no I/O. |
+| `src/omnitient/render_check.py` | The typed verdict of `render --check`: the text, the `--json` document and the exit status, with no I/O. |
 | `src/omnitient/collection.py` | Shallow, read-only discovery of the packages in one directory (O2). |
 | `src/omnitient/overview.py` | Assessment of a collection with the O1 engine (O2). |
 | `src/omnitient/overview_render.py` | JSON and text serialisation of an overview, with no I/O (O2). |

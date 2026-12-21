@@ -34,6 +34,7 @@ from omnitient import (
     overview_render,
     readiness,
     render,
+    render_check,
     review,
     rules,
     start,
@@ -58,8 +59,9 @@ from omnitient.model import (
     WorkPackage,
 )
 from omnitient.overview import collection_overview
-from omnitient.overview_render import escape_text, shorten
+from omnitient.overview_render import escape_text
 from omnitient.readiness import Readiness
+from omnitient.render_check import CheckAssessment
 from omnitient.rules import SHA256
 from omnitient.safeio import NotRegularFileError, read_regular
 from omnitient.schema import parse_package
@@ -432,6 +434,12 @@ def _publish_handoff(
 
 def cmd_render(args: argparse.Namespace) -> int:
     stage: HandoffStage = args.stage
+    if args.json and args.check is None:
+        _err(
+            "omnitient render: error: --json is only for --check, which answers "
+            "with one JSON document; it takes no part in writing a handoff"
+        )
+        return EXIT_USAGE
     if args.check is not None:
         conflicts = [
             flag
@@ -487,26 +495,28 @@ def cmd_render(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-_CHECK_DIAGNOSTIC_LINES = 20
-_CHECK_MESSAGE_WIDTH = 300
-
-
-def _check_diagnostic(code: str, message: str) -> str:
-    """One ``error[...]`` line whose text is bounded and has no terminal control."""
-    return Diagnostic(code, "error", shorten(message, _CHECK_MESSAGE_WIDTH)).format()
-
-
 def _recorded_hex(manifest: Mapping[str, Any], key: str) -> str | None:
     """A recorded digest, only when it is exactly a SHA-256 in hex; never other text."""
     value = manifest.get(key)
     return value if isinstance(value, str) and SHA256.fullmatch(value) else None
 
 
-def _recorded_line(label: str, recorded: str | None, current: str) -> str:
-    if recorded is None:
-        return f"{label}: recorded not available; current {current}"
-    relation = "same" if recorded == current else "different"
-    return f"{label}: recorded {recorded}; current {current} ({relation})"
+def _emit_check(args: argparse.Namespace, assessment: CheckAssessment) -> int:
+    """Write the verdict, as one JSON document with ``--json`` and as text otherwise.
+
+    The assessment decides the exit status in both forms. Only this function
+    and the gathering below touch a stream; ``render_check`` is pure.
+    """
+    if args.json:
+        sys.stdout.write(render_check.render_json(assessment).decode("ascii"))
+        sys.stdout.flush()
+    else:
+        report = render_check.text_report(assessment)
+        for line in report.stderr:
+            _err(line)
+        for line in report.stdout:
+            _out(line)
+    return render_check.exit_code(assessment)
 
 
 def _render_check(args: argparse.Namespace) -> int:
@@ -517,29 +527,29 @@ def _render_check(args: argparse.Namespace) -> int:
     documents equal a rendering of the inputs named on this command line
     (currency), and what the current stage readiness is. It writes nothing and
     follows nothing the manifest supplies. A match is no authority to proceed.
+    The answers are gathered into one assessment (``render_check``) that drives
+    the text, the ``--json`` document and the exit status alike.
     """
     stage: HandoffStage = args.stage
     manifest_name, markdown_name, document_name = ordinary_names(stage)
     try:
         bundle = read_ordinary_bundle(args.check, stage)
     except IncompleteBundleError as exc:
-        unsupported = isinstance(exc, UnsupportedBundleError)
-        code = "check.bundle_unsupported" if unsupported else "check.bundle_incomplete"
-        for problem in exc.problems:
-            _err(_check_diagnostic(code, problem))
-        _err(
-            "bundle integrity: "
-            + (
-                "not an ordinary render bundle of this stage"
-                if unsupported
-                else "does not verify under its own manifest"
-            )
-            + "; nothing was compared"
+        return _emit_check(
+            args,
+            render_check.refused_bundle(
+                stage,
+                manifest_name,
+                exc.problems,
+                unsupported=isinstance(exc, UnsupportedBundleError),
+                unreadable_count=len(exc.unreadable),
+            ),
         )
-        return EXIT_REFUSED
 
     listed = [name for name in (markdown_name, document_name) if name in bundle.files]
     kind = {markdown_name: "md", document_name: "json"}
+    recorded_revision = _recorded_hex(bundle.manifest, "content_digest")
+    recorded_file = _recorded_hex(bundle.manifest, "package_file_sha256")
     try:
         loaded = load_package(args.package)
         mapping = _mapping(args, loaded.package)
@@ -550,68 +560,32 @@ def _render_check(args: argparse.Namespace) -> int:
             for name in listed
         }
     except OmnitientError as exc:
-        for diag in exc.diagnostics:
-            _err(shorten(diag.format(), _CHECK_MESSAGE_WIDTH))
-        _err(
-            _check_diagnostic(
-                "check.unassessable",
-                "the current inputs cannot be assessed, so nothing was compared",
-            )
+        return _emit_check(
+            args,
+            render_check.unassessable(
+                stage,
+                manifest_name,
+                listed,
+                exc.diagnostics,
+                recorded_revision=recorded_revision,
+                recorded_file_sha256=recorded_file,
+            ),
         )
-        _err(
-            f"bundle integrity: verified ({manifest_name}); "
-            "document currency: cannot be assessed"
-        )
-        return EXIT_REFUSED
 
-    changed = [name for name in listed if fresh[name] != bundle.files[name]]
-    report = handoff.readiness
-    _out(f"omnitient render --check: stage {stage}")
-    _out(
-        f"bundle integrity: verified ({manifest_name}; "
-        f"{', '.join(listed)}; unlisted files are not read)"
+    return _emit_check(
+        args,
+        render_check.compared(
+            stage,
+            manifest_name,
+            listed,
+            [name for name in listed if fresh[name] != bundle.files[name]],
+            recorded_revision=recorded_revision,
+            recorded_file_sha256=recorded_file,
+            current_revision=handoff.digest,
+            current_file_sha256=loaded.file_sha256,
+            readiness=handoff.readiness,
+        ),
     )
-    if changed:
-        _out(
-            "document currency: differs from the current inputs "
-            f"({', '.join(changed)})"
-        )
-        unchanged = [name for name in listed if name not in changed]
-        if unchanged:
-            _out(f"  equal to the current rendering: {', '.join(unchanged)}")
-    else:
-        _out(f"document currency: matches the current inputs ({', '.join(listed)})")
-    _out(
-        _recorded_line(
-            "package revision",
-            _recorded_hex(bundle.manifest, "content_digest"),
-            handoff.digest,
-        )
-    )
-    _out(
-        _recorded_line(
-            "package file sha256",
-            _recorded_hex(bundle.manifest, "package_file_sha256"),
-            loaded.file_sha256,
-        )
-    )
-    _out(
-        "  recorded values are provenance read from the manifest: not verified "
-        "and never used to decide currency"
-    )
-    state = "READY" if report.ready else f"BLOCKED ({len(report.blockers)} blocker(s))"
-    _out(f"current readiness for {stage}: {state}")
-    diagnostics = [*report.blockers, *report.warnings]
-    for diag in diagnostics[:_CHECK_DIAGNOSTIC_LINES]:
-        _out(f"  {shorten(diag.format(), _CHECK_MESSAGE_WIDTH)}")
-    if len(diagnostics) > _CHECK_DIAGNOSTIC_LINES:
-        _out(f"  ... and {len(diagnostics) - _CHECK_DIAGNOSTIC_LINES} more")
-    _out(
-        "this compares bytes at the moment they were read; it is no approval, "
-        "acceptance or authority to proceed, and the manifest does not show "
-        "who wrote the bundle"
-    )
-    return EXIT_NOT_READY if changed else EXIT_OK
 
 
 def _resolve_checkout(arg: Path | None) -> start.Checkout:
@@ -5087,6 +5061,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="also write a BLOCKED implementation/review document",
     )
     p.add_argument("--force", action="store_true", help="replace existing output files")
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help="with --check: print the verdict as one JSON document "
+        "(schema omnitient/render-check); the exit status is unchanged",
+    )
     p.set_defaults(func=cmd_render)
 
     p = sub.add_parser("start", help="preview, then deliver, an implementation handoff")
