@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import secrets
@@ -80,6 +81,49 @@ def test_load_diagnoses_missing_oversized_and_invalid(tmp_path: Path) -> None:
     with pytest.raises(OmnitientError) as info:
         load_package(bad)
     assert len(info.value.diagnostics) > 1  # all problems at once
+
+
+def test_load_refuses_a_name_that_is_too_long(tmp_path: Path) -> None:
+    too_long = "x" * (os.pathconf(tmp_path, "PC_NAME_MAX") + 1)
+    with pytest.raises(OmnitientError) as info:
+        load_package(tmp_path / too_long)
+    assert code_of(info) == "store.unreadable"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can search a directory of mode 000")
+def test_load_refuses_a_package_whose_parent_cannot_be_searched(
+    tmp_path: Path, package: WorkPackage
+) -> None:
+    locked = tmp_path / "locked"
+    (locked / "pkg").mkdir(parents=True)
+    create_package(locked / "pkg" / "work-package.json", package)
+    locked.chmod(0)
+    try:
+        with pytest.raises(OmnitientError) as info:
+            load_package(locked / "pkg")
+    finally:
+        locked.chmod(0o755)
+    assert code_of(info) == "store.unreadable"
+
+
+@pytest.mark.parametrize("failure", [errno.ENAMETOOLONG, errno.EACCES])
+def test_load_refuses_when_the_directory_test_itself_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: int
+) -> None:
+    """Python before 3.14 lets ``Path.is_dir`` raise these; later versions do not.
+
+    The test makes every version behave like the older one, so it does not
+    depend on the interpreter that runs it.
+    """
+
+    def raises(*_args: object) -> bool:
+        raise OSError(failure, os.strerror(failure))
+
+    monkeypatch.setattr(Path, "is_dir", raises)
+    with pytest.raises(OmnitientError) as info:
+        load_package(tmp_path / "pkg")
+    assert code_of(info) == "store.unreadable"
+    assert os.strerror(failure) in info.value.diagnostics[0].message
 
 
 def test_update_replaces_atomically_and_cleans_up(

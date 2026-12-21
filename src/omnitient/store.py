@@ -148,7 +148,13 @@ def package_path(arg: Path) -> Path:
 
 def load_package(arg: Path) -> LoadedPackage:
     """Read and validate a package; raises with all schema diagnostics."""
-    path = package_path(arg)
+    try:
+        path = package_path(arg)
+    except OSError as exc:
+        # Before Python 3.14 ``Path.is_dir`` raises for a name that is too long
+        # or a parent that cannot be searched; later versions answer ``False``
+        # and the read below reports the same condition.
+        raise refusal("store.unreadable", f"cannot read {arg}: {exc.strerror}") from exc
     try:
         raw = read_regular(path, MAX_PACKAGE_BYTES)
     except NotRegularFileError as exc:

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import json
 import os
@@ -26,7 +27,8 @@ import pytest
 import omnitient
 from conftest import sha
 from omnitient import ops
-from omnitient.cli import _truncate, build_parser, main
+from omnitient.cli import _mapping, _truncate, build_parser, main
+from omnitient.errors import Diagnostic, OmnitientError
 from omnitient.limits import MAX_OUTPUT_BYTES
 from omnitient.model import Decision, Root, WorkPackage
 from omnitient.schema import parse_package
@@ -2505,6 +2507,156 @@ def test_json_check_of_inputs_that_cannot_be_assessed_is_never_a_difference(
         str(tmp_path) not in out
     )  # the underlying diagnostics quote paths; this does not
     assert "differs" not in out
+
+
+UNEXAMINABLE = [
+    "package-component-too-long",
+    "root-self-loop",
+    "roots-file-escaped-nul",
+    "roots-file-lone-surrogate",
+    pytest.param(
+        "package-parent-inaccessible",
+        marks=pytest.mark.skipif(
+            os.geteuid() == 0, reason="root can search a directory of mode 000"
+        ),
+    ),
+]
+
+
+@contextlib.contextmanager
+def unexaminable_input(
+    case: str, pkg_file: Path, repo: Path, tmp_path: Path
+) -> Iterator[list[str]]:
+    """The package argument and the root options of an input that cannot be examined.
+
+    Each of these made an older version raise instead of refuse, on some Python
+    versions only: ``Path.is_dir`` and ``Path.resolve`` report these conditions
+    differently before and after 3.13 and 3.14.
+    """
+    if case == "package-component-too-long":
+        too_long = "x" * (os.pathconf(tmp_path, "PC_NAME_MAX") + 1)
+        yield [str(pkg_file.parent / too_long), "--root", f"repo={repo}"]
+    elif case == "root-self-loop":
+        loop = tmp_path / "loop"
+        loop.symlink_to(loop)
+        yield [str(pkg_file.parent), "--root", f"repo={loop}"]
+    elif case in ("roots-file-escaped-nul", "roots-file-lone-surrogate"):
+        escaped = "\\u0000" if case.endswith("nul") else "\\ud800"
+        roots = tmp_path / "roots.json"
+        roots.write_text(
+            '{"roots": {"repo": "/tmp/a' + escaped + 'b"}}', encoding="utf-8"
+        )
+        yield [str(pkg_file.parent), "--roots-file", str(roots)]
+    else:
+        locked = tmp_path / "locked"
+        (locked / "pkg").mkdir(parents=True)
+        shutil.copy(pkg_file, locked / "pkg" / "work-package.json")
+        locked.chmod(0)
+        try:
+            yield [str(locked / "pkg"), "--root", f"repo={repo}"]
+        finally:
+            locked.chmod(0o755)
+
+
+@pytest.mark.parametrize("case", UNEXAMINABLE)
+def test_check_of_an_input_that_cannot_be_examined_is_unassessable_not_a_crash(
+    run: Run, pkg_file: Path, repo: Path, tmp_path: Path, case: str
+) -> None:
+    bundle = deliver(run, pkg_file, repo, tmp_path / "bundle")
+    with unexaminable_input(case, pkg_file, repo, tmp_path) as (package, *roots):
+        words = ("render", package, "--stage", "planning", "--check", bundle, *roots)
+        code, out, err = in_child(*words, "--json")
+        text_code, text_out, text_err = in_child(*words)
+    assert (code, err) == (1, "")
+    document = decode_check(out)
+    assert document["outcome"] == "unassessable"
+    assert document["exit_status"] == 1
+    assert document["integrity"]["state"] == "verified"
+    assert document["currency"]["state"] == "unavailable"
+    assert document["currency"]["reasons"] == ["check.unassessable"]
+    assert document["currency"]["differing"] == []
+    assert {d["state"] for d in document["documents"]} == {"unavailable"}
+    assert document["readiness"]["state"] == "unavailable"
+    assert document["package"] == {
+        "state": "unavailable",
+        "revision": None,
+        "file_sha256": None,
+    }
+    assert document["unavailable"] == ["currency", "package", "readiness"]
+    assert document["currency"]["underlying"]["count"] == 1
+    assert verdict(document) == "cannot-assess-the-current-inputs"
+    for fragment in (str(tmp_path), tmp_path.name, "Traceback", "differs", "Error"):
+        assert fragment not in out
+    assert (text_code, text_out) == (1, "")
+    assert "Traceback" not in text_err
+    lines = text_err.splitlines()
+    assert any(line.startswith("error[check.unassessable]") for line in lines)
+    assert lines[-1] == (
+        "bundle integrity: verified (handoff-planning.meta.json); "
+        "document currency: cannot be assessed"
+    )
+    assert max(len(line) for line in lines) <= 400
+
+
+def mapping_args(*roots: str, roots_file: Path | None = None) -> argparse.Namespace:
+    return argparse.Namespace(root=list(roots), roots_file=roots_file)
+
+
+def refused_mapping(args: argparse.Namespace) -> Diagnostic:
+    with pytest.raises(OmnitientError) as info:
+        _mapping(args)
+    (diagnostic,) = info.value.diagnostics
+    assert diagnostic.code == "roots.invalid"
+    return diagnostic
+
+
+def test_a_root_that_is_a_symlink_loop_is_refused_with_no_path_in_the_text(
+    tmp_path: Path,
+) -> None:
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    assert str(tmp_path) not in refused_mapping(mapping_args(f"r={loop}")).message
+
+
+def test_a_loop_reported_as_a_runtime_error_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Python before 3.13 raises ``RuntimeError``; later versions raise ``OSError``.
+
+    The test makes every version behave like the older one.
+    """
+
+    def raises(*_args: object, **_kwargs: object) -> Path:
+        raise RuntimeError("Symlink loop")
+
+    monkeypatch.setattr(Path, "resolve", raises)
+    message = refused_mapping(mapping_args(f"r={tmp_path}")).message
+    assert "symbolic link loop" in message
+    assert str(tmp_path) not in message
+
+
+@pytest.mark.parametrize("directory", ["/tmp/a\x00b", "/tmp/a\ud800b"])
+def test_a_root_that_is_not_a_usable_path_is_refused(directory: str) -> None:
+    message = refused_mapping(mapping_args(f"r={directory}")).message
+    assert message == "a mapped root is not a usable path"
+
+
+@pytest.mark.parametrize("escaped", ["\\u0000", "\\ud800"])
+def test_an_unusable_path_escaped_in_a_roots_file_is_refused(
+    tmp_path: Path, escaped: str
+) -> None:
+    roots_file = tmp_path / "roots.json"
+    roots_file.write_text(
+        '{"roots": {"repo": "/tmp/a' + escaped + 'b"}}', encoding="utf-8"
+    )
+    refused_mapping(mapping_args(roots_file=roots_file))
+
+
+def test_a_mapping_with_a_missing_root_keeps_its_own_diagnostic(
+    tmp_path: Path,
+) -> None:
+    message = refused_mapping(mapping_args(f"r={tmp_path / 'absent'}")).message
+    assert "cannot resolve" in message  # not replaced by the generic ones
 
 
 def test_json_check_of_a_stage_without_a_bundle_is_not_verified(

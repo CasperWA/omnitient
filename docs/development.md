@@ -112,7 +112,11 @@ This is the procedure; `test_the_documented_check_procedure_gives_the_documented
    `0`: the documents match (equality is no approval or authority to proceed, and a current BLOCKED document matches too, with its readiness shown).
    `3`: the bundle verifies and at least one named document differs from a rendering of the inputs now.
    `1`: the bundle does not verify, is not an ordinary bundle of that stage, or the current inputs cannot be assessed; the diagnostics say which, and nothing was compared.
+   Inputs that cannot be assessed include a package that is missing or unreadable (also a name that is too long, or a parent directory that cannot be searched), and a root or roots file that is invalid or cannot be resolved (a link loop, a name that is too long, a path with a NUL character).
+   Each one is an ordinary refusal on every supported Python version, never a traceback, and an input that cannot be assessed is never reported as a difference.
    `2`: a usage error.
+   It has no verdict.
+   The one that is specific to `--json` is `--json` without `--check` (for example together with `--out`): it is refused before anything is read or written, and prints no document.
 4. Do not read a cause into a difference.
    Evidence added after delivery changes the documents but not the revision; reformatting the package changes the recorded file digest but not the documents; a changed context file changes the documents and the readiness but neither the revision nor the package file.
    The output gives these facts side by side and leaves the interpretation to you.
@@ -154,9 +158,11 @@ this compares bytes at the moment they were read; it is no approval, acceptance 
 
 `--check DIR --json` prints the verdict as one JSON document on standard output in place of the text, with the same exit status.
 One typed assessment (`omnitient.render_check`, which does no I/O) drives the text, the document and the exit status, so they cannot disagree, and the text, its streams and its exit statuses are the ones in the O1 contract ([o1-contract.md](o1-contract.md), section 8.4), byte for byte.
+The O1 contract covers the three questions, the text form and the exit statuses `0`, `1` and `3` of the check; it does not define `--json`, so the document and its fields are specified only here.
 `--json` without `--check` is a usage error, exit `2`, and nothing is written: it has no part in writing a handoff.
 A usage error has no verdict and so no document.
 Every other outcome, the refusals included, has exactly one document and nothing on standard error except the `warning[roots.unknown]` lines that the text form prints too.
+That includes current inputs that cannot be examined, such as a package name that is too long or a root that is a link loop: the document says `unassessable` (integrity `verified`, currency and readiness `unavailable`, exit `1`), with no host path and no exception text.
 
 | Key | Content |
 | --- | --- |

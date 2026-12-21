@@ -111,7 +111,17 @@ def _json(data: object) -> str:
 
 
 def _mapping(args: argparse.Namespace, pkg: WorkPackage | None = None) -> HostMapping:
-    mapping = build_host_mapping(args.root or (), args.roots_file)
+    try:
+        mapping = build_host_mapping(args.root or (), args.roots_file)
+    except RuntimeError as exc:
+        # Resolving a symbolic link loop raises this before Python 3.13.
+        raise refusal(
+            "roots.invalid", "a mapped root cannot be resolved: symbolic link loop"
+        ) from exc
+    except ValueError as exc:
+        # Resolving a path with a NUL character, or text that has no file name
+        # encoding, raises this on every version.
+        raise refusal("roots.invalid", "a mapped root is not a usable path") from exc
     if pkg is not None:
         for name in mapping.unknown_for(pkg):
             _err(
