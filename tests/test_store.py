@@ -30,12 +30,16 @@ from omnitient.serialize import dumps
 from omnitient.store import (
     MANIFEST_SCHEMA,
     IncompleteBundleError,
+    UnsupportedBundleError,
     check_bundle,
     create_package,
     load_package,
+    ordinary_names,
     package_path,
     publish_bundle,
     read_bundle,
+    read_bundle_in,
+    read_ordinary_bundle,
     update_package,
 )
 
@@ -734,3 +738,319 @@ def test_a_forced_bundle_that_cannot_set_modes_leaves_no_temporary_files(
     assert listing(tmp_path) == ["h.json", "h.md"]
     assert (tmp_path / "h.md").read_bytes() == FILES["h.md"]
     assert mode_of(tmp_path / "h.md") == 0o600
+
+
+# --- the descriptor reader with an ordinary-name constraint (render --check) ---
+
+
+STAGE = "planning"
+META_NAME, MD_NAME, JSON_NAME = ordinary_names(STAGE)
+ORDINARY = {MD_NAME: b"# one\n", JSON_NAME: b'{"one": 1}\n'}
+
+
+def write_ordinary(
+    directory: Path, files: dict[str, bytes] | None = None, **extra: bytes
+) -> dict[str, bytes]:
+    """A bundle written by hand: every file, and a manifest that lists them all."""
+    data = {**(ORDINARY if files is None else files), **extra}
+    directory.mkdir(exist_ok=True)
+    for name, content in data.items():
+        (directory / name).write_bytes(content)
+    manifest = {
+        "schema": MANIFEST_SCHEMA,
+        "schema_version": 1,
+        "outputs": {name: sha(content) for name, content in data.items()},
+    }
+    (directory / META_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+    return data
+
+
+class OpenLog:
+    """Every ``os.open`` of a block: the name, and whether a directory held it."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, bool]] = []
+
+    def names(self, by_descriptor: bool) -> list[str]:
+        return [name for name, held in self.calls if held == by_descriptor]
+
+
+@pytest.fixture
+def open_log(monkeypatch: pytest.MonkeyPatch) -> OpenLog:
+    log = OpenLog()
+    real = os.open
+
+    def spy(
+        path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        log.calls.append((os.fsdecode(path), dir_fd is not None))
+        return real(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", spy)
+    return log
+
+
+def test_the_descriptor_reader_keeps_its_default_rule(tmp_path: Path) -> None:
+    write_ordinary(tmp_path, **{"anything.txt": b"any name is fine by default"})
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        bundle = read_bundle_in(fd, META_NAME)
+    finally:
+        os.close(fd)
+    assert set(bundle.files) == {MD_NAME, JSON_NAME, "anything.txt"}
+
+
+@pytest.mark.parametrize("stage", ["planning", "implementation", "review"])
+@pytest.mark.parametrize("listed", [("md",), ("json",), ("md", "json")])
+def test_an_ordinary_bundle_is_read_for_every_stage_and_format(
+    tmp_path: Path, stage: str, listed: tuple[str, ...]
+) -> None:
+    manifest_name, md, doc = ordinary_names(stage)
+    names = {"md": md, "json": doc}
+    tmp_path.mkdir(exist_ok=True)
+    outputs = {names[kind]: f"{kind} body\n".encode() for kind in listed}
+    for name, content in outputs.items():
+        (tmp_path / name).write_bytes(content)
+    (tmp_path / manifest_name).write_text(
+        json.dumps(
+            {
+                "schema": MANIFEST_SCHEMA,
+                "schema_version": 1,
+                "outputs": {n: sha(c) for n, c in outputs.items()},
+            }
+        ),
+        encoding="utf-8",
+    )
+    bundle = read_ordinary_bundle(tmp_path, stage)
+    assert dict(bundle.files) == outputs
+    other = "review" if stage != "review" else "planning"
+    with pytest.raises(IncompleteBundleError) as info:
+        read_ordinary_bundle(tmp_path, other)  # the manifest name follows the stage
+    assert "does not exist" in info.value.problems[0]
+
+
+def test_an_ordinary_bundle_is_read_from_one_directory_descriptor(
+    tmp_path: Path, open_log: OpenLog
+) -> None:
+    write_ordinary(tmp_path)
+    (tmp_path / "unlisted.txt").write_bytes(b"never read")
+    closed: list[int] = []
+    real_close = os.close
+    opened_dir: list[int] = []
+    real_open = os.open
+
+    def keep(
+        path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        if dir_fd is None and Path(os.fsdecode(path)) == tmp_path:
+            opened_dir.append(fd)
+        return fd
+
+    def note_close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "open", keep)
+        patch.setattr(os, "close", note_close)
+        read_ordinary_bundle(tmp_path, STAGE)
+    assert len(opened_dir) == 1
+    assert opened_dir[0] in closed
+    assert open_log.names(by_descriptor=False).count(str(tmp_path)) == 1
+    assert sorted(open_log.names(by_descriptor=True)) == sorted(
+        [META_NAME, MD_NAME, JSON_NAME]
+    )  # each name once, relative to that directory; nothing else
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "handoff-planning.reader-probe.txt",
+        "review-request.md",
+        "handoff-review.md",
+        "handoff-planning.md.bak",
+        "../handoff-planning.md",
+        "sub/handoff-planning.md",
+        "handoff-planning.md\x1b[31m",
+        "",
+        ".",
+        "..",
+        "a\0b",
+    ],
+)
+def test_names_beyond_the_ordinary_set_are_refused_before_any_output_is_opened(
+    tmp_path: Path, open_log: OpenLog, extra: str
+) -> None:
+    (tmp_path / MD_NAME).write_bytes(ORDINARY[MD_NAME])
+    manifest = {
+        "schema": MANIFEST_SCHEMA,
+        "schema_version": 1,
+        "outputs": {MD_NAME: sha(ORDINARY[MD_NAME]), extra: sha(b"x")},
+    }
+    (tmp_path / META_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(UnsupportedBundleError) as info:
+        read_ordinary_bundle(tmp_path, STAGE)
+    assert isinstance(info.value, IncompleteBundleError)
+    (problem,) = info.value.problems
+    assert "no output file was opened" in problem
+    assert problem.isascii()
+    assert problem.isprintable()
+    assert len(problem) < 400
+    assert open_log.names(by_descriptor=True) == [META_NAME]  # the manifest only
+
+
+def test_a_long_list_of_foreign_names_is_summarised_and_bounded(
+    tmp_path: Path, open_log: OpenLog
+) -> None:
+    del open_log  # os.open is spied on here, but only the message is checked
+    many = {f"x{i}\x1b": sha(b"x") for i in range(7)}
+    manifest = {"schema": MANIFEST_SCHEMA, "schema_version": 1, "outputs": many}
+    (tmp_path / META_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(UnsupportedBundleError) as info:
+        read_ordinary_bundle(tmp_path, STAGE)
+    assert "and 3 more" in info.value.problems[0]
+    assert len(info.value.problems[0]) < 500
+
+
+def test_a_start_or_review_request_bundle_is_not_an_ordinary_bundle(
+    tmp_path: Path,
+) -> None:
+    start = tmp_path / "start"
+    write_ordinary(
+        start, {"handoff-implementation.md": b"# i\n"}, **{"p.reader-probe.txt": b"p"}
+    )
+    (start / "handoff-implementation.meta.json").write_bytes(
+        (start / META_NAME).read_bytes()
+    )
+    with pytest.raises(UnsupportedBundleError):
+        read_ordinary_bundle(start, "implementation")
+    review = tmp_path / "review"
+    review.mkdir()
+    (review / "review-request.md").write_bytes(b"request")
+    (review / "handoff-review.meta.json").write_text(
+        json.dumps(
+            {
+                "schema": MANIFEST_SCHEMA,
+                "schema_version": 1,
+                "outputs": {"review-request.md": sha(b"request")},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(UnsupportedBundleError):
+        read_ordinary_bundle(review, "review")
+
+
+def test_the_constraint_does_not_hide_a_malformed_manifest(tmp_path: Path) -> None:
+    write_ordinary(tmp_path)
+    (tmp_path / META_NAME).write_text(
+        json.dumps({"schema": MANIFEST_SCHEMA, "schema_version": 1, "outputs": {}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(IncompleteBundleError) as info:
+        read_ordinary_bundle(tmp_path, STAGE)
+    assert not isinstance(info.value, UnsupportedBundleError)
+    assert "1 to 8 files" in info.value.problems[0]
+
+
+def test_links_are_never_followed_by_the_ordinary_reader(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    write_ordinary(real)
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    with pytest.raises(IncompleteBundleError) as info:
+        read_ordinary_bundle(link, STAGE)  # a link at the directory itself
+    assert "without following a link" in info.value.problems[0]
+    outside = tmp_path / "outside.md"
+    outside.write_bytes(ORDINARY[MD_NAME])
+    (real / MD_NAME).unlink()
+    (real / MD_NAME).symlink_to(outside)  # a link at a listed file
+    with pytest.raises(IncompleteBundleError) as info:
+        read_ordinary_bundle(real, STAGE)
+    assert info.value.problems == [f"{MD_NAME} cannot be read as a regular file"]
+    (real / MD_NAME).unlink()
+    (real / MD_NAME).write_bytes(ORDINARY[MD_NAME])
+    manifest_bytes = (real / META_NAME).read_bytes()
+    (real / META_NAME).unlink()
+    (tmp_path / "manifest-elsewhere").write_bytes(manifest_bytes)
+    (real / META_NAME).symlink_to(tmp_path / "manifest-elsewhere")  # at the manifest
+    with pytest.raises(IncompleteBundleError) as info:
+        read_ordinary_bundle(real, STAGE)
+    assert "cannot be read" in info.value.problems[0]
+    with pytest.raises(IncompleteBundleError):
+        read_ordinary_bundle(tmp_path / "missing", STAGE)
+    file_not_directory = tmp_path / "plain"
+    file_not_directory.write_bytes(b"x")
+    with pytest.raises(IncompleteBundleError):
+        read_ordinary_bundle(file_not_directory, STAGE)
+
+
+def test_an_oversized_or_malformed_ordinary_bundle_is_a_bounded_refusal(
+    tmp_path: Path,
+) -> None:
+    write_ordinary(tmp_path)
+    (tmp_path / MD_NAME).write_bytes(b"x" * (store.MAX_OUTPUT_BYTES + 1000))
+    with pytest.raises(IncompleteBundleError) as info:
+        read_ordinary_bundle(tmp_path, STAGE)
+    assert info.value.problems == [f"{MD_NAME} differs from the manifest"]
+    (tmp_path / META_NAME).write_bytes(b"{" * 5000)
+    with pytest.raises(IncompleteBundleError) as info:
+        read_ordinary_bundle(tmp_path, STAGE)
+    assert len(info.value.problems[0]) < 300
+    (tmp_path / META_NAME).write_bytes(b"x" * (store.MAX_OUTPUT_BYTES + 1))
+    with pytest.raises(IncompleteBundleError) as info:
+        read_ordinary_bundle(tmp_path, STAGE)
+    assert "larger than" in info.value.problems[0]
+    (tmp_path / META_NAME).write_bytes(b"\xff\xfe")
+    with pytest.raises(IncompleteBundleError) as info:
+        read_ordinary_bundle(tmp_path, STAGE)
+    assert "not valid JSON" in info.value.problems[0]
+
+
+def test_special_files_are_refused_without_blocking(tmp_path: Path) -> None:
+    script = textwrap.dedent("""
+        import os, sys
+        from pathlib import Path
+        sys.path.insert(0, sys.argv[1])
+        from omnitient.store import IncompleteBundleError, read_ordinary_bundle
+
+        root = Path(sys.argv[2])
+        for case in ("output", "manifest", "leaf"):
+            directory = root / case
+            directory.mkdir()
+            if case == "leaf":
+                os.mkfifo(directory / "pipe")
+                target = directory / "pipe"
+            else:
+                target = directory
+                (directory / "handoff-planning.md").write_bytes(b"x")
+                (directory / "handoff-planning.meta.json").write_text(
+                    '{"schema": "omnitient/handoff-manifest", "schema_version": 1,'
+                    ' "outputs": {"handoff-planning.md": "' + "0" * 64 + '"}}'
+                )
+                os.unlink(directory / ("handoff-planning.md" if case == "output"
+                                       else "handoff-planning.meta.json"))
+                os.mkfifo(directory / ("handoff-planning.md" if case == "output"
+                                       else "handoff-planning.meta.json"))
+            try:
+                read_ordinary_bundle(target, "planning")
+            except IncompleteBundleError as exc:
+                print(case, "refused", len(exc.problems))
+        """)
+    src = Path(store.__file__).resolve().parent.parent
+    try:
+        done = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", script, str(src), str(tmp_path)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("reading a bundle blocked on a special file")
+    assert done.stdout.split("\n")[:3] == [
+        "output refused 1",
+        "manifest refused 1",
+        "leaf refused 1",
+    ], done.stderr

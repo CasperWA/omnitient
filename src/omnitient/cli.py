@@ -20,7 +20,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path
-from typing import Any, Literal, NoReturn, TextIO, cast
+from typing import Any, Literal, NoReturn, TextIO, cast, override
 
 from omnitient import (
     __version__,
@@ -58,7 +58,7 @@ from omnitient.model import (
     WorkPackage,
 )
 from omnitient.overview import collection_overview
-from omnitient.overview_render import escape_text
+from omnitient.overview_render import escape_text, shorten
 from omnitient.readiness import Readiness
 from omnitient.rules import SHA256
 from omnitient.safeio import NotRegularFileError, read_regular
@@ -70,15 +70,18 @@ from omnitient.store import (
     DestinationChangedError,
     IncompleteBundleError,
     LoadedPackage,
+    UnsupportedBundleError,
     create_package,
     create_private_directory,
     discard_in,
     load_package,
+    ordinary_names,
     package_path,
     publish_bundle,
     publish_bundle_in,
     read_bundle,
     read_bundle_in,
+    read_ordinary_bundle,
     remove_directory,
     update_package,
 )
@@ -429,6 +432,23 @@ def _publish_handoff(
 
 def cmd_render(args: argparse.Namespace) -> int:
     stage: HandoffStage = args.stage
+    if args.check is not None:
+        conflicts = [
+            flag
+            for flag, given in (
+                ("--format", args.format_given),
+                ("--allow-blocked", args.allow_blocked),
+                ("--force", args.force),
+            )
+            if given
+        ]
+        if conflicts:
+            _err(
+                "omnitient render: error: --check reads and compares only, so it "
+                f"takes no {' or '.join(conflicts)}"
+            )
+            return EXIT_USAGE
+        return _render_check(args)
     if args.out == "-" and args.format == "both":
         raise refusal("render.format", "--out - needs --format md or --format json")
     assessed = _assess(args)
@@ -465,6 +485,133 @@ def cmd_render(args: argparse.Namespace) -> int:
             _err(diag.format())
         return EXIT_NOT_READY
     return EXIT_OK
+
+
+_CHECK_DIAGNOSTIC_LINES = 20
+_CHECK_MESSAGE_WIDTH = 300
+
+
+def _check_diagnostic(code: str, message: str) -> str:
+    """One ``error[...]`` line whose text is bounded and has no terminal control."""
+    return Diagnostic(code, "error", shorten(message, _CHECK_MESSAGE_WIDTH)).format()
+
+
+def _recorded_hex(manifest: Mapping[str, Any], key: str) -> str | None:
+    """A recorded digest, only when it is exactly a SHA-256 in hex; never other text."""
+    value = manifest.get(key)
+    return value if isinstance(value, str) and SHA256.fullmatch(value) else None
+
+
+def _recorded_line(label: str, recorded: str | None, current: str) -> str:
+    if recorded is None:
+        return f"{label}: recorded not available; current {current}"
+    relation = "same" if recorded == current else "different"
+    return f"{label}: recorded {recorded}; current {current} ({relation})"
+
+
+def _render_check(args: argparse.Namespace) -> int:
+    """``render --check DIR``: is a delivered bundle the render of these inputs?
+
+    Three separate questions, answered in this order and never mixed: whether
+    the bundle verifies under its own manifest (integrity), whether the listed
+    documents equal a rendering of the inputs named on this command line
+    (currency), and what the current stage readiness is. It writes nothing and
+    follows nothing the manifest supplies. A match is no authority to proceed.
+    """
+    stage: HandoffStage = args.stage
+    manifest_name, markdown_name, document_name = ordinary_names(stage)
+    try:
+        bundle = read_ordinary_bundle(args.check, stage)
+    except IncompleteBundleError as exc:
+        unsupported = isinstance(exc, UnsupportedBundleError)
+        code = "check.bundle_unsupported" if unsupported else "check.bundle_incomplete"
+        for problem in exc.problems:
+            _err(_check_diagnostic(code, problem))
+        _err(
+            "bundle integrity: "
+            + (
+                "not an ordinary render bundle of this stage"
+                if unsupported
+                else "does not verify under its own manifest"
+            )
+            + "; nothing was compared"
+        )
+        return EXIT_REFUSED
+
+    listed = [name for name in (markdown_name, document_name) if name in bundle.files]
+    kind = {markdown_name: "md", document_name: "json"}
+    try:
+        loaded = load_package(args.package)
+        mapping = _mapping(args, loaded.package)
+        resolved = resolve_context(loaded.package, mapping)
+        handoff = render.build_handoff(loaded.package, resolved, stage)
+        fresh = {
+            name: render.render_format(handoff, cast(Literal["md", "json"], kind[name]))
+            for name in listed
+        }
+    except OmnitientError as exc:
+        for diag in exc.diagnostics:
+            _err(shorten(diag.format(), _CHECK_MESSAGE_WIDTH))
+        _err(
+            _check_diagnostic(
+                "check.unassessable",
+                "the current inputs cannot be assessed, so nothing was compared",
+            )
+        )
+        _err(
+            f"bundle integrity: verified ({manifest_name}); "
+            "document currency: cannot be assessed"
+        )
+        return EXIT_REFUSED
+
+    changed = [name for name in listed if fresh[name] != bundle.files[name]]
+    report = handoff.readiness
+    _out(f"omnitient render --check: stage {stage}")
+    _out(
+        f"bundle integrity: verified ({manifest_name}; "
+        f"{', '.join(listed)}; unlisted files are not read)"
+    )
+    if changed:
+        _out(
+            "document currency: differs from the current inputs "
+            f"({', '.join(changed)})"
+        )
+        unchanged = [name for name in listed if name not in changed]
+        if unchanged:
+            _out(f"  equal to the current rendering: {', '.join(unchanged)}")
+    else:
+        _out(f"document currency: matches the current inputs ({', '.join(listed)})")
+    _out(
+        _recorded_line(
+            "package revision",
+            _recorded_hex(bundle.manifest, "content_digest"),
+            handoff.digest,
+        )
+    )
+    _out(
+        _recorded_line(
+            "package file sha256",
+            _recorded_hex(bundle.manifest, "package_file_sha256"),
+            loaded.file_sha256,
+        )
+    )
+    _out(
+        "  recorded values are provenance read from the manifest: not verified "
+        "and never used to decide currency"
+    )
+    state = "READY" if report.ready else f"BLOCKED ({len(report.blockers)} blocker(s))"
+    _out(f"current readiness for {stage}: {state}")
+    diagnostics = [*report.blockers, *report.warnings]
+    for diag in diagnostics[:_CHECK_DIAGNOSTIC_LINES]:
+        _out(f"  {shorten(diag.format(), _CHECK_MESSAGE_WIDTH)}")
+    if len(diagnostics) > _CHECK_DIAGNOSTIC_LINES:
+        _out(f"  ... and {len(diagnostics) - _CHECK_DIAGNOSTIC_LINES} more")
+    _out(
+        "this compares bytes at the moment they were read; it is no approval, "
+        "acceptance or authority to proceed, and the manifest does not show "
+        "who wrote the bundle"
+    )
+    return EXIT_NOT_READY if changed else EXIT_OK
 
 
 def _resolve_checkout(arg: Path | None) -> start.Checkout:
@@ -4822,6 +4969,21 @@ def _host_parent() -> argparse.ArgumentParser:
     return parent
 
 
+class _NoteExplicit(argparse.Action):
+    """Store the value and note that it was given, whatever the default is."""
+
+    @override
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        setattr(namespace, self.dest, values)
+        setattr(namespace, f"{self.dest}_given", True)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="omnitient",
@@ -4857,13 +5019,27 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("render", parents=[host], help="generate a handoff")
     _add_package_argument(p)
     p.add_argument("--stage", required=True, choices=HANDOFF_STAGES)
-    p.add_argument(
+    where = p.add_mutually_exclusive_group(required=True)
+    where.add_argument(
         "--out",
-        required=True,
         metavar="DIR|-",
         help="output directory, or - for stdout",
     )
-    p.add_argument("--format", choices=("md", "json", "both"), default="both")
+    where.add_argument(
+        "--check",
+        type=Path,
+        metavar="DIR",
+        help="read-only: verify the ordinary bundle in DIR and compare its "
+        "documents with a rendering of these inputs (exit 0 equal, 3 different, "
+        "1 not verified or not assessable)",
+    )
+    p.add_argument(
+        "--format",
+        choices=("md", "json", "both"),
+        default="both",
+        action=_NoteExplicit,
+    )
+    p.set_defaults(format_given=False)
     p.add_argument(
         "--allow-blocked",
         action="store_true",
