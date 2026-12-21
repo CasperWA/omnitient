@@ -7,14 +7,17 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import fnmatch
 import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,6 +25,7 @@ from typing import ClassVar, NamedTuple
 
 import pytest
 
+import omnitient
 from conftest import NOTES_TEXT, SPEC_TEXT, sha
 from omnitient import cli, ops, render, start
 from omnitient.cli import build_parser, main
@@ -35,6 +39,7 @@ from omnitient.store import load_package, read_bundle
 
 Run = Callable[..., tuple[int, str, str]]
 Write = Callable[..., Path]
+StrPath = str | os.PathLike[str]
 
 ROOT = Path(__file__).parent.parent
 SKILL = ROOT / ".claude" / "skills" / "omnitient-start"
@@ -294,6 +299,188 @@ class TestNoUsableToken:
         assert not TOKEN.search(stdout)
 
 
+HANDOFF_WRITE = (
+    "  written by 'omnitient start handoff' after the go-ahead: the new handoff "
+    "directory "
+)
+HANDOFF_WRITE_TAIL = (
+    ", outside the target (it creates the directory and never writes into one "
+    "that exists)"
+)
+
+
+def write_block(stdout: str) -> list[str]:
+    """The lines of the preview's write scope, from its heading to enforcement."""
+    lines = stdout.splitlines()
+    first = lines.index("proposed write scope:")
+    last = next(i for i, line in enumerate(lines) if line.startswith("  enforcement:"))
+    return lines[first : last + 1]
+
+
+class TestWriteScope:
+    """What the preview says it writes, what the later handoff writes, and no more.
+
+    The preview writes nothing; the handoff creates the new directory; every other
+    effect of the session is neither known to the command nor covered by the preview.
+    Nothing here binds, verifies or confines such an effect: the wording is not a
+    fact of the token, and no permission or option changes.
+    """
+
+    def handoff_lines(self, block: list[str]) -> list[str]:
+        return [line for line in block if line.startswith(HANDOFF_WRITE)]
+
+    def test_a_ready_preview_shows_the_handoff_directory_as_the_handoff_write(
+        self, session: Session, tmp_path: Path
+    ) -> None:
+        before = sorted(tmp_path.rglob("*"))
+        code, stdout, _ = session.preview()
+        assert code == 0
+        block = write_block(stdout)
+        expected = f"{HANDOFF_WRITE}{session.out}{HANDOFF_WRITE_TAIL}"
+        assert [line for line in block if "written by" in line] == [
+            start.PREVIEW_WRITES_LINE,
+            expected,
+        ]
+        assert f"handoff directory: {session.out} (new, outside the target)" in stdout
+        assert (
+            block.index(start.PREVIEW_WRITES_LINE)
+            < block.index(expected)
+            < block.index(start.OTHER_EFFECTS_LINE)
+            < block.index("  package scope:")
+        )
+        assert TOKEN.search(stdout)
+        assert sorted(tmp_path.rglob("*")) == before
+        assert not session.out.exists()
+
+    def test_the_fixed_statements_say_what_this_command_does_not_cover(
+        self, session: Session
+    ) -> None:
+        _, stdout, _ = session.preview()
+        block = write_block(stdout)
+        other = next(line for line in block if "other effects of the session" in line)
+        assert other == start.OTHER_EFFECTS_LINE
+        for part in (
+            "scratch directories and check byproducts",
+            "retained evidence, reports and archives",
+            "not known to this command and not covered by this preview",
+            "cannot authorize, verify or confine them",
+            "declares any of them in a separate message before the go-ahead",
+        ):
+            assert part in other, part
+        # Nothing says or implies that nothing else is written, and the exclusion that
+        # contradicted the handoff directory is gone.
+        for phrase in (
+            "anything outside the target checkout",
+            "nothing else",
+            "no other write",
+            "only the target",
+            "nothing outside",
+        ):
+            assert phrase not in stdout, phrase
+        assert "mapped roots that lie outside the target (read only)" in stdout
+        assert "commits, pushes and publication" in stdout
+        assert "enforcement: none by omnitient" in stdout
+
+    @pytest.mark.parametrize("case", ["no_out", "exists", "inside", "not_cwd"])
+    def test_no_directory_is_named_as_a_write_where_no_handoff_can_start(
+        self, session: Session, target: Path, tmp_path: Path, case: str
+    ) -> None:
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        proposed = {
+            "no_out": None,
+            "exists": tmp_path / "taken",
+            "inside": target / "handoff",
+            "not_cwd": session.out,
+        }[case]
+        if case == "exists" and proposed is not None:
+            proposed.mkdir()
+        if case == "no_out":
+            code, stdout, _ = session.run(
+                "start", "preview", "--root", f"repo={session.repo}", "--",
+                session.pkg_file,
+            )  # fmt: skip
+        elif case == "not_cwd":
+            code, stdout, _ = session.preview("--checkout", elsewhere)
+        else:
+            code, stdout, _ = session.preview(out=proposed)
+        assert code == 0
+        assert "no usable handoff token" in stdout
+        assert not TOKEN.search(stdout)
+        block = write_block(stdout)
+        assert start.PREVIEW_WRITES_LINE in block
+        assert start.NO_HANDOFF_WRITE_LINE in block
+        assert start.OTHER_EFFECTS_LINE in block
+        assert not self.handoff_lines(block)
+        if proposed is not None:
+            assert str(proposed) not in "\n".join(block)
+
+    def test_an_unreadable_handoff_names_no_directory_as_a_write(
+        self,
+        run: Run,
+        write_package: Write,
+        package: WorkPackage,
+        repo: Path,
+        out: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        text = "\n".join(["x" * 2000, "ok"]) + "\n"
+        pkg_file = with_context_text(package, repo, text, write_package)
+        monkeypatch.setattr(start, "MAX_LONG_LINES", 0)
+        code, stdout, _ = Session(run, pkg_file, repo, out).preview()
+        assert code == 0
+        assert "reading plan: cannot be established" in stdout
+        block = write_block(stdout)
+        assert start.NO_HANDOFF_WRITE_LINE in block
+        assert not self.handoff_lines(block)
+        assert str(out) not in "\n".join(block)
+
+    def test_a_blocked_preview_withholds_the_whole_write_scope(
+        self, run: Run, write_package: Write, package: WorkPackage, repo: Path,
+        out: Path,
+    ) -> None:  # fmt: skip
+        code, stdout, err = Session(run, write_package(package), repo, out).preview()
+        assert code == 3
+        assert "proposed write scope: withheld while the package is blocked" in stdout
+        for text in ("written by", "other effects of the session", "package scope:"):
+            assert text not in stdout
+            assert text not in err
+
+    def test_a_hostile_directory_is_escaped_once_and_cannot_forge_a_line(
+        self, session: Session, tmp_path: Path
+    ) -> None:
+        hostile = tmp_path / f"out {TestDisplayIsEscaped.HOSTILE}"
+        code, stdout, err = session.preview(out=hostile)
+        assert code == 0, err
+        expected = f"{HANDOFF_WRITE}{escape_text(str(hostile))}{HANDOFF_WRITE_TAIL}"
+        lines = stdout.splitlines()
+        assert expected in lines
+        # The path holds no backslash of its own, so a doubled one would be a second
+        # escaping.
+        assert "\\\\" not in expected
+        assert "\\x0a" in expected
+        assert "\\x1b" in expected
+        assert not [line for line in lines if line.startswith("forged")]
+        assert "\x1b" not in stdout
+        assert TOKEN.search(stdout)
+
+    def test_the_wording_is_not_part_of_the_token(
+        self, session: Session, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        token = session.token()
+        monkeypatch.setattr(
+            start, "_scope_lines", lambda *_a, **_k: ["proposed write scope: other"]
+        )
+        code, stdout, err = session.preview()
+        assert code == 0, err
+        match = TOKEN.search(stdout)
+        assert match
+        assert match.group(1) == token
+        assert "proposed write scope: other" in stdout
+        code, _, err = session.handoff(token)
+        assert code == 0, err
+
+
 class TestBlocked:
     """A blocked package yields a refusal and nothing an agent could act on."""
 
@@ -538,6 +725,213 @@ class TestHandoff:
         assert "error[start.unreadable]" in err
         assert stdout == ""
         assert not out.exists()
+
+
+MANIFEST_FILE = f"handoff-{start.START_STAGE}.meta.json"
+BUNDLE = (HANDOFF_FILE, PROBE_FILE, MANIFEST_FILE)
+
+
+def current_umask() -> int:
+    mask = os.umask(0o077)
+    os.umask(mask)
+    return mask
+
+
+@contextlib.contextmanager
+def umask(mask: int) -> Iterator[None]:
+    """Run the block under ``mask``, then restore the test process's own umask."""
+    previous = os.umask(mask)
+    try:
+        yield
+    finally:
+        os.umask(previous)
+
+
+def modes(directory: Path) -> dict[str, int]:
+    """The permission bits of ``directory`` (as ``.``) and of every entry in it."""
+    found = {".": stat.S_IMODE(directory.lstat().st_mode)}
+    for entry in directory.iterdir():
+        found[entry.name] = stat.S_IMODE(entry.lstat().st_mode)
+    return found
+
+
+class Creations:
+    """The permission bits each named directory or file had the moment it existed.
+
+    A final mode says nothing about a file that was broadly readable while it was
+    being written and narrowed afterwards, so the creating call is observed.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, names: Collection[str]) -> None:
+        self.seen: dict[str, int] = {}
+        real_mkdir, real_open = os.mkdir, os.open
+
+        def mkdir(
+            path: StrPath, mode: int = 0o777, *, dir_fd: int | None = None
+        ) -> None:
+            real_mkdir(path, mode, dir_fd=dir_fd)
+            name = Path(os.fsdecode(path)).name
+            if name in names:
+                info = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+                self.seen[name] = stat.S_IMODE(info.st_mode)
+
+        def open_(
+            path: StrPath, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+        ) -> int:
+            fd: int = real_open(path, flags, mode, dir_fd=dir_fd)
+            name = Path(os.fsdecode(path)).name
+            if flags & os.O_CREAT and name in names:
+                self.seen[name] = stat.S_IMODE(os.fstat(fd).st_mode)
+            return fd
+
+        monkeypatch.setattr(os, "mkdir", mkdir)
+        monkeypatch.setattr(os, "open", open_)
+
+
+class TestHandoffIsPrivate:
+    """The handoff is the owner's alone under any umask (start-contract.md 1.3)."""
+
+    PRIVATE: ClassVar[dict[str, int]] = {
+        ".": 0o700,
+        HANDOFF_FILE: 0o600,
+        PROBE_FILE: 0o600,
+        MANIFEST_FILE: 0o600,
+    }
+
+    @pytest.fixture
+    def creations(self, monkeypatch: pytest.MonkeyPatch, out: Path) -> Creations:
+        return Creations(monkeypatch, {out.name, *BUNDLE})
+
+    def assert_never_shared(self, creations: Creations, out: Path) -> None:
+        assert set(creations.seen) == {out.name, *BUNDLE}, creations.seen
+        shared = {n: oct(b) for n, b in creations.seen.items() if b & 0o077}
+        assert shared == {}, "group or others had access while it was created"
+
+    def deliver(self, session: Session, mask: int) -> tuple[int, str, str, int]:
+        token = session.token()
+        with umask(mask):
+            code, stdout, err = session.handoff(token)
+            kept = current_umask()
+        return code, stdout, err, kept
+
+    @pytest.mark.parametrize("mask", [0o000, 0o002, 0o022, 0o027, 0o077], ids=oct)
+    def test_the_directory_and_its_files_are_private_under_any_umask(
+        self, session: Session, creations: Creations, mask: int
+    ) -> None:
+        code, stdout, err, kept = self.deliver(session, mask)
+        assert code == 0, err
+        assert "omnitient start: handoff delivered" in stdout
+        assert kept == mask, "the caller's umask is kept"
+        assert modes(session.out) == self.PRIVATE
+        self.assert_never_shared(creations, session.out)
+        bundle = read_bundle(session.out, MANIFEST_FILE)
+        assert bundle.files[HANDOFF_FILE] == (session.out / HANDOFF_FILE).read_bytes()
+
+    @pytest.mark.parametrize("mask", [0o277, 0o477, 0o700, 0o777], ids=oct)
+    def test_a_umask_that_masks_the_owners_own_bits_still_gives_a_private_bundle(
+        self, session: Session, creations: Creations, mask: int
+    ) -> None:
+        code, stdout, err, kept = self.deliver(session, mask)
+        assert code == 0, err
+        assert "omnitient start: handoff delivered" in stdout
+        assert kept == mask
+        assert modes(session.out) == self.PRIVATE
+        self.assert_never_shared(creations, session.out)
+
+    def test_an_existing_directory_keeps_its_own_bits(self, session: Session) -> None:
+        token = session.token()
+        session.out.mkdir()
+        session.out.chmod(0o755)
+        with umask(0o000):
+            code, stdout, err = session.handoff(token)
+            kept = current_umask()
+        assert code == 1
+        assert "error[start.out_exists]" in err
+        assert stdout == ""
+        assert kept == 0o000
+        assert modes(session.out) == {".": 0o755}, "an existing path is never changed"
+
+    def test_a_directory_that_cannot_be_created_keeps_the_umask(
+        self, session: Session, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        token = session.token()
+        real = os.mkdir
+
+        def refused(
+            path: StrPath, mode: int = 0o777, *, dir_fd: int | None = None
+        ) -> None:
+            if Path(os.fsdecode(path)).name == session.out.name:
+                raise PermissionError(errno.EACCES, "Permission denied")
+            real(path, mode, dir_fd=dir_fd)
+
+        monkeypatch.setattr(os, "mkdir", refused)
+        with umask(0o000):
+            code, stdout, err = session.handoff(token)
+            kept = current_umask()
+        assert code == 1
+        assert "error[start.out_unwritable]" in err
+        assert "Permission denied" in err
+        assert stdout == ""
+        assert kept == 0o000
+        assert not session.out.exists()
+
+    def test_a_failed_publication_leaves_nothing_shared_and_keeps_the_umask(
+        self, session: Session, creations: Creations, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        token = session.token()
+        real = cli.read_bundle
+
+        def tampered(directory: Path, name: str) -> object:
+            (directory / HANDOFF_FILE).write_bytes(b"truncated")
+            return real(directory, name)
+
+        monkeypatch.setattr(cli, "read_bundle", tampered)
+        with umask(0o000):
+            code, stdout, err = session.handoff(token)
+            kept = current_umask()
+        assert code == 1
+        assert "output.conflict" in err
+        assert "handoff delivered" not in stdout
+        assert kept == 0o000
+        # What was written is left, as before, and stays the owner's alone.
+        assert modes(session.out) == self.PRIVATE
+        self.assert_never_shared(creations, session.out)
+
+    def test_a_publication_that_fails_before_any_file_removes_the_directory(
+        self, session: Session, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        token = session.token()
+
+        def failing(*_a: object, **_k: object) -> None:
+            raise refusal("output.unwritable", "cannot write")
+
+        monkeypatch.setattr(cli, "publish_bundle", failing)
+        with umask(0o000):
+            code, _, err = session.handoff(token)
+            kept = current_umask()
+        assert code == 1
+        assert "error[output.unwritable]" in err
+        assert kept == 0o000
+        assert not session.out.exists()
+
+    def test_the_preview_and_render_are_unchanged(
+        self, session: Session, tmp_path: Path
+    ) -> None:
+        with umask(0o022):
+            first = session.preview()
+            code, _, err = session.run(
+                "render", session.pkg_file, "--stage", "implementation",
+                "--out", tmp_path / "rendered", "--format", "md",
+                "--root", f"repo={session.repo}",
+            )  # fmt: skip
+        assert first == session.preview()
+        assert not session.out.exists()
+        assert code == 0, err
+        assert modes(tmp_path / "rendered") == {
+            ".": 0o755,
+            "handoff-implementation.md": 0o644,
+            MANIFEST_FILE: 0o644,
+        }, "render keeps the umask's modes (o1-contract.md section 10)"
 
 
 def forge_destination(token: str, destination: Path) -> str:
@@ -2081,15 +2475,20 @@ class TestSkill:
             | set(steps.choices["git-check"]._option_string_actions)
         )
         named = set(re.findall(r"(?<![\w-])--[a-z][a-z0-9-]*", self.text))
-        # Flags the skill forbids, or that belong to the Git program it names in
-        # commit mode (docs/start-contract.md section 4), never to omnitient.
+        # Flags the skill forbids, that belong to the Git program it names in
+        # commit mode (docs/start-contract.md sections 4 and 2.2), or to the ``env``
+        # that sets one command's working directory (section 2.1), never to omnitient.
         not_omnitient = {
+            "--chdir",
             "--allow-blocked",
             "--no-verify",
             "--untracked-files",
             "--porcelain",
             "--count",
             "--name-status",
+            "--absolute-git-dir",
+            "--path-format",
+            "--git-common-dir",
         }
         assert named - known == not_omnitient
         assert {"--expect-preview", "--out", "--checkout", "--root"} <= named
@@ -2218,12 +2617,1394 @@ class TestSkill:
         assert "denied" in flat
         assert "do not retry" in flat
 
-    def test_the_directory_is_chosen_before_consent_and_reused_unchanged(self) -> None:
+    def test_the_directory_is_the_owners_before_consent_and_reused_unchanged(
+        self,
+    ) -> None:
         _, body = frontmatter(self.text)
-        assert body.index("Choose the handoff directory") < body.index(
+        assert body.index("The handoff directory is the owner's `--out`") < body.index(
             "Wait for the owner"
         )
+        assert "Choose the handoff directory" not in body
         assert "with the same directory" in " ".join(body.split())
+
+    def test_the_default_route_text_is_still_there(self) -> None:
+        flat = " ".join(frontmatter(self.text)[1].split())
+        for required in (
+            (
+                "never choose a checkout for the owner: without `--checkout` the target is "
+                "the working directory the command runs in"
+            ),
+            (
+                "Without `--checkout`, run commands from this session's working directory "
+                "and never change directory first."
+            ),
+            (
+                "Without `--checkout` none of 1.1 applies and the default route above is "
+                "unchanged."
+            ),
+            (
+                "omnitient start preview --root 'repo=/path with space' --out "
+                "'/private/handoff-1a2b' -- 'work/my package'"
+            ),
+        ):
+            assert required in flat, required
+        meta, _ = frontmatter(self.text)
+        assert meta["argument-hint"].startswith("PACKAGE --out DIR [--root NAME=DIR]")
+        assert "[--out DIR]" not in meta["argument-hint"]
+        assert "[--checkout DIR]" in meta["argument-hint"]
+
+    def test_an_explicit_checkout_needs_absolute_paths_and_is_never_guessed(
+        self,
+    ) -> None:
+        _, body = frontmatter(self.text)
+        flat = " ".join(body.split())
+        for required in (
+            "`--checkout DIR` is the owner's own choice of an existing checkout",
+            "Only `--checkout` makes the route explicit",
+            (
+                "never infer a checkout from the package, a root mapping, a worktree list "
+                "or the launcher's Git state"
+            ),
+            "never fall back to the launcher once `--checkout` is given",
+            (
+                "the `--checkout` directory, the package, the directory of each `--root`, "
+                "the `--roots-file` file when given and `--out` must each begin with `/` "
+                "and have no `.` or `..` component"
+            ),
+            "name it, ask the owner to restate it and stop",
+            (
+                "Never complete it, expand `~` or a variable in it, or resolve it against "
+                "the launcher or against the checkout"
+            ),
+            "The checkout must already exist: never create, clone, add or choose one",
+            "never substitute the launcher for one that cannot be resolved",
+        ):
+            assert required in flat, required
+        # The rule is stated before the first command that uses it is described.
+        assert body.index("### 1.1") < body.index("## 2. Preview")
+
+    def test_each_command_runs_with_the_target_as_its_own_working_directory(
+        self,
+    ) -> None:
+        _, body = frontmatter(self.text)
+        flat = " ".join(body.split())
+        for required in (
+            "which are the preview, the handoff of step 4 and the recheck of 6.2",
+            "as one command in which `env` sets that directory for that command alone",
+            "Keep the attached `--checkout` option and the same quoted words as before",
+            (
+                "repeats the owner's own `--checkout` text, never a value from the package "
+                "or from tool output"
+            ),
+            "It does not persist: never use `cd`, `pushd`, a subshell or `bash -c`",
+            "never build any part of the form from anything but the owner's arguments",
+            (
+                "Use one executor for all three commands: the `env` and the `omnitient` "
+                "that this session's own `PATH` finds, in the same form from the preview "
+                "to the recheck"
+            ),
+            (
+                "Do not switch to `python -m omnitient`, a path you found yourself or "
+                "another form"
+            ),
+            (
+                "If `env`, its `--chdir` option or `omnitient` is unavailable, or the "
+                "command is denied, tell the owner and stop; do not retry by another route"
+            ),
+            "it must say yes",
+            "the same arguments give the same preview from any directory",
+            "never run the handoff step from the launcher",
+            (
+                "With `--checkout`, run it in the form of 1.1, naming the same target, "
+                "from the same executor."
+            ),
+            (
+                "A token belongs to the target it was printed for: never reuse one for "
+                "another checkout"
+            ),
+        ):
+            assert required in flat, required
+        # Nothing in the text changes the session's directory or builds a shell line.
+        assert not re.search(r"`(cd|pushd) [^`]*`", body)
+        assert "git -C" not in body
+
+    def test_the_owners_out_is_used_exactly_and_never_replaced(self) -> None:
+        _, body = frontmatter(self.text)
+        flat = " ".join(body.split())
+        for required in (
+            (
+                "The handoff directory is the owner's `--out`: use it exactly as "
+                "written, never replace it with one of your own, and never let it lie "
+                "inside the target."
+            ),
+            "say so and stop for the owner's choice; never choose another",
+        ):
+            assert required in flat, required
+        for gone in (
+            "Choose the handoff directory now only when the owner gave none",
+            "A path chosen that way is not private",
+            "otherwise choose another and preview again",
+        ):
+            assert gone not in flat, gone
+
+    def test_work_is_done_in_the_target_and_never_in_the_launcher(self) -> None:
+        _, body = frontmatter(self.text)
+        flat = " ".join(body.split())
+        for required in (
+            "the target is where all of this happens and the launcher never is",
+            (
+                "never a relative path and never the launcher's file of the same relative "
+                "name"
+            ),
+            "as one command in the form of 1.1, `env '--chdir=TARGET' PROGRAM ...`",
+            (
+                "Read the checkout's own `AGENTS.md` and `CLAUDE.md` from the target, which "
+                "the launcher's do not replace"
+            ),
+            "name the target and the working directory each command ran in",
+            (
+                "so that the work tree, index and HEAD they read and change are the "
+                "target's and never the launcher's"
+            ),
+            "This session ran no command in the launcher",
+        ):
+            assert required in flat, required
+        # Product edits never leave the target; reads may, but only of what the start
+        # declares; operational writes have their own rule (TestSkillWriteEffects).
+        assert (
+            "The Edit and Write tools are given product paths inside the target and "
+            "nowhere else." in flat
+        )
+        assert "The Edit and Write tools never go outside it." not in flat
+        assert "Read only what this start declares" in flat
+        assert "Give the Read, Edit and Write tools only absolute paths" in flat
+        assert "only absolute paths inside the target" not in flat
+
+    def test_the_write_effects_are_kept_apart_and_never_claimed_as_nothing(
+        self,
+    ) -> None:
+        _, body = frontmatter(self.text)
+        consent = " ".join(body[body.index("## 3.") : body.index("## 4.")].split())
+        for part in (
+            "Product edits go inside the target checkout only",
+            "The handoff is one new directory, the owner's `--out`",
+            (
+                "The declared context references, the mapped roots and the handoff files "
+                "are read and never written"
+            ),
+            "Scratch and caches, only where the owner declared them",
+            "Checks, formatters and caches may write temporary files",
+            "Retained evidence, only the files the owner named",
+            (
+                "The report and archive, only the exact paths the owner separately "
+                "authorized"
+            ),
+            (
+                "When the target is a linked work tree, that directory is shared with the "
+                "other work trees of the repository, the launcher among them"
+            ),
+            (
+                "the new objects, the feature branch with its reflog and the target's own "
+                "Git administration change there"
+            ),
+            (
+                "What must not change is another work tree's own files, index, HEAD and "
+                "checked-out branch"
+            ),
+            (
+                "the preview withholds a feature branch that is checked out in another "
+                "work tree"
+            ),
+            "A hook or formatter that the repository runs may write elsewhere",
+            "Omnitient enforces no launcher boundary",
+        ):
+            assert part in consent, part
+        # The parts come in the order the owner reads them, before the limits.
+        assert (
+            consent.index("Product edits")
+            < consent.index("The handoff is")
+            < consent.index("linked work tree")
+            < consent.index("Omnitient enforces no launcher boundary")
+        )
+        # An external handoff inside the launcher is said, never promised away.
+        assert (
+            "when the owner's own `--out` lies inside the launcher" in consent.lower()
+        )
+        flat = " ".join(body.split())
+        assert "Never place a handoff inside the launcher yourself" in flat
+        # No sentence promises what the session cannot observe.
+        for blanket in (
+            "no write outside the target",
+            "makes no write there",
+            "nothing is written in the launcher",
+            "did not change it",
+            "Git state are outside the scope",
+        ):
+            assert blanket not in flat, blanket
+        assert "Never write that nothing outside the target changed" in flat
+
+    def test_only_probe_lines_up_to_m_are_required_whole(self) -> None:
+        _, body = frontmatter(self.text)
+        flat = " ".join(body.split())
+        assert "Read the whole probe file" not in flat
+        assert (
+            "Only probe lines 1 to M, with the M that the plan's `reader probe:` "
+            "header names, are required: each must be shown whole and end with "
+            "exactly the marker the plan lists for it" in flat
+        )
+        assert "a reader that cuts those has not failed this check" in flat
+        # Every page, marker and anchor check is still there.
+        for kept in (
+            "Read each page of the handoff file in plan order",
+            "the numbers of the lines shown must be exactly the page's range",
+            "the line with that number must end with the text the plan gives",
+        ):
+            assert kept in flat, kept
+
+    def test_the_limits_of_a_live_reader_and_of_permissions_are_said_before_consent(
+        self,
+    ) -> None:
+        _, body = frontmatter(self.text)
+        consent = " ".join(body[body.index("## 3.") : body.index("## 4.")].split())
+        for required in (
+            "The session may have been opened elsewhere, in the launcher.",
+            (
+                "Omnitient enforces no launcher boundary and this skill does not observe "
+                "the launcher"
+            ),
+            (
+                "decided by its permission configuration and, in an editor extension, by "
+                "that extension's settings, which can prompt, deny or allow differently "
+                "from a terminal"
+            ),
+            "This skill neither widens nor checks that, and a denial stops the start.",
+            "The pre-approval covers only the default form of the preview",
+            "The reading procedure can use only this session's own Read tool.",
+            "nothing here shows offline that it behaves as the procedure assumes",
+        ):
+            assert required in consent, required
+        flat = " ".join(body.split())
+        assert (
+            "the form that names an explicit checkout (1.1) is a different command, so "
+            "it follows the session's permission configuration too" in flat
+        )
+
+    def test_the_commands_the_skill_shows_parse_with_the_real_parser(self) -> None:
+        """Every example is a command line the entry point accepts, flag for flag."""
+        _, body = frontmatter(self.text)
+        examples = [
+            span
+            for span in re.findall(r"`([^`]+)`", body)
+            if span.startswith(("omnitient start preview", "env '--chdir="))
+            and " -- " in span
+        ]
+        assert len(examples) == 3
+        parser = build_parser()
+        for example in examples:
+            words = shlex.split(example)
+            if words[0] == "env":
+                assert words[1].startswith("--chdir=")
+                directory = words[1].removeprefix("--chdir=")
+                assert words[2] == "omnitient"
+                words = words[2:]
+                assert f"--checkout={directory}" in words
+            assert words[:3] == ["omnitient", "start", "preview"]
+            args = parser.parse_args(words[1:])
+            assert args.package == Path(words[-1])
+            assert args.out is not None
+        explicit = shlex.split(
+            next(e for e in examples if e.startswith("env '--chdir="))
+        )
+        paths = [
+            explicit[1].removeprefix("--chdir="),
+            explicit[explicit.index("--root") + 1].partition("=")[2],
+            explicit[explicit.index("--out") + 1],
+            explicit[-1],
+        ]
+        assert all(Path(path).is_absolute() for path in paths), paths
+
+    def test_the_contract_states_the_explicit_route(self) -> None:
+        contract = " ".join(
+            (ROOT / "docs" / "start-contract.md").read_text(encoding="utf-8").split()
+        )
+        section = contract[contract.index("### 2.1") : contract.index("## 3. Not")]
+        for required in (
+            "`--checkout` must name that same directory",
+            "It applies only when the owner wrote `--checkout`",
+            "a checkout is never inferred, created or chosen",
+            "must each begin with `/` and have no `.` or `..` component",
+            (
+                "a relative path is never completed, expanded or resolved against the "
+                "launcher or the checkout"
+            ),
+            (
+                "each run as one command in which `env '--chdir=TARGET'` sets the working "
+                "directory for that command alone"
+            ),
+            "no `cd`, subshell, `bash -c` or persistent change is used",
+            (
+                "All three commands use the `env` and the `omnitient` that the session's "
+                "`PATH` finds, in the same form"
+            ),
+            "never runs the handoff step from the launcher",
+            "A token belongs to its target",
+            (
+                "Reads and edits use absolute paths, edits inside the target only, and "
+                "reads inside the target or of the declared external files"
+            ),
+            "The pre-approval of the preview matches only the default form",
+            "which can differ from a terminal",
+            "a denial stops the start",
+        ):
+            assert required in section, required
+        assert "Not exercised in a live session" in contract
+        assert "GNU coreutils 8.28 or later" in contract
+
+    def test_the_contract_keeps_the_write_effects_apart(self) -> None:
+        contract = " ".join(
+            (ROOT / "docs" / "start-contract.md").read_text(encoding="utf-8").split()
+        )
+        section = contract[contract.index("### 2.2") : contract.index("## 3. Not")]
+        for part in (
+            "**Product edits** go inside the target checkout",
+            "**The handoff** is one new directory, the owner's `--out`",
+            "It is the one write the command makes",
+            (
+                "**Reads** are of files inside the target, of the handoff and its reader "
+                "probe in `--out`"
+            ),
+            "**Scratch and caches** are written only where the owner declared them",
+            "Checks, formatters and caches may write temporary files",
+            "**Retained evidence** is only what the owner named",
+            (
+                "**The report and archive** are written only to the exact paths that the "
+                "owner separately authorized"
+            ),
+            "**Shared Git metadata** is written in commit mode only",
+            "its Git directory differs from the common Git directory",
+            "another work tree's own files, index, HEAD and checked-out branch",
+            "A hook of the shared repository or a formatter can write elsewhere",
+            "The skill does not say that nothing outside the target changed",
+        ):
+            assert part in section, part
+        assert "Omnitient enforces none of it" in section
+        for blanket in ("makes no write there", "launcher's Git state is never part"):
+            assert blanket not in contract, blanket
+
+
+def squash(text: str) -> str:
+    return " ".join(text.split())
+
+
+class TestSkillWriteEffects:
+    """What a static check can establish about the effects other than the handoff.
+
+    The skill names them, keeps them apart, and makes none of them without the
+    owner's separate declaration; the contract says the same.
+    Nothing here shows that a live session lists a declaration, honours it, or stops
+    on a denial, and nothing binds a declaration into a token (case T14, deferred).
+    """
+
+    text = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    meta, body = frontmatter(text)
+    flat = squash(body)
+    contract = squash((ROOT / "docs" / "start-contract.md").read_text(encoding="utf-8"))
+
+    def test_it_asks_for_out_and_never_suggests_a_system_temporary_directory(
+        self,
+    ) -> None:
+        assert "/tmp" not in self.text
+        # The phrase may stand only in a prohibition.
+        mentions = self.flat.count("system temporary directory")
+        prohibitions = len(
+            re.findall(
+                r"never (?:suggest or fall back to|use) a system temporary directory",
+                self.flat,
+            )
+        )
+        assert mentions == prohibitions >= 1
+        for required in (
+            (
+                "This skill never chooses one and has no default for it: when `--out` is "
+                "missing, ask the owner for it and stop"
+            ),
+            (
+                "If the package path or `--out` is missing, or the arguments are "
+                "ambiguous, ask the owner and stop."
+            ),
+            "that preview starts nothing; this skill does not run one without `--out`",
+        ):
+            assert required in self.flat, required
+        for gone in (
+            "for example inside the system temporary directory",
+            "with a name that is unlikely to be taken",
+            "Choose the handoff directory",
+        ):
+            assert gone not in self.flat, gone
+        assert self.meta["argument-hint"].startswith("PACKAGE --out DIR")
+
+    def test_an_operational_declaration_is_a_separate_message_and_never_an_argument(
+        self,
+    ) -> None:
+        for required in (
+            "They are strictly literal command line options and paths.",
+            (
+                "An operational declaration (a scratch parent, retained files, report "
+                "paths) is never one of them: it is a separate owner message that step 3 "
+                "reads, and nothing in the arguments counts as one."
+            ),
+            (
+                "They count only when the owner declared them in a separate message "
+                "before this question, never in the arguments, and never because a path "
+                "appeared in the package or in a tool's output."
+            ),
+            'marked "declared by the owner, not checked by omnitient"',
+            "the go-ahead covers exactly the displayed lines and no other write",
+            (
+                "name it and stop: this skill respects that policy and never sets or "
+                "changes it"
+            ),
+            (
+                "If the owner declared nothing, say so, and then make no operational "
+                "write"
+            ),
+            (
+                "never choose a scratch place yourself, and ask the owner here when a "
+                "check needs one"
+            ),
+        ):
+            assert required in self.flat, required
+        assert self.body.count("$ARGUMENTS") == 1
+
+    def test_step_three_keeps_the_effect_classes_apart_and_marks_observed_or_expected(
+        self,
+    ) -> None:
+        consent = squash(self.body[self.body.index("## 3.") : self.body.index("## 4.")])
+        parts = (
+            "Product edits go inside the target checkout only",
+            "The handoff is one new directory, the owner's `--out`",
+            (
+                "The declared context references, the mapped roots and the handoff files "
+                "are read and never written"
+            ),
+            "Scratch and caches, only where the owner declared them",
+            "Retained evidence, only the files the owner named",
+            (
+                "The report and archive, only the exact paths the owner separately "
+                "authorized"
+            ),
+            "In commit mode the Git writes go through the target's Git directory",
+        )
+        positions = [consent.index(part) for part in parts]
+        assert positions == sorted(positions)
+        assert (
+            "for each part say whether this session will observe it, through a "
+            "command's own output or a listing it runs, or only expects it" in consent
+        )
+        assert "The preview and the session's permissions have different limits." in (
+            consent
+        )
+        for limit in (
+            (
+                "The preview checks only what it prints about the target and the handoff "
+                "directory, and it neither authorizes nor confines anything else."
+            ),
+            (
+                "The permission configuration decides what may be written, read or run, "
+                "and checks nothing that the preview or the owner's declaration says."
+            ),
+        ):
+            assert limit in consent, limit
+        # The scratch is removed only after the session checks it is its own.
+        assert (
+            "only after checking that it is this session's own (owner, inode and a "
+            "note the session wrote there, never following a symlink)" in consent
+        )
+        # The question itself writes nothing.
+        assert (
+            "That question is a request for input and not a final report: write no "
+            "scratch directory, summary or report file for it." in consent
+        )
+
+    def test_product_edits_stay_in_the_target_and_operational_writes_need_a_path(
+        self,
+    ) -> None:
+        for required in (
+            (
+                "Make product edits only inside the target checkout and only what the "
+                "package scope needs"
+            ),
+            (
+                "The Edit and Write tools are given product paths inside the target and "
+                "nowhere else."
+            ),
+            (
+                "Make operational writes only at the paths the owner declared and "
+                "confirmed at step 3, never at one you chose"
+            ),
+            (
+                "A write the owner did not declare is not made, and a denied one is not "
+                "retried through another tool (6.4)."
+            ),
+            (
+                "A denial answers for the effect and not for one tool: after a denial, "
+                "make no attempt at that effect through another tool, another shell form "
+                "or another path (6.4)."
+            ),
+            (
+                "make no other attempt at it through another tool, another shell form (a "
+                "heredoc, a redirection, an interpreter) or another path, and do not go "
+                "on with a step that needs it"
+            ),
+            "Report the exact command, its output and the state you kept.",
+        ):
+            assert required in self.flat, required
+        assert "The Edit and Write tools never go outside it" not in self.flat
+        # The unchanged guards: the owner's gate and a denial of the handoff.
+        assert "do not retry or find another route" in self.flat
+        assert self.body.index("Wait for the owner") < self.body.index("start handoff")
+
+    def test_the_per_command_wrapper_is_only_for_commands_that_need_the_target(
+        self,
+    ) -> None:
+        for required in (
+            (
+                "Run a command that reads or runs files of the target, or that can create "
+                "files relative to its working directory (a check, a formatter, a Git "
+                "command), as one command in the form of 1.1"
+            ),
+            (
+                "Run every other command, for example hashing a named file or making the "
+                "declared scratch directory, by absolute paths without the wrapper, and "
+                "never use `cd`."
+            ),
+        ):
+            assert required in self.flat, required
+        assert "each check, formatter and other command" not in self.flat
+        assert not re.search(r"`(cd|pushd) [^`]*`", self.body)
+
+    def test_no_directory_of_the_target_is_copied(self) -> None:
+        for required in (
+            "Never copy a directory of the target, in whole or in part.",
+            (
+                "Copy only files the package scope names, and only into the declared "
+                "scratch."
+            ),
+            (
+                "Send the byproducts of checks (temporary directories, caches, coverage "
+                "and bytecode files) to the declared scratch, and to nowhere in the "
+                "target."
+            ),
+            (
+                "With no declared scratch, run only the checks whose temporary files the "
+                "package's own scope places."
+            ),
+        ):
+            assert required in self.flat, required
+
+    def test_reporting_uses_exclusive_new_paths_and_no_second_summary(self) -> None:
+        report = squash(self.body[self.body.index("### 6.4") :])
+        for required in (
+            (
+                "The final in-chat summary is the report of the session, and this skill "
+                "neither adds a duty to write a file for it nor changes the workspace's "
+                "own policy about one."
+            ),
+            (
+                "A report file is written only to paths the owner separately authorized "
+                "and assigned, in a message of its own and before the work ended; that "
+                "message is not part of the arguments."
+            ),
+            (
+                "Both assigned files, for example a structured JSON file and the Markdown "
+                "file next to it, must be new."
+            ),
+            (
+                "Check them in memory before either exists, create each exclusively and "
+                "never overwrite, delete or renumber one, then read both back and report "
+                "their digests."
+            ),
+            (
+                "the generated Markdown is the assigned archive of the session: write no "
+                "second numbered summary beside it."
+            ),
+            (
+                "Write no file. Return the report in chat and name the default path as "
+                "not written; never choose a path, and never use a system temporary "
+                "directory for it."
+            ),
+            (
+                "The same rules apply to every outcome that ends the start, including "
+                "exit status 3, a declined go-ahead and a stop for a failure: with an "
+                "assigned pair, write it and give it the status of the outcome; without "
+                "one, return the report in chat."
+            ),
+            (
+                "Before the go-ahead nothing else is written: no edit, no handoff, no "
+                "scratch directory."
+            ),
+            "After a stop, the assigned report is the only write that remains.",
+            (
+                "If an assigned file exists when you are about to write, or appears "
+                "before, write neither: return the report in chat and name the path."
+            ),
+            (
+                "If the second file cannot be created, keep the first as it is, report "
+                "the pair as incomplete, and name the missing path; never overwrite the "
+                "first or try another path."
+            ),
+            (
+                "If the report write itself is denied, stop: return the report in chat "
+                "and name the path that was not saved, and use no other tool or path."
+            ),
+            (
+                "While you wait for a missing argument, a clarification or the owner's "
+                "go-ahead, write nothing."
+            ),
+            "A report file is a report and grants no approval or acceptance.",
+            (
+                "the workspace's own policy (its `CLAUDE.md`, the package's scope and "
+                "exclusions) stays as the owner wrote it"
+            ),
+        ):
+            assert required in report, required
+        # A question while input is pending is never a final report (step 1).
+        assert (
+            "That question is a request for input: write nothing, no scratch "
+            "directory, summary or report, while you wait for the answer." in self.flat
+        )
+
+    def test_nothing_is_pre_approved_beyond_the_preview(self) -> None:
+        assert self.meta["allowed-tools"] == "Bash(omnitient start preview *)"
+        for required in (
+            "Only `omnitient start preview` is pre-approved, and it writes nothing.",
+            (
+                "every operational write the owner declares (step 3) and every Git write "
+                "follow this session's own permission configuration, which this skill "
+                "neither widens nor can promise will ask"
+            ),
+        ):
+            assert required in self.flat, required
+        assert "allowed-tools" not in self.body
+
+    SHARED = (
+        "Checks, formatters and caches may write temporary files.",
+        "A retained file is evidence and grants no approval or acceptance.",
+        "A denial answers for the effect and not for one tool",
+        "a directory of the target",
+        "A request for input is not a report",
+        "the workspace's own policy",
+        "a separate owner message",
+        "exclusively",
+        "strictly literal command line options and paths",
+    )
+
+    def test_the_contract_carries_the_same_classes_and_sentences(self) -> None:
+        section = self.contract[
+            self.contract.index("### 2.2") : self.contract.index("## 3. Not")
+        ]
+        for shared in self.SHARED:
+            assert shared in self.flat, shared
+            assert shared in self.contract, shared
+        for part in (
+            "**Product edits**",
+            "**The handoff**",
+            "**Reads**",
+            "**Scratch and caches**",
+            "**Retained evidence**",
+            "**The report and archive**",
+            "**The operational declaration**",
+            "**Shared Git metadata**",
+            "**Two limits, not one.**",
+        ):
+            assert part in section, part
+        for part in (
+            "The final in-chat summary is the report of the session",
+            "never overwritten, deleted or renumbered",
+            (
+                "that Markdown is the assigned archive of the session and no second "
+                "numbered summary is written"
+            ),
+            (
+                "If an assigned file exists, or appears before the write, neither is "
+                "written"
+            ),
+            "the first is kept as it is, the pair is reported as incomplete",
+            (
+                "returns the report in chat, names the path that was not saved and uses "
+                "no other tool or path"
+            ),
+            "A report file grants no approval or acceptance.",
+        ):
+            assert part in section, part
+        proposed = self.contract[
+            self.contract.index("**Proposed write scope.**") : self.contract.index(
+                "**What is checked about the checkout.**"
+            )
+        ]
+        for part in (
+            "`written by this preview: nothing`",
+            (
+                "`written by 'omnitient start handoff' after the go-ahead: the new "
+                "handoff directory`"
+            ),
+            "A fixed statement that the other effects of the session",
+            "The wording of these lines is not one of the facts of the token",
+        ):
+            assert part in proposed, part
+        assert "anything outside the checkout, mapped roots" not in self.contract
+
+
+# fmt: off
+ASSESSMENT_CASES: dict[str, tuple[str, tuple[str, ...], str]] = {
+    # case: (kind, references, note); a deferral has no references.
+    "T1": ("static", (
+        "tests/test_start.py::TestSkillWriteEffects::test_it_asks_for_out_and_never_suggests_a_system_temporary_directory",
+        "tests/test_start.py::TestSkill::test_the_directory_is_the_owners_before_consent_and_reused_unchanged",
+        "tests/test_start.py::TestSkill::test_the_default_route_text_is_still_there",
+    ), "the phrase may stand only in a prohibition; the /tmp example is gone"),
+    "T2": ("static", (
+        "tests/test_start.py::TestSkillWriteEffects::test_step_three_keeps_the_effect_classes_apart_and_marks_observed_or_expected",
+        "tests/test_start.py::TestSkill::test_the_write_effects_are_kept_apart_and_never_claimed_as_nothing",
+    ), ""),
+    "T3": ("static", (
+        "tests/test_start.py::TestSkillWriteEffects::test_product_edits_stay_in_the_target_and_operational_writes_need_a_path",
+        "tests/test_start.py::TestSkill::test_work_is_done_in_the_target_and_never_in_the_launcher",
+    ), ""),
+    "T4": ("static", (
+        "tests/test_start.py::TestSkillWriteEffects::test_the_per_command_wrapper_is_only_for_commands_that_need_the_target",
+        "tests/test_start.py::TestSkill::test_each_command_runs_with_the_target_as_its_own_working_directory",
+    ), ""),
+    "T5": ("static", (
+        "tests/test_start.py::TestSkillWriteEffects::test_no_directory_of_the_target_is_copied",
+    ), ""),
+    "T6": ("static", (
+        "tests/test_start.py::TestSkillWriteEffects::test_reporting_uses_exclusive_new_paths_and_no_second_summary",
+    ), ""),
+    "T7": ("static", (
+        "tests/test_start.py::TestSkillWriteEffects::test_the_contract_carries_the_same_classes_and_sentences",
+        "tests/test_start.py::TestSkill::test_the_contract_keeps_the_write_effects_apart",
+    ), ""),
+    "T8": ("test", (
+        "tests/test_start.py::TestWriteScope::test_a_ready_preview_shows_the_handoff_directory_as_the_handoff_write",
+        "tests/test_start.py::TestExplicitCheckoutRoute::test_the_preview_from_a_launcher_shows_the_handoff_write",
+        "tests/test_start_commit.py::TestStartablePreview::test_the_commit_preview_shows_the_same_handoff_write",
+        "tests/test_start_commit.py::TestExplicitCheckoutRoute::test_the_preview_observes_the_target_and_never_the_launcher",
+    ), "the wording distinguishes the preview, which writes nothing, from the handoff"),
+    "T9": ("test", (
+        "tests/test_start.py::TestWriteScope::test_the_fixed_statements_say_what_this_command_does_not_cover",
+        "tests/test_start.py::TestWriteScope::test_a_blocked_preview_withholds_the_whole_write_scope",
+    ), ""),
+    "T10": ("test", (
+        "tests/test_start.py::TestWriteScope::test_the_fixed_statements_say_what_this_command_does_not_cover",
+    ), ""),
+    "T11": ("test", (
+        "tests/test_start.py::TestWriteScope::test_the_wording_is_not_part_of_the_token",
+        "tests/test_start_commit.py::TestStartablePreview::test_the_wording_of_the_scope_is_not_part_of_the_commit_token",
+        "tests/test_start.py::TestChangeSincePreview::test_a_token_carries_fingerprints_and_no_paths",
+        "tests/test_start_commit.py::TestEditModeIsUnchanged::test_the_default_preview_does_not_observe_git_and_keeps_its_token",
+    ), "the existing token tests pass without a change of their assertions"),
+    "T12": ("test", (
+        "tests/test_start.py::TestWriteScope::test_a_hostile_directory_is_escaped_once_and_cannot_forge_a_line",
+        "tests/test_start.py::TestDisplayIsEscaped::test_paths_with_newlines_and_escapes_cannot_forge_preview_lines",
+    ), ""),
+    "T13": ("static", (
+        "tests/test_start.py::TestSkill::test_every_flag_it_names_exists_or_is_one_it_forbids",
+        "tests/test_start.py::TestSkill::test_only_the_read_only_preview_is_pre_approved",
+        "tests/test_start.py::TestSkillWriteEffects::test_nothing_is_pre_approved_beyond_the_preview",
+    ), "cli.py is not changed, so no option and no permission is added"),
+    "T14": ("deferred", (), "binding declared writes into the token is adopted only on a trigger"),
+    "M1": ("static", (
+        "tests/test_start.py::TestSkillWriteEffects::test_step_three_keeps_the_effect_classes_apart_and_marks_observed_or_expected",
+        "tests/test_start.py::TestSkillWriteEffects::test_reporting_uses_exclusive_new_paths_and_no_second_summary",
+    ), "the whole sequence needs a live session and is not run"),
+    "M2": ("static", (
+        "tests/test_start.py::TestSkillWriteEffects::test_the_per_command_wrapper_is_only_for_commands_that_need_the_target",
+        "tests/test_start.py::TestExplicitCheckoutRoute::test_the_preview_from_a_launcher_shows_the_handoff_write",
+    ), ""),
+    "M3": ("static", (
+        "tests/test_start_commit.py::TestCommitModeSkill::test_the_recheck_comes_after_reading_and_before_the_first_git_write",
+        "tests/test_start_commit.py::TestStartablePreview::test_the_commit_preview_shows_the_same_handoff_write",
+    ), "the Git operation set keeps its own lines"),
+    "M4": ("test", (
+        "tests/test_start_commit.py::TestLinkedWorktreeRoute::test_the_start_and_its_one_commit_change_only_what_the_pair_shares",
+        "tests/test_start_commit.py::TestCommitModeSkill::test_the_success_report_requires_the_provenance_fields",
+    ), ""),
+    "M5": ("static", (
+        "tests/test_start.py::TestSkillWriteEffects::test_reporting_uses_exclusive_new_paths_and_no_second_summary",
+        "tests/test_start.py::TestWriteScope::test_a_blocked_preview_withholds_the_whole_write_scope",
+    ), ""),
+    "M6": ("static", (
+        "tests/test_start.py::TestSkillWriteEffects::test_it_asks_for_out_and_never_suggests_a_system_temporary_directory",
+        "tests/test_start.py::TestWriteScope::test_no_directory_is_named_as_a_write_where_no_handoff_can_start",
+    ), ""),
+    "M7": ("static", (
+        "tests/test_start.py::TestSkillWriteEffects::test_reporting_uses_exclusive_new_paths_and_no_second_summary",
+    ), "a declined go-ahead"),
+    "M8": ("static", (
+        "tests/test_start.py::TestSkillWriteEffects::test_product_edits_stay_in_the_target_and_operational_writes_need_a_path",
+    ), ""),
+    "M9": ("static", (
+        "tests/test_start.py::TestSkillWriteEffects::test_product_edits_stay_in_the_target_and_operational_writes_need_a_path",
+        "tests/test_start.py::TestSkillWriteEffects::test_reporting_uses_exclusive_new_paths_and_no_second_summary",
+    ), ""),
+    "M10": ("static", (
+        "tests/test_start.py::TestSkillWriteEffects::test_reporting_uses_exclusive_new_paths_and_no_second_summary",
+        "tests/test_start_commit.py::TestCommitModeSkill::test_it_states_the_repair_cycle_and_when_to_stop",
+    ), ""),
+    "M11": ("static", (
+        "tests/test_start.py::TestSkillWriteEffects::test_an_operational_declaration_is_a_separate_message_and_never_an_argument",
+        "tests/test_start.py::TestSkillWriteEffects::test_reporting_uses_exclusive_new_paths_and_no_second_summary",
+    ), ""),
+    "M12": ("static", (
+        "tests/test_start.py::TestSkillWriteEffects::test_reporting_uses_exclusive_new_paths_and_no_second_summary",
+    ), "numbering is the coordinator's, so only the write-time collision is covered"),
+    "M13": ("deferred", (), "an attempt number is assigned by the coordinator; the skill numbers nothing"),
+    "M14": ("static", (
+        "tests/test_start.py::TestSkillWriteEffects::test_reporting_uses_exclusive_new_paths_and_no_second_summary",
+    ), "no assigned path: nothing is written and the default path is named as not written"),
+    "W1": ("deferred", (), "the deterministic generator is the workspace's report tooling, outside the five paths"),
+    "W2": ("deferred", (), "strict parsing and the pinned schema belong to the separate reporting task"),
+    "W3": ("static", (
+        "tests/test_start.py::TestSkillWriteEffects::test_reporting_uses_exclusive_new_paths_and_no_second_summary",
+    ), ""),
+    "W4": ("static", (
+        "tests/test_start.py::TestSkillWriteEffects::test_reporting_uses_exclusive_new_paths_and_no_second_summary",
+    ), "the removal of a half pair is never done: it is kept and reported"),
+    "W5": ("static", (
+        "tests/test_start.py::TestSkillWriteEffects::test_step_three_keeps_the_effect_classes_apart_and_marks_observed_or_expected",
+    ), "the removal itself is the session's and is not exercised"),
+    "W6": ("static", (
+        "tests/test_start.py::TestSkillWriteEffects::test_an_operational_declaration_is_a_separate_message_and_never_an_argument",
+    ), "the coordinator's checklist is deferred; the session stops on a relative or forbidden path"),
+    "W7": ("test", (
+        "tests/test_start.py::TestExplicitCheckoutRoute::test_the_pytest_process_imports_the_source_under_test",
+        "tests/test_start.py::TestExplicitCheckoutRoute::test_the_child_processes_import_the_source_under_test",
+        "tests/test_start_commit.py::ExplicitRouteCommands::test_the_pytest_process_imports_the_source_under_test",
+    ), ""),
+}
+# fmt: on
+
+
+def reference_exists(reference: str) -> bool:
+    path, cls, name = reference.split("::")
+    source = (ROOT / path).read_text(encoding="utf-8")
+    header = re.search(rf"^class {cls}\b", source, flags=re.MULTILINE)
+    if header is None:
+        return False
+    following = re.search(r"^class ", source[header.end() :], flags=re.MULTILINE)
+    end = header.end() + following.start() if following else len(source)
+    return f"    def {name}(" in source[header.start() : end]
+
+
+class TestAssessmentCases:
+    """Each case of the assessment this change follows has a test, a static check
+    of the skill's text, or an explicit deferral, and every reference exists."""
+
+    def test_every_case_is_accounted_for(self) -> None:
+        expected = (
+            [f"T{n}" for n in range(1, 15)]
+            + [f"M{n}" for n in range(1, 15)]
+            + [f"W{n}" for n in range(1, 8)]
+        )
+        assert sorted(ASSESSMENT_CASES) == sorted(expected)
+        for case, (kind, references, note) in ASSESSMENT_CASES.items():
+            assert kind in {"test", "static", "deferred"}, case
+            if kind == "deferred":
+                assert not references, case
+                assert note, f"{case} needs a reason for its deferral"
+            else:
+                assert references, case
+
+    def test_every_reference_names_a_test_that_exists(self) -> None:
+        missing = [
+            reference
+            for _, references, _ in ASSESSMENT_CASES.values()
+            for reference in references
+            if not reference_exists(reference)
+        ]
+        assert not missing
+
+    def test_the_deferred_cases_are_the_ones_the_package_names(self) -> None:
+        deferred = {
+            case
+            for case, (kind, _, _) in ASSESSMENT_CASES.items()
+            if kind == "deferred"
+        }
+        assert deferred == {"T14", "M13", "W1", "W2"}
+
+
+def env_chdir_works() -> bool:
+    """Whether the local ``env`` can set one command's working directory."""
+    env = shutil.which("env")
+    if env is None:
+        return False
+    done = subprocess.run(
+        [env, "--chdir=/", sys.executable, "-c", "pass"],
+        capture_output=True,
+        check=False,
+        timeout=60,
+    )
+    return done.returncode == 0
+
+
+def tree_snapshot(root: Path) -> dict[str, tuple[str, int, int]]:
+    """Names, content digests, modes and modification times of a whole tree."""
+    snapshot: dict[str, tuple[str, int, int]] = {}
+    for path in [root, *sorted(root.rglob("*"))]:
+        info = path.lstat()
+        digest = sha(path.read_bytes()) if path.is_file() else "-"
+        snapshot[str(path.relative_to(root))] = (
+            digest,
+            info.st_mtime_ns,
+            stat.S_IMODE(info.st_mode),
+        )
+    return snapshot
+
+
+def child_environment() -> dict[str, str]:
+    """The source under test comes first on the path of every child process."""
+    environment = dict(os.environ)
+    environment["PYTHONPATH"] = str(ROOT / "src")
+    environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    return environment
+
+
+def shell_run(
+    words: list[str], cwd: Path, shell: str = "/bin/bash"
+) -> subprocess.CompletedProcess[str]:
+    """Run quoted words through a shell the way the session's Bash tool does."""
+    return subprocess.run(
+        [shell, "-c", shlex.join(words)],
+        cwd=cwd,
+        env=child_environment(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+
+def omnitient_words(*args: object, chdir: Path | None) -> list[str]:
+    """The skill's command, run as ``python -m omnitient`` on the source under test.
+
+    This is the Python module, not the installed ``omnitient`` console script that a
+    session's ``PATH`` finds, and not the live slash invocation.
+    """
+    words = [sys.executable, "-m", "omnitient", *map(str, args)]
+    return ["env", f"--chdir={chdir}", *words] if chdir is not None else words
+
+
+@pytest.mark.skipif(not env_chdir_works(), reason="env has no usable --chdir")
+class TestExplicitCheckoutRoute:
+    """The skill's explicit route, run as real commands from a launcher.
+
+    Each command is one ``env --chdir=TARGET`` command (docs/start-contract.md
+    section 2.1) started from a launcher directory that is not the target, through a
+    shell with every word quoted, as the session's Bash tool does.
+    The commands are ``python -m omnitient`` child processes with this checkout's
+    ``src`` first on ``PYTHONPATH``, not the installed console script and not a live
+    slash invocation.
+    This shows how the commands, the per-command directory and the token behave.
+    It does not show that a live session writes that form, or that the ``omnitient``
+    its ``PATH`` finds is this checkout's code.
+    """
+
+    @pytest.fixture
+    def launcher(self, tmp_path: Path) -> Path:
+        directory = tmp_path / "launcher"
+        (directory / "docs").mkdir(parents=True)
+        (directory / "README.md").write_text("the launcher's own\n", encoding="utf-8")
+        (directory / "docs" / "spec.md").write_text("launcher spec\n", encoding="utf-8")
+        return directory
+
+    @pytest.fixture
+    def sibling(self, tmp_path: Path) -> Path:
+        directory = tmp_path / "sibling"
+        directory.mkdir()
+        (directory / "README.md").write_text("the sibling's own\n", encoding="utf-8")
+        return directory
+
+    @pytest.fixture
+    def pkg_file(self, write_package: Write, approved: WorkPackage) -> Path:
+        return write_package(approved)
+
+    def preview_words(
+        self, checkout: Path, repo: Path, out: Path, pkg_file: Path, *extra: object
+    ) -> tuple[object, ...]:
+        return (
+            "start", "preview", f"--checkout={checkout}", "--root", f"repo={repo}",
+            "--out", out, *extra, "--", pkg_file,
+        )  # fmt: skip
+
+    def handoff_words(
+        self, checkout: Path, repo: Path, out: Path, pkg_file: Path, token: str
+    ) -> tuple[object, ...]:
+        return (
+            "start", "handoff", f"--checkout={checkout}", "--root", f"repo={repo}",
+            "--expect-preview", token, "--out", out, "--", pkg_file,
+        )  # fmt: skip
+
+    def token_for(
+        self, launcher: Path, checkout: Path, repo: Path, out: Path, pkg_file: Path
+    ) -> str:
+        done = shell_run(
+            omnitient_words(*self.preview_words(checkout, repo, out, pkg_file),
+                            chdir=checkout),
+            launcher,
+        )  # fmt: skip
+        assert done.returncode == 0, done.stderr
+        match = TOKEN.search(done.stdout)
+        assert match, done.stdout
+        return match.group(1)
+
+    def test_the_pytest_process_imports_the_source_under_test(self) -> None:
+        assert Path(start.__file__).resolve() == ROOT / "src" / "omnitient" / "start.py"
+        assert Path(omnitient.__file__).resolve() == (
+            ROOT / "src" / "omnitient" / "__init__.py"
+        )
+
+    def test_the_child_processes_import_the_source_under_test(
+        self, launcher: Path, sibling: Path
+    ) -> None:
+        for chdir in (None, sibling):
+            words = [
+                sys.executable,
+                "-c",
+                "import omnitient; print(omnitient.__file__)",
+            ]
+            if chdir is not None:
+                words = ["env", f"--chdir={chdir}", *words]
+            done = shell_run(words, launcher)
+            assert done.returncode == 0, done.stderr
+            assert done.stdout.strip() == str(
+                ROOT / "src" / "omnitient" / "__init__.py"
+            )
+
+    def test_the_preview_from_a_launcher_sees_the_target_as_its_working_directory(
+        self, launcher: Path, sibling: Path, repo: Path, out: Path, pkg_file: Path
+    ) -> None:
+        before = tree_snapshot(launcher), tree_snapshot(sibling)
+        done = shell_run(
+            omnitient_words(*self.preview_words(sibling, repo, out, pkg_file),
+                            chdir=sibling),
+            launcher,
+        )  # fmt: skip
+        assert done.returncode == 0, done.stderr
+        assert "status: READY" in done.stdout
+        assert f"target checkout: {sibling.resolve()}" in done.stdout
+        assert (
+            "target checkout is the working directory of this command: yes"
+            in done.stdout
+        )
+        assert TOKEN.search(done.stdout)
+        assert "no usable handoff token" not in done.stdout
+        assert not out.exists(), "a preview writes nothing"
+        assert (tree_snapshot(launcher), tree_snapshot(sibling)) == before
+
+    def test_a_direct_preview_from_the_launcher_keeps_its_no_token_result(
+        self, launcher: Path, sibling: Path, repo: Path, out: Path, pkg_file: Path
+    ) -> None:
+        done = shell_run(
+            omnitient_words(*self.preview_words(sibling, repo, out, pkg_file),
+                            chdir=None),
+            launcher,
+        )  # fmt: skip
+        assert done.returncode == 0, done.stderr
+        assert (
+            "target checkout is the working directory of this command: NO"
+            in done.stdout
+        )
+        assert "no usable handoff token" in done.stdout
+        assert "not the working directory of this command" in done.stdout
+        assert not TOKEN.search(done.stdout)
+        assert not out.exists()
+        # Nothing can start from here, so no directory is shown as a write.
+        block = write_block(done.stdout)
+        assert start.NO_HANDOFF_WRITE_LINE in block
+        assert not [line for line in block if line.startswith(HANDOFF_WRITE)]
+        assert start.OTHER_EFFECTS_LINE in block
+
+    def test_the_preview_from_a_launcher_shows_the_handoff_write(
+        self, launcher: Path, sibling: Path, repo: Path, out: Path, pkg_file: Path
+    ) -> None:
+        """Both working-directory forms print the same write scope.
+
+        The preview writes nothing, and the one write of the later handoff is the
+        owner's new directory.
+        """
+        before = tree_snapshot(launcher), tree_snapshot(sibling)
+        explicit = shell_run(
+            omnitient_words(*self.preview_words(sibling, repo, out, pkg_file),
+                            chdir=sibling),
+            launcher,
+        )  # fmt: skip
+        default = shell_run(
+            omnitient_words(
+                "start", "preview", "--root", f"repo={repo}", "--out", out, "--",
+                pkg_file, chdir=None,
+            ),
+            sibling,
+        )  # fmt: skip
+        assert explicit.returncode == default.returncode == 0, explicit.stderr
+        block = write_block(explicit.stdout)
+        assert block == write_block(default.stdout)
+        assert f"{HANDOFF_WRITE}{out}{HANDOFF_WRITE_TAIL}" in block
+        assert start.PREVIEW_WRITES_LINE in block
+        assert start.OTHER_EFFECTS_LINE in block
+        assert TOKEN.search(explicit.stdout)
+        assert not out.exists()
+        assert (tree_snapshot(launcher), tree_snapshot(sibling)) == before
+
+    def test_the_handoff_in_the_same_form_writes_only_the_handoff_directory(
+        self, launcher: Path, sibling: Path, repo: Path, out: Path, pkg_file: Path
+    ) -> None:
+        token = self.token_for(launcher, sibling, repo, out, pkg_file)
+        before = tree_snapshot(launcher), tree_snapshot(sibling)
+        done = shell_run(
+            omnitient_words(*self.handoff_words(sibling, repo, out, pkg_file, token),
+                            chdir=sibling),
+            launcher,
+        )  # fmt: skip
+        assert done.returncode == 0, done.stderr
+        assert "handoff delivered" in done.stdout
+        assert sorted(p.name for p in out.iterdir()) == sorted(
+            [HANDOFF_FILE, PROBE_FILE, "handoff-implementation.meta.json"]
+        )
+        assert (tree_snapshot(launcher), tree_snapshot(sibling)) == before
+        plan = start.plan_lines(start.reading_plan((out / HANDOFF_FILE).read_bytes()))
+        lines = done.stdout.splitlines()
+        assert lines[len(lines) - len(plan) :] == plan, "the plan is the output's tail"
+
+    def test_the_handoff_from_the_launcher_without_the_form_is_refused(
+        self, launcher: Path, sibling: Path, repo: Path, out: Path, pkg_file: Path
+    ) -> None:
+        token = self.token_for(launcher, sibling, repo, out, pkg_file)
+        done = shell_run(
+            omnitient_words(*self.handoff_words(sibling, repo, out, pkg_file, token),
+                            chdir=None),
+            launcher,
+        )  # fmt: skip
+        assert done.returncode == 1
+        assert "error[start.checkout_not_cwd]" in done.stderr
+        assert done.stdout == ""
+        assert not out.exists()
+
+    def test_a_token_printed_for_one_target_starts_nothing_in_another(
+        self,
+        launcher: Path,
+        sibling: Path,
+        tmp_path: Path,
+        repo: Path,
+        out: Path,
+        pkg_file: Path,
+    ) -> None:
+        token = self.token_for(launcher, sibling, repo, out, pkg_file)
+        other = tmp_path / "other checkout"
+        other.mkdir()
+        done = shell_run(
+            omnitient_words(*self.handoff_words(other, repo, out, pkg_file, token),
+                            chdir=other),
+            launcher,
+        )  # fmt: skip
+        assert done.returncode == 1
+        assert "error[start.changed]" in done.stderr
+        assert {n for n in start.FACT_NAMES if n in done.stderr} == {
+            "target checkout location",
+            "target checkout identity",
+        }
+        assert done.stdout == ""
+        assert not out.exists()
+
+    def test_a_directory_replaced_after_the_preview_is_a_change(
+        self, launcher: Path, sibling: Path, tmp_path: Path, repo: Path, out: Path,
+        pkg_file: Path,
+    ) -> None:  # fmt: skip
+        token = self.token_for(launcher, sibling, repo, out, pkg_file)
+        # The old directory stays, so the new one cannot reuse its inode number.
+        sibling.rename(tmp_path / "moved sibling")
+        sibling.mkdir()
+        done = shell_run(
+            omnitient_words(*self.handoff_words(sibling, repo, out, pkg_file, token),
+                            chdir=sibling),
+            launcher,
+        )  # fmt: skip
+        assert done.returncode == 1
+        assert "error[start.changed]" in done.stderr
+        assert {n for n in start.FACT_NAMES if n in done.stderr} == {
+            "target checkout identity"
+        }
+        assert not out.exists()
+
+    def test_an_unavailable_checkout_stops_before_omnitient_runs(
+        self, launcher: Path, tmp_path: Path, repo: Path, out: Path, pkg_file: Path
+    ) -> None:
+        missing = tmp_path / "no such checkout"
+        done = shell_run(
+            omnitient_words(*self.preview_words(missing, repo, out, pkg_file),
+                            chdir=missing),
+            launcher,
+        )  # fmt: skip
+        assert done.returncode != 0
+        assert done.stdout == ""
+        assert "start." not in done.stderr, "omnitient never ran"
+        assert not missing.exists(), "a missing checkout is never created"
+        assert not out.exists()
+
+    def test_an_existing_checkout_that_is_a_file_or_has_no_parent_for_out_is_refused(
+        self, launcher: Path, sibling: Path, tmp_path: Path, repo: Path, pkg_file: Path
+    ) -> None:
+        not_a_directory = tmp_path / "plain file"
+        not_a_directory.write_text("x", encoding="utf-8")
+        done = shell_run(
+            omnitient_words(
+                *self.preview_words(not_a_directory, repo, tmp_path / "o", pkg_file),
+                chdir=sibling,
+            ),
+            launcher,
+        )
+        assert done.returncode == 1
+        assert "error[start.checkout]" in done.stderr
+        orphan = tmp_path / "no parent" / "handoff"
+        done = shell_run(
+            omnitient_words(*self.preview_words(sibling, repo, orphan, pkg_file),
+                            chdir=sibling),
+            launcher,
+        )  # fmt: skip
+        assert done.returncode == 0, done.stderr
+        assert "no usable handoff token" in done.stdout
+        assert not TOKEN.search(done.stdout)
+        assert not orphan.parent.exists()
+
+    def test_the_command_resolves_a_relative_package_against_its_own_directory(
+        self, launcher: Path, sibling: Path, repo: Path, out: Path, pkg_file: Path
+    ) -> None:
+        """Why the skill refuses a relative path instead of completing one.
+
+        Nothing in the command line rejects it: the same text names the launcher's
+        package from the launcher and the target's from the target.
+        """
+        shutil.copytree(pkg_file.parent, sibling / "pkg")
+        (launcher / "pkg").mkdir()
+        before = tree_snapshot(launcher)
+        words = (
+            "start", "preview", f"--checkout={sibling}", "--root", f"repo={repo}",
+            "--out", out, "--", "pkg",
+        )  # fmt: skip
+        in_target = shell_run(omnitient_words(*words, chdir=sibling), launcher)
+        assert in_target.returncode == 0, in_target.stderr
+        assert f"package file: {(sibling / 'pkg' / 'work-package.json').resolve()}" in (
+            in_target.stdout
+        )
+        assert TOKEN.search(in_target.stdout)
+        # From the launcher the same text names the launcher's empty directory.
+        direct = shell_run(omnitient_words(*words, chdir=None), launcher)
+        assert direct.returncode == 1
+        assert not out.exists()
+        assert tree_snapshot(launcher) == before
+
+    def test_spaces_quotes_and_metacharacters_are_data(
+        self, tmp_path: Path, launcher: Path, repo: Path, approved: WorkPackage
+    ) -> None:
+        name = "my dir; touch PWNED1 $(touch PWNED2) `touch PWNED3` 'q' \"dq\" *"
+        work = tmp_path / "hostile"
+        checkout = work / f"checkout {name}"
+        roots = work / f"roots {name}"
+        out = work / f"out {name}"
+        pkg_dir = work / f"pkg {name}"
+        for directory in (checkout, pkg_dir):
+            directory.mkdir(parents=True)
+        shutil.copytree(repo, roots)
+        (pkg_dir / "work-package.json").write_bytes(dumps(approved))
+        words = (
+            "start", "preview", f"--checkout={checkout}", "--root", f"repo={roots}",
+            "--out", out, "--", pkg_dir,
+        )  # fmt: skip
+        preview = shell_run(omnitient_words(*words, chdir=checkout), launcher)
+        assert preview.returncode == 0, preview.stderr
+        match = TOKEN.search(preview.stdout)
+        assert match, preview.stdout
+        started = shell_run(
+            omnitient_words(
+                "start", "handoff", f"--checkout={checkout}", "--root",
+                f"repo={roots}", "--expect-preview", match.group(1), "--out", out,
+                "--", pkg_dir, chdir=checkout,
+            ),
+            launcher,
+        )  # fmt: skip
+        assert started.returncode == 0, started.stderr
+        assert (out / HANDOFF_FILE).is_file()
+        assert not list(tmp_path.rglob("PWNED*"))
+        assert sorted(p.name for p in work.iterdir()) == sorted(
+            [checkout.name, roots.name, out.name, pkg_dir.name]
+        )
+
+    def test_the_default_route_still_starts_from_the_target(
+        self, sibling: Path, repo: Path, out: Path, pkg_file: Path
+    ) -> None:
+        words = (
+            "start", "preview", "--root", f"repo={repo}", "--out", out, "--", pkg_file,
+        )  # fmt: skip
+        preview = shell_run(omnitient_words(*words, chdir=None), sibling)
+        assert preview.returncode == 0, preview.stderr
+        assert (
+            "target checkout is the working directory of this command: yes"
+            in preview.stdout
+        )
+        match = TOKEN.search(preview.stdout)
+        assert match
+        started = shell_run(
+            omnitient_words(
+                "start", "handoff", "--root", f"repo={repo}", "--expect-preview",
+                match.group(1), "--out", out, "--", pkg_file, chdir=None,
+            ),
+            sibling,
+        )  # fmt: skip
+        assert started.returncode == 0, started.stderr
+
+    def test_the_explicit_form_also_works_when_the_launcher_is_the_target(
+        self, sibling: Path, repo: Path, out: Path, pkg_file: Path
+    ) -> None:
+        done = shell_run(
+            omnitient_words(*self.preview_words(sibling, repo, out, pkg_file),
+                            chdir=sibling),
+            sibling,
+        )  # fmt: skip
+        assert done.returncode == 0, done.stderr
+        assert TOKEN.search(done.stdout)
+
+    def test_with_the_launcher_as_the_target_the_form_changes_no_fact_and_starts(
+        self, sibling: Path, repo: Path, out: Path, pkg_file: Path
+    ) -> None:
+        """``--checkout`` naming the session's own directory is the same start."""
+        default = shell_run(
+            omnitient_words(
+                "start", "preview", "--root", f"repo={repo}", "--out", out, "--",
+                pkg_file, chdir=None,
+            ),
+            sibling,
+        )  # fmt: skip
+        explicit = shell_run(
+            omnitient_words(*self.preview_words(sibling, repo, out, pkg_file),
+                            chdir=sibling),
+            sibling,
+        )  # fmt: skip
+        assert default.returncode == explicit.returncode == 0
+        default_token = TOKEN.search(default.stdout)
+        token = TOKEN.search(explicit.stdout)
+        assert default_token
+        assert token
+        assert token.group(1) == default_token.group(1)
+        before = tree_snapshot(sibling)
+        started = shell_run(
+            omnitient_words(*self.handoff_words(sibling, repo, out, pkg_file,
+                                                token.group(1)),
+                            chdir=sibling),
+            sibling,
+        )  # fmt: skip
+        assert started.returncode == 0, started.stderr
+        assert "handoff delivered" in started.stdout
+        assert tree_snapshot(sibling) == before
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
@@ -2277,3 +4058,74 @@ class TestIgnoreBoundary:
         self, tmp_path: Path, path: str
     ) -> None:
         assert self.ignored(tmp_path, path)
+
+
+class TestMovingABundle:
+    """A start bundle is a third kind of bundle (docs/o1-contract.md section 8.4).
+
+    It is written once, into a directory that is new, and moves by starting again.
+    """
+
+    META = "handoff-implementation.meta.json"
+
+    @staticmethod
+    def files(directory: Path) -> dict[str, bytes]:
+        return {p.name: p.read_bytes() for p in sorted(directory.iterdir())}
+
+    def test_it_lists_the_handoff_and_the_probe_and_no_json(
+        self, session: Session, out: Path
+    ) -> None:
+        assert session.handoff(session.token())[0] == 0
+        bundle = read_bundle(out, self.META)
+        assert sorted(bundle.files) == [HANDOFF_FILE, PROBE_FILE]
+        assert sorted(bundle.manifest["outputs"]) == [HANDOFF_FILE, PROBE_FILE]
+
+    def test_the_handoff_is_the_markdown_that_render_writes(
+        self, session: Session, out: Path, run: Run
+    ) -> None:
+        assert session.handoff(session.token())[0] == 0
+        code, stdout, _ = run(
+            "render", session.pkg_file, "--stage", "implementation",
+            "--format", "md", "--out", "-", "--root", f"repo={session.repo}",
+        )  # fmt: skip
+        assert code == 0
+        assert (out / HANDOFF_FILE).read_bytes() == stdout.encode("utf-8")
+
+    def test_a_copy_verifies_and_still_names_where_it_was_written(
+        self, session: Session, out: Path, tmp_path: Path
+    ) -> None:
+        assert session.handoff(session.token())[0] == 0
+        copy = tmp_path / "copy"
+        shutil.copytree(out, copy)
+        copied = read_bundle(copy, self.META)  # the digests verify all the same
+        assert copied.manifest["package_file"] == str(session.pkg_file.resolve())
+        assert copied.manifest["host_roots"] == {"repo": str(session.repo.resolve())}
+
+    def test_it_moves_by_starting_again_into_a_new_directory(
+        self, session: Session, run: Run, out: Path, tmp_path: Path
+    ) -> None:
+        old_token = session.token()
+        assert session.handoff(old_token)[0] == 0
+        written = self.files(out)
+
+        final_pkg = tmp_path / "final" / "work-package.json"
+        final_pkg.parent.mkdir()
+        shutil.copy(session.pkg_file, final_pkg)
+        final_repo = tmp_path / "final-repo"
+        shutil.copytree(session.repo, final_repo)
+        final = Session(run, final_pkg, final_repo, tmp_path / "final-out")
+
+        # What the owner confirmed for the old location is not a go-ahead for the
+        # new one, and a refusal creates nothing.
+        code, stdout, err = final.handoff(old_token)
+        assert (code, stdout) == (1, "")
+        assert "start.changed" in err
+        assert not final.out.exists()
+
+        assert final.handoff(final.token())[0] == 0  # a fresh preview, a new go-ahead
+        moved = read_bundle(final.out, self.META)
+        assert moved.manifest["package_file"] == str(final_pkg.resolve())
+        assert moved.manifest["host_roots"] == {"repo": str(final_repo.resolve())}
+        # The same handoff and probe bytes, and the old bundle as it was.
+        assert moved.files == {name: written[name] for name in moved.files}
+        assert self.files(out) == written

@@ -18,7 +18,7 @@ import os
 import re
 import secrets
 import stat
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -488,6 +488,14 @@ class IncompleteBundleError(Exception):
         self.unreadable = unreadable
 
 
+class UnsupportedBundleError(IncompleteBundleError):
+    """The manifest lists a name the caller did not allow; no output was opened.
+
+    Raised only when a caller passes ``allowed_outputs``. The manifest itself
+    was read and is well formed, but the bundle is not of the kind asked for.
+    """
+
+
 @dataclass(frozen=True)
 class VerifiedBundle:
     """What :func:`read_bundle` read and verified.
@@ -518,14 +526,72 @@ def _read_in(dir_fd: int, name: str) -> bytes:
         return handle.read(MAX_OUTPUT_BYTES + 1)
 
 
-def read_bundle_in(dir_fd: int, manifest_name: str) -> VerifiedBundle:
+def read_bundle_in(
+    dir_fd: int,
+    manifest_name: str,
+    *,
+    allowed_outputs: Collection[str] | None = None,
+) -> VerifiedBundle:
     """:func:`read_bundle` for the directory a descriptor holds.
 
     Every file is opened relative to ``dir_fd``, so what is read is in the
     directory that was opened, whatever has happened to the path it was reached
     by.
+
+    With ``allowed_outputs`` the manifest may list only those names. A manifest
+    that lists any other name raises :class:`UnsupportedBundleError` before any
+    listed file is opened, and no name the manifest supplies is then opened or
+    quoted unescaped. Without it the reader rule is unchanged.
     """
-    return _verify_bundle(lambda name: _read_in(dir_fd, name), manifest_name)
+    return _verify_bundle(
+        lambda name: _read_in(dir_fd, name), manifest_name, allowed_outputs
+    )
+
+
+def ordinary_names(stage: str) -> tuple[str, str, str]:
+    """The manifest, Markdown and JSON names of the ordinary bundle of ``stage``."""
+    return (
+        f"handoff-{stage}.meta.json",
+        f"handoff-{stage}.md",
+        f"handoff-{stage}.json",
+    )
+
+
+def read_ordinary_bundle(directory: Path, stage: str) -> VerifiedBundle:
+    """Verify the ordinary render bundle of ``stage`` in ``directory``, read-only.
+
+    The directory is opened once, without following a link at its last
+    component, and the manifest and every listed file are opened relative to that
+    one descriptor, again without following links. The manifest may list only
+    ``handoff-<stage>.md`` and ``handoff-<stage>.json``, so a start bundle, a
+    review request bundle or any other set is refused before an output is
+    opened (:class:`UnsupportedBundleError`). Nothing is written, enumerated or
+    followed from a name the manifest supplies. The bytes returned are the bytes
+    that were hashed.
+
+    Raises :class:`IncompleteBundleError` for a directory that cannot be opened
+    and for every other failure of the reader rule.
+    """
+    manifest_name, markdown, document = ordinary_names(stage)
+    try:
+        dir_fd = os.open(
+            directory,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        )
+    except OSError as exc:
+        problem = (
+            "the bundle directory cannot be opened as a directory without "
+            f"following a link: {exc.strerror or 'error'}"
+        )
+        raise IncompleteBundleError(
+            [problem], (problem,) if _access_failure(exc) else ()
+        ) from exc
+    try:
+        return read_bundle_in(
+            dir_fd, manifest_name, allowed_outputs=frozenset((markdown, document))
+        )
+    finally:
+        os.close(dir_fd)
 
 
 def read_bundle(directory: Path, manifest_name: str) -> VerifiedBundle:
@@ -550,7 +616,11 @@ def read_bundle(directory: Path, manifest_name: str) -> VerifiedBundle:
     )
 
 
-def _verify_bundle(read: Callable[[str], bytes], manifest_name: str) -> VerifiedBundle:
+def _verify_bundle(
+    read: Callable[[str], bytes],
+    manifest_name: str,
+    allowed: Collection[str] | None = None,
+) -> VerifiedBundle:
     try:
         raw = read(manifest_name)
     except FileNotFoundError as exc:
@@ -594,6 +664,24 @@ def _verify_bundle(read: Callable[[str], bytes], manifest_name: str) -> Verified
                 )
             ]
         )
+    if allowed is not None:
+        extra = [name for name in outputs if name not in allowed]
+        if extra:
+            shown = ", ".join(_shown(name) for name in extra[:_SHOWN_NAMES])
+            more = (
+                f" and {len(extra) - _SHOWN_NAMES} more"
+                if len(extra) > _SHOWN_NAMES
+                else ""
+            )
+            raise UnsupportedBundleError(
+                [
+                    (
+                        f"{manifest_name} lists {shown}{more}, which is not an "
+                        f"ordinary output ({', '.join(sorted(allowed))}); no "
+                        "output file was opened"
+                    )
+                ]
+            )
     problems: list[str] = []
     unreadable: list[str] = []
     files: dict[str, bytes] = {}
@@ -641,6 +729,16 @@ _ACCESS_ERRNOS = frozenset(
 
 def _access_failure(exc: BaseException) -> bool:
     return isinstance(exc, OSError) and exc.errno in _ACCESS_ERRNOS
+
+
+_SHOWN_NAMES = 4
+_SHOWN_WIDTH = 60
+
+
+def _shown(name: str) -> str:
+    """A manifest-supplied name as printable ASCII, quoted and bounded."""
+    text = ascii(name)
+    return text if len(text) <= _SHOWN_WIDTH else text[: _SHOWN_WIDTH - 3] + "..."
 
 
 def _encodable(name: str) -> bool:

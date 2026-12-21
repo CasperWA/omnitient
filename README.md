@@ -101,6 +101,37 @@ omnitient evidence add work/my-package --kind pr \
     --ref https://example.org/owner/repo/pull/12 --by "Your Name"
 ```
 
+Choose between evidence, context or both for a local report such as a handback.
+A report reference `ROOT:PATH` names a file under a logical root, like a context file does, but the two records do different jobs:
+
+- To record a pointer for provenance only, use `evidence add --kind report --ref ROOT:PATH`.
+  It never reads the file, pins no digest and leaves the revision and approvals unchanged.
+- To make the text reach the reader of the handoff, use `context add ROOT:PATH --root ROOT=DIR`.
+  It reads the file, pins its digest and embeds or references it, and it changes the revision, so earlier approvals become stale.
+- To record the file and also show it in the handoff, use both: `context add` first, then `evidence add`.
+  They are two entries because both purposes apply.
+
+`evidence add` cannot declare a root, because it reads nothing.
+For a root that is new to the package there are two ways to declare one:
+
+- `context add` declares it, as in the example below, when the file also belongs in the handoff.
+  The order is `context add`, then `evidence add`.
+  It pins the file, so it changes the revision.
+- For a pointer only, list the root in `roots` in the package file by hand, then run `evidence add`.
+  That edit changes the revision too (`roots` is approved content), so earlier approvals become stale.
+
+With `evidence add` first and the root not yet declared, the command is refused, the file is not written and the message names the missing root.
+A package file that already holds such a reference, for example after a hand edit, is refused with the same message by every command that reads it, `validate` included, until its `roots` list names the root.
+For a root the package already declares, `evidence add` alone works without any context entry and without a `--root` option, because it reads nothing.
+A reference that is malformed in another way (a path that leaves its root, a credential file name, a bad URL) keeps its own message, on both paths.
+
+```bash
+omnitient context add work/my-package reports:handback.md \
+    --root reports=$HOME/reports --mode embed --purpose "The handback"
+omnitient evidence add work/my-package --kind report --ref reports:handback.md \
+    --by "Your Name" --summary "Handback of the implementation"
+```
+
 Record that a revision was accepted as delivered, and withdraw such a record if it was wrong.
 This needs a **manifest v2** package: `omnitient new` creates one, and an existing v1 package stays v1 until you upgrade it explicitly (preview first, then apply with the file hash the preview printed).
 Acceptance is provenance, not verification: it records who accepted which revision, why, and a snapshot of the evidence entries they chose, and it reads no artifact.
@@ -129,11 +160,15 @@ Context files that a package lists are read under O1's separate symlink rules.
 ```bash
 omnitient overview work --root repo=$HOME/src/my-repo
 omnitient overview work --root repo=$HOME/src/my-repo --json
+omnitient overview work --root repo=$HOME/src/my-repo --index
 ```
 
+`--index` writes a smaller JSON document (`omnitient/overview-index` version 1) from the same single assessment: per package its path, status, identity, delivery summary and, per stage, whether it is ready and which kinds of attention it needs, without messages or blocker lists.
+It is meant for collections whose full `--json` document would exceed the output bound; ask `show --json` or `validate --json` for one package's detail, and compare the fields they share before relying on it (see section 12 of [docs/o2-overview-contract.md](docs/o2-overview-contract.md)).
+
 Start implementing one package from a Claude Code session opened in the project.
-The project skill `/omnitient-start PACKAGE [--root NAME=DIR]... [--checkout DIR]` runs `omnitient start preview`, which only reads and shows the package, revision, target checkout, proposed handoff directory, declared inputs and proposed write scope, and waits for you before anything is written or edited.
-After you agree, `omnitient start handoff` checks that what you were shown is unchanged (the package file, mappings, the target directory itself, the directory and the rendered handoff), then writes the same READY handoff as `render`, with a small reader probe, to a new directory outside the target and verifies the stored files.
+The project skill `/omnitient-start PACKAGE --out DIR [--root NAME=DIR]... [--roots-file FILE] [--checkout DIR]` runs `omnitient start preview`, which only reads and shows the package, revision, target checkout, proposed handoff directory, declared inputs and proposed write scope, and waits for you before anything is written or edited.
+After you agree, `omnitient start handoff` checks that what you were shown is unchanged (the package file, mappings, the target directory itself, the directory and the rendered handoff), then writes the READY handoff that `render --stage implementation --format md` would write (the Markdown only, no JSON), with a small reader probe, to a new directory outside the target and verifies the stored files.
 The session then reads the handoff page by page against a printed plan and stops if it cannot establish that it read it all.
 It refuses if anything changed, and a blocked package gets a refusal and no handoff.
 A target that is not the working directory can be previewed but gets no token.
@@ -172,11 +207,11 @@ omnitient review prepare --root repo=$HOME/src/my-repo --repo $HOME/src/my-repo 
 | `new` | Scaffold a draft, unapproved package. |
 | `validate` | Schema validity, then readiness for each handoff stage. |
 | `show` | Compact read-only inspection. |
-| `render` | Generate `handoff-<stage>.md`, `.json` and a metadata sidecar that doubles as the bundle's completion manifest. |
+| `render` | Generate `handoff-<stage>.md`, `.json` and a metadata sidecar that doubles as the bundle's completion manifest; with `--out -`, one document on standard output and no sidecar. |
 | `approve` | Record approval of the present revision for a stage. |
-| `evidence add` | Append a report, PR or commit reference. |
-| `context add` / `context pin` | Add a context file, or accept its changed digest. |
-| `start` | `preview`: read-only summary of starting implementation (package, revision, target checkout, inputs, write scope). `handoff`: after the preview is confirmed unchanged, write the verified READY handoff to a new directory outside the target. |
+| `evidence add` | Append a report, PR or commit reference. A local report reference needs a root the package already declares (it cannot declare one); see "evidence, context or both" in the tour. |
+| `context add` / `context pin` | Add a context file (declaring its root if needed), or accept its changed digest. |
+| `start` | `preview`: read-only summary of starting implementation (package, revision, target checkout, inputs, write scope). `handoff`: after the preview is confirmed unchanged, write the verified READY handoff (Markdown and a reader probe) to a new directory outside the target. |
 | `review` | `prepare`: resolve one local Git comparison once and prepare the handoff for one independent review track (a request file, or one Codex skill instruction), without launching either. |
 | `overview` | Read-only summary of the packages in one explicit directory: declared stage, readiness per handoff stage, advisory next steps. |
 | `closeout` | Record the acceptance of the present revision of a manifest v2 package, with a snapshot of the chosen evidence. |
@@ -204,6 +239,19 @@ The report is built completely before it is written, but a delivery failure can 
   This is structural separation, not protection against a persuasive text.
 - **Recommendations are declarations.** A recommended model, effort or account is not verified availability and not authorization.
 - **Reproducible output.** The handoff contains no timestamps or host paths; host details go only into the `.meta.json` sidecar, which is not meant to be committed.
+- **The sidecar records the write, not the bundle's home.**
+  `handoff-<stage>.meta.json` holds the package file path and the root directories as they were when the bundle was written, plus the generation time.
+  Copying or moving a bundle does not update them, and the digests still verify, so a copied bundle names its old location.
+  Do not edit the sidecar.
+  The handoff files themselves have no host paths.
+  Rendering again gives the same bytes only when the package content (evidence included), the stage and format, the bytes and availability of every listed context file, and the Omnitient renderer are the same; an optional file that is absent under the new roots changes the handoff without failing the render ([section 8.2](docs/o1-contract.md#82-determinism)).
+  How to move a bundle depends on which command wrote it.
+  The sidecar's name does not say, because `render` and `start handoff` both write `handoff-implementation.meta.json` and `render` and `review prepare --track regular` both write `handoff-review.meta.json`; [section 8.4 of the contract](docs/o1-contract.md#84-outputs) tells the three producers apart by their manifest.
+  - An ordinary `render --out` bundle: render from the final package file and roots into the final directory, or, if the bundle was already copied, run the same `render` again from there with `--force`.
+  - A start bundle from `start handoff`: preview again from the final package file, roots and target, naming a new `--out`, confirm it, and start again; `start` has no `--force`, and the old token does not carry over to another directory.
+  - A regular review bundle from `review prepare --track regular --out`: run `review prepare` again from the final package file, roots and repository into a new directory; the old bundle is left as it was.
+  - `render --force` is not a way to move the last two: in the directory of a start or regular review bundle it replaces the sidecar with a render manifest that no longer lists the reader probe or `review-request.md`, and the command still reports success.
+  - What a moved bundle needs: `review dispatch` verifies the bundle and observes the repository it names; `review coordinate` also opens the package file and the roots it names again, so a copy is bound to where it was prepared.
 - **Bounded.** Package files, embedded context and rendered output have fixed size limits; exceeding one is an error, never a silent cut.
 
 ## Documentation

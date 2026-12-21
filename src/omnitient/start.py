@@ -240,12 +240,41 @@ def input_lines(resolved: Sequence[ResolvedContext]) -> list[str]:
     return lines or ["    (none)"]
 
 
+PREVIEW_WRITES_LINE = "  written by this preview: nothing"
+NO_HANDOFF_WRITE_LINE = (
+    "  written by 'omnitient start handoff': nothing can start from this preview, "
+    "see the no usable handoff token lines below"
+)
+OTHER_EFFECTS_LINE = (
+    "  other effects of the session (scratch directories and check byproducts, "
+    "retained evidence, reports and archives): not known to this command and not "
+    "covered by this preview; it cannot authorize, verify or confine them, so the "
+    "owner declares any of them in a separate message before the go-ahead"
+)
+
+
+def handoff_write_line(handoff: Destination | None) -> str:
+    """The one write the later ``start handoff`` makes, or why there is none.
+
+    ``handoff`` is the proposed directory when the handoff could start from this
+    preview, and ``None`` otherwise. The path is escaped here, once.
+    """
+    if handoff is None:
+        return NO_HANDOFF_WRITE_LINE
+    return (
+        "  written by 'omnitient start handoff' after the go-ahead: the new handoff "
+        f"directory {_path(handoff.path)}, outside the target (it creates the "
+        "directory and never writes into one that exists)"
+    )
+
+
 def _scope_lines(
     pkg: WorkPackage,
     report: Readiness,
     resolved: Sequence[ResolvedContext],
     *,
     commit_mode: bool = False,
+    handoff: Destination | None = None,
 ) -> list[str]:
     if not report.ready:
         # A blocked package must not hand over work an agent could act on.
@@ -255,14 +284,16 @@ def _scope_lines(
         *input_lines(resolved),
         "proposed write scope:",
         "  may be written: files under the target checkout, as the package scope needs",
+        PREVIEW_WRITES_LINE,
+        handoff_write_line(handoff),
+        OTHER_EFFECTS_LINE,
         "  package scope:",
         *_items(pkg.scope),
         "  package exclusions (not to be changed):",
         *_items(pkg.exclusions),
         (
             "  not in the scope: the package file with its approvals and evidence, "
-            "anything outside the target checkout, mapped roots that lie outside it "
-            "(read only), "
+            "mapped roots that lie outside the target (read only), "
             + (
                 "any commit but the one local commit listed under the Git operations, "
                 if commit_mode
@@ -734,6 +765,12 @@ def preview_lines(
     )
     inside = package_file.is_relative_to(checkout.path)
     here = checkout.is_working_directory
+    # A write is shown as a prospect only where the handoff could start from here.
+    prospect = (
+        destination
+        if destination is not None and not destination.problem and not withheld
+        else None
+    )
     if destination is None:
         where = "none proposed (--out)"
     else:
@@ -769,7 +806,7 @@ def preview_lines(
         f"package file inside target checkout: {'yes' if inside else 'no'}",
         f"handoff directory: {where}",
         *(git_lines or ()),
-        *_scope_lines(pkg, report, resolved, commit_mode=commit_mode),
+        *_scope_lines(pkg, report, resolved, commit_mode=commit_mode, handoff=prospect),
         *_diagnostics("blockers", report.blockers),
         *_diagnostics("warnings", report.warnings),
     ]

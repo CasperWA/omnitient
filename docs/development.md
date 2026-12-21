@@ -92,6 +92,52 @@ uv venv --python /usr/bin/python3.14 --no-python-downloads --seed /tmp/omnitient
 /tmp/omnitient-py314/bin/python -m pytest
 ```
 
+## Checking a delivered handoff
+
+`omnitient render PACKAGE --stage S --check DIR` tells you whether an ordinary render bundle that was delivered earlier is intact, whether its documents are still what the inputs render now, and whether the package is ready now.
+The three answers are separate on purpose, and the O1 contract ([o1-contract.md](o1-contract.md), section 8.4, "Checking a delivered ordinary bundle") defines each one, its exit code, what a difference can and cannot tell, and the limits of authenticity and concurrency.
+This is the procedure; `test_the_documented_check_procedure_gives_the_documented_verdicts` in `tests/test_cli.py` runs its steps on a synthetic package.
+
+1. Decide the four inputs yourself: the bundle directory, the package (file or directory), the host roots and the stage.
+   Pass the roots as `--root NAME=ABSOLUTE_DIR` or `--roots-file FILE`, a file you own and trust.
+   Nothing is discovered, and nothing is taken from the bundle's sidecar, whose recorded paths are only data.
+2. Run the check, from any directory.
+   It writes nothing and needs no writable directory:
+
+   ```bash
+   omnitient render pkg --stage planning --check bundle --root repo=$PWD/repo
+   ```
+
+3. Read the exit code, then the lines above it.
+   `0`: the documents match (equality is no approval or authority to proceed, and a current BLOCKED document matches too, with its readiness shown).
+   `3`: the bundle verifies and at least one named document differs from a rendering of the inputs now.
+   `1`: the bundle does not verify, is not an ordinary bundle of that stage, or the current inputs cannot be assessed; the diagnostics say which, and nothing was compared.
+   `2`: a usage error.
+4. Do not read a cause into a difference.
+   Evidence added after delivery changes the documents but not the revision; reformatting the package changes the recorded file digest but not the documents; a changed context file changes the documents and the readiness but neither the revision nor the package file.
+   The output gives these facts side by side and leaves the interpretation to you.
+5. After moving a bundle, check it from its final place with the package and roots at their final places.
+   The paths recorded in its sidecar are not opened, so the old places need not exist.
+6. When you are about to act on a verdict, run the check at that moment.
+   It describes the instants at which the files were read, it cannot tell an altered bundle whose manifest was rewritten from a changed input, and it is not a signature.
+
+A bundle written by `start handoff`, a regular review preparation or `--out -` is not an ordinary render bundle; the check refuses it with `check.bundle_unsupported` before opening any of its files.
+The check applies stricter rules than the readers that verify a bundle after writing it (links are not followed, and only the stage's two document names may be listed), which the contract tabulates.
+
+The output for a blocked package whose bundle still matches shows the current readiness beside the match, and the exit code is 0 because the documents match:
+
+```text
+omnitient render --check: stage planning
+bundle integrity: verified (handoff-planning.meta.json; handoff-planning.md, handoff-planning.json; unlisted files are not read)
+document currency: matches the current inputs (handoff-planning.md, handoff-planning.json)
+package revision: recorded <64 hex>; current <64 hex> (same)
+package file sha256: recorded <64 hex>; current <64 hex> (same)
+  recorded values are provenance read from the manifest: not verified and never used to decide currency
+current readiness for planning: BLOCKED (1 blocker(s))
+  blocker[decision.unresolved] D1: ...
+this compares bytes at the moment they were read; it is no approval, acceptance or authority to proceed, and the manifest does not show who wrote the bundle
+```
+
 ## Notices
 
 Two files hold the license text, and both are needed.
@@ -115,7 +161,7 @@ That is specific to this example: a handoff generated from other packages embeds
 | `src/omnitient/context.py` | Host mapping and safe context resolution. |
 | `src/omnitient/readiness.py` | Per-stage readiness rules. |
 | `src/omnitient/ops.py` | Pure transformations: approve, add evidence, edit context. |
-| `src/omnitient/store.py` | Exclusive creation, checked updates, handoff bundle publication and verification. |
+| `src/omnitient/store.py` | Exclusive creation, checked updates, handoff bundle publication and verification, including the read-only reader of a delivered ordinary bundle behind `render --check`. |
 | `src/omnitient/safeio.py` | Bounded regular-file reads and strict JSON parsing. |
 | `src/omnitient/render.py` | Markdown and JSON handoffs, with no I/O. |
 | `src/omnitient/collection.py` | Shallow, read-only discovery of the packages in one directory (O2). |
@@ -148,6 +194,7 @@ Keep validation, context resolution and rendering free of CLI I/O so they stay t
 - A diagnostic code is part of the interface. Add tests when adding or renaming one.
 - The example work package pins digests of repository files.
   After changing a pinned file, run `omnitient context pin` for it and render the handoff again, as described in [examples/README.md](../examples/README.md); a test fails until you do.
+  A pin also changes the example's content digest and file SHA-256, so update its tuple in `REAL_PACKAGES` in `tests/test_v1_compat.py` and run that test alongside `tests/test_example.py`.
 - Every new first-party file needs an SPDX notice for the license and the copyright holders, in a comment where the format allows one and in `REUSE.toml` where it does not.
   Copy the header from a neighbouring file.
   See "Notices" below.

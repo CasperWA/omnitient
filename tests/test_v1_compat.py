@@ -135,8 +135,8 @@ V1_FILE_SHA256 = "bd4c55682739a1fa268bb1e7f80a614ba78609c81348570629cd4408a0906c
 REAL_PACKAGES = [
     (
         "examples/o2-git-pinned-context/work-package.json",
-        "c669932f470a5eeb86ece52903c8be7cd653354a0b16394749db4db4e2dc1489",
-        "9b607cd9abc2cd7552d57f3a8df5129f8eb23876fbd40928c4823e96b7fa3a2c",
+        "08f39603469f761979fcbdcd673a64e549a03e0fe39ea0fe01c02ea3e565cc65",
+        "d203169baf8fcadbe8e5868fdba11c877bcdf40923587d8598c9108348d8da72",
     ),
     (
         "work/o2-overview/work-package.json",

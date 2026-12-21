@@ -101,6 +101,15 @@ Fields: `id`; `kind` (`report`, `pr` or `commit`); `ref`; `summary` (line, optio
 - `commit`: 7–64 lowercase hex characters.
 - `pr`: a well-formed `https://` URL without embedded credentials. Never fetched.
 - `report`: a well-formed `https://` URL without embedded credentials, or `root:relative/path` using a declared root and the path rules of section 6.1. Never fetched or read.
+  When the reference is otherwise valid and only its root is not declared, the diagnostic (`schema.invalid` at `$.evidence[N].ref`, exit status 1) names that root and says to declare it first.
+  It is one check, made wherever a package is loaded, so it is one message for two situations: a reference that `evidence add` is appending (the candidate package is refused and the file is not written), and a reference that a package file already holds, for example after a hand edit (every command that reads the file refuses it with the same diagnostic, `validate` and `show` included, and none writes).
+  The message therefore does not say to "add the evidence" afterwards; it says what is true for each.
+  `evidence add` has no `--root` option and cannot declare a root, because it reads nothing.
+  For a reference being added, `context add` (section 9) declares the root when the report also belongs in the handoff; it also pins the file as context, and so changes the package revision.
+  For recording evidence only, with no file pinned, the root is declared by listing it in `roots` in the package file by hand, which changes the revision too (section 4.2), so earlier approvals become stale.
+  A package file that already holds the reference can be read by no command, `context add` included, until its `roots` list names the root.
+  Other malformed references keep the general message, on both paths.
+  Once the root is declared, evidence alone is enough for a pointer: no context entry is needed, and the revision does not change.
 A URL that cannot be parsed (for example an unclosed `[` in the host or a port that is not a number in range) is a schema error, as is a `git.repository` that is a malformed or credential-bearing URL.
 - `engine.run_id` and `engine.attempt_id`: `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`. Opaque identities. They never mark a run complete and have no effect on readiness.
 
@@ -231,6 +240,17 @@ The Markdown and JSON handoffs contain no timestamps generated at render time, n
 Identical package content and identical context file contents produce byte-identical output, regardless of the host mapping used.
 Timestamps stored inside the package (approvals, evidence) are inputs and appear as such.
 
+"Identical" is a condition on every input, and moving a bundle changes none of them.
+Rendering again from another place gives the same Markdown and JSON bytes when all of these hold, and the sidecar's digests of them then agree:
+
+- the same package content: the file need not be the same file, but everything the handoff states must be the same, which includes the evidence, approvals and delivery records that the revision (section 4.2) does not cover, so evidence recorded between two renders changes the handoff and not the revision;
+- the same stage and the same format;
+- the same bytes for every listed context file that the handoff reads, and the same availability of each: an optional (`required: false`) file that is present at one mapping and absent at the other is a different input (the handoff lists it as `NOT AVAILABLE`), though the package stays valid and the render does not fail;
+- the same renderer: a release that changes the handoff's wording changes its bytes, which is why the committed example is rendered again after such a change.
+
+The host mapping, the package file's path, the directory written to and the time of writing are not inputs.
+They appear only in the sidecar.
+
 ### 8.3 Markdown structure and untrusted content
 
 The document has a fixed sequence of numbered `##` control sections: status, how to read this handoff, objective, scope and acceptance, decisions, dependencies, execution recommendations, evidence, approvals, context, provenance.
@@ -262,6 +282,52 @@ With `--out DIR` (default format `both`) the command publishes one **bundle**:
 
 - `handoff-<stage>.md` and `handoff-<stage>.json` (as selected by `--format`);
 - `handoff-<stage>.meta.json`, the host-resolution sidecar and **completion manifest**: `schema` (`omnitient/handoff-manifest`), `schema_version` (1), generation time, Omnitient version, the resolved host mapping, the package file path and SHA-256, and `outputs`, the SHA-256 of each handoff file it vouches for. It is not part of the semantic handoff.
+
+The sidecar is a record of the write that produced it.
+Its generation time, host mapping and package file path are the ones that were in effect at that moment, and moving or copying the bundle does not change them: a bundle copied from a staging directory still names the staging package file and roots, even though its digests verify.
+The semantic handoff (the Markdown and JSON files) contains no host path and does not depend on where it was rendered.
+Do not edit the sidecar by hand; the outputs it vouches for are verified against it.
+
+**Which places a reader needs again.**
+A copied bundle stays bound to the places it was written from, and the commands that read a bundle back do not all open the same ones.
+`review dispatch` verifies the bundle under the reader rule (the manifest, the SHA-256 of every file it lists, the request) and observes the repository that the request and the manifest name; it does not open the package file or the roots again.
+`review coordinate` also opens the package file and the host roots the sidecar names again, at every freeze, preview and launch ([review-coordinate-contract.md](review-coordinate-contract.md) section 3), and withholds the launch when they cannot be read or are no longer what the bundle was prepared from.
+`render` and `start` read a bundle back only to verify what they just wrote, except that `render --check` reads a delivered ordinary bundle and the package file and roots named on its own command line, and nothing the sidecar names (below, "Checking a delivered ordinary bundle").
+
+**Three producers write a sidecar of this form.**
+Which one wrote a bundle decides how it is moved, and the sidecar's name does not tell them apart: `handoff-review.meta.json` is written by `render --stage review` and by `review prepare --track regular`, and `handoff-implementation.meta.json` by `render --stage implementation` and by `start handoff`.
+Tell them apart by the producer and the intended reader, which the manifest's `outputs` show:
+
+| Bundle | Written by | Intended reader | The manifest lists |
+| --- | --- | --- | --- |
+| Ordinary render bundle | `render --out DIR` | a person, or an implementation or review session, that reads the handoff files | `handoff-<stage>.md` and `handoff-<stage>.json`, as selected by `--format`; for the review stage `handoff-review.md` and `handoff-review.json` |
+| Start bundle | `start handoff --out DIR` ([start-contract.md](start-contract.md) section 1.3) | the implementation session that the owner confirmed the preview for | `handoff-implementation.md` and `handoff-implementation.reader-probe.txt`, and no `handoff-implementation.json` |
+| Regular review prepare bundle | `review prepare --track regular --out DIR` ([review-handoff-contract.md](review-handoff-contract.md)) | one fresh read-only review session, and the review dispatch and coordinate commands that bind a run to it | `review-request.md`, and no `handoff-review.md` or `handoff-review.json` |
+
+Output that is not a bundle needs no moving: `render --out -` and `review prepare --track codex` write no bundle, and a frozen launch and a ledger are the coordinated protocol's own records, which [review-coordinate-contract.md](review-coordinate-contract.md) and [review-dispatch-contract.md](review-dispatch-contract.md) define.
+
+**Moving an ordinary render bundle.**
+To place it in its final location, render from the final package file and the final roots (`--root` or `--roots-file`) into the final directory.
+If it was already copied, run the same `render` again from the final package file and roots with `--force`: under the assumptions of section 8.2 the Markdown and JSON files and their digests come out identical, and the sidecar records the new package file path, the new host mapping and a new generation time.
+If an assumption does not hold, for example an optional context file is absent under the final roots, the command succeeds and the files and their digests are the new render's, so compare the sidecar's `outputs` when identity matters.
+
+**Moving a start bundle.**
+`start handoff` has no `--force` and never writes into an existing directory, and its preview token binds the proposed directory, the package file and the roots, so an old token is no go-ahead for another location (`start.changed`).
+To place it in its final location, preview again from the final package file, roots and target, naming a new `--out`, let the owner confirm that preview, and run `start handoff` with its token.
+The Markdown handoff is then, under the assumptions of section 8.2, byte for byte the old one, and the old bundle is not touched.
+`render --force` does not apply: it would replace the sidecar with a render manifest that lists the Markdown and JSON handoff files and not the reader probe, so the directory would no longer be a start bundle while the command reports success.
+The reading plan is printed once by `start handoff` and is not in the bundle, so a copy does not carry it.
+
+**Moving a regular review prepare bundle.**
+`render --force` does not apply to it, and `review prepare` has no `--force`.
+Running `render --stage review --force` in its directory replaces the sidecar with a render manifest that lists the handoff files and not `review-request.md`, so the directory is no longer a review bundle and the review commands refuse it, while the command itself reports success.
+`review prepare` never writes into an existing directory (`review.out_exists`).
+To place the review in its final location, run `review prepare --track regular` again from the final package file, the final roots and the final repository, into a new directory.
+Leave the old bundle where it is: it is not touched, and it still verifies, but it stays bound to the package file, roots and repository it was prepared from, and its launch instruction names its own request file.
+Use the new bundle and its launch instruction; remove the old one yourself when it is no longer wanted.
+A new bundle names the comparison as the repository resolves it now, so check its package revision and Git ids before using it in place of the old one.
+
+That `render --force` is accepted in a directory that another producer wrote is a property of the command today, not a supported way to move those bundles; whether `render` should refuse it is a separate decision, and until it is made the guidance above is the only safeguard.
 
 `--out -` with `--format md` or `--format json` writes that one document to standard output and no sidecar.
 The package file is never modified by `render`.
@@ -298,7 +364,8 @@ The guarantee is about which bytes were verified, not about deep immutability: t
 
 **Interrupted or mixed bundles.** An interrupted write leaves data files and no manifest, or a manifest that fails to parse or verify.
 Treat any bundle that fails the reader rule as incomplete: do not use it.
-Recover by running the same `render` command again with `--force` (this works whether the manifest is missing, stale or mismatched); alternatively delete the bundle's files by hand.
+For an ordinary render bundle, recover by running the same `render` command again with `--force` (this works whether the manifest is missing, stale or mismatched); alternatively delete the bundle's files by hand.
+For a regular review prepare bundle, prepare again into a new directory.
 A no-clobber run that finds data files without a manifest says that an earlier write was probably interrupted.
 Concurrent `--force` runs for the same bundle are not serialised.
 Either or both of them can fail with `output.conflict`, and the files they leave can be a mixture of both writers' data with no manifest that verifies it.
@@ -306,6 +373,116 @@ A run that succeeded can have its bundle replaced or broken by the other run aft
 In every case, a reader that uses the bytes `read_bundle` returns gets one writer's complete set of files or a refusal, never a mixture.
 Re-run the command to recover.
 There is no lock file, journal or rollback.
+
+**Checking a delivered ordinary bundle.**
+`omnitient render PACKAGE --stage S --check DIR` answers three questions about a bundle that was delivered earlier, and keeps the answers apart.
+It reads and compares only: it writes no file, lock or temporary file and starts no process.
+
+| Question | Answer | Where it comes from |
+| --- | --- | --- |
+| Integrity: does the bundle verify under its own manifest? | `verified`, or a refusal (exit 1) | The reader rule above, applied to `handoff-<S>.meta.json` and the files it lists |
+| Currency: are the listed documents, byte for byte, a rendering of the inputs named on this command line? | `matches` (exit 0), or `differs` and the name of each document that differs (exit 3) | One rendering of the package and roots given now |
+| Readiness: is the package ready for S now? | `READY`, or `BLOCKED` with the blockers and warnings | The readiness `render` evaluates (section 5) |
+
+Equality of the documents is no authority to proceed.
+It is not an approval, an acceptance or a statement that the package is ready: a current BLOCKED document that equals its bundle is reported as a match, exit 0, with the current readiness `BLOCKED` beside it.
+It says only that the listed documents equal a rendering of the inputs that were read, at the moment they were read.
+
+*Inputs.*
+Only the three the command line names are used: the package (`PACKAGE`), the host mapping (`--root`, `--roots-file`) and the bundle directory (`DIR`).
+There is no automatic root discovery, and nothing is taken from the manifest.
+The manifest's `package_file`, `host_roots`, `status`, `generated_at` and version are recorded provenance: they are never opened, mapped or used to find an input.
+Two of its values are printed, each beside the current value and labelled `recorded`, and only when it is exactly 64 lowercase hexadecimal characters (otherwise the line says `recorded not available`): the revision (`content_digest`) and the package file's SHA-256 (`package_file_sha256`).
+The output says `same` or `different`; neither decides currency, because the revision does not cover evidence, approvals or `stage` and the file digest changes with formatting (below).
+
+*Scope.*
+Only an ordinary render bundle (the first row of the table in this section) is checked.
+The names are derived from `S`: the manifest is `handoff-<S>.meta.json` and it may list `handoff-<S>.md`, `handoff-<S>.json` or both, and nothing else.
+A manifest that lists any other name, such as the reader probe of a start bundle, the `review-request.md` of a regular review prepare bundle, a path or a name with control characters, is refused with `check.bundle_unsupported` (exit 1) before any listed file is opened, and the names it quotes are escaped and bounded.
+Files in the directory that the manifest does not list are not read, and the directory is never listed.
+Only the formats the manifest lists are rendered and compared.
+
+*One descriptor, no links.*
+`DIR` is opened once, as a directory and without following a link at its last component.
+The manifest and every listed file are opened relative to that descriptor, again without following a link, and are read once, within the bounds of section 7.
+A bundle whose manifest or listed files are links therefore does not verify, and neither does a FIFO, a device, a directory, an oversized or an unreadable file.
+Each failure is a bounded diagnostic with no traceback, and quoted text has its control characters escaped.
+The bytes that were hashed are the bytes that are compared.
+The check does not parse the delivered JSON or infer anything from the Markdown to decide currency.
+
+*Order.*
+Integrity comes first.
+If the bundle does not verify, nothing else is read, not even the package or the roots, and the command exits 1 with `check.bundle_incomplete` and the reader's problems.
+Then the package is loaded once, the roots are mapped once, the context is resolved once, and one handoff is built for `S`, blocked or not.
+Each listed format is rendered from that handoff and compared with the verified bytes.
+If the current inputs cannot be assessed (an invalid package, an unreadable package file, invalid roots, a document over the output bound), the command exits 1 with the underlying diagnostic and `check.unassessable`; an input that cannot be assessed is never reported as a difference.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | The bundle verifies and the listed documents match the current inputs, whatever the current readiness |
+| 3 | The bundle verifies and at least one listed document differs; every differing document is named |
+| 1 | The bundle does not verify (`check.bundle_incomplete`), is not an ordinary bundle of this stage (`check.bundle_unsupported`), or the current inputs cannot be assessed (`check.unassessable` after the underlying diagnostic) |
+| 2 | Usage: both `--out` and `--check`, neither of them, or `--check` with `--format`, `--allow-blocked` or `--force` (even when `--format` repeats its default) |
+
+The output gives facts and no cause.
+It does not say why a document differs, because the same difference can come from more than one change.
+
+*What a difference can and cannot tell.*
+The three examples are the ones the tests exercise.
+
+- Evidence recorded after delivery changes the Evidence section and the JSON `evidence` key.
+  The revision is the same (section 4.2) and the package file's digest is different, so the bundle is intact and not current.
+- A package file that was only reformatted renders the same documents.
+  The recorded file digest differs and the documents match, so a differing file digest alone is no sign of a difference.
+- A changed, missing or newly unmapped context file changes the documents and the readiness while the revision and the package file stay the same.
+  The recorded revision and file digest being equal is no sign of a match either.
+- A change to covered content gives a different revision.
+  A release that changes the handoff's wording makes every earlier bundle differ, which is why the output does not guess.
+
+*Historical evidence.*
+A bundle is a record of the inputs of its time.
+Checking it later against the inputs of now is the question this mode answers, and `differs` is the expected answer once evidence, approvals, delivery records or context have moved on.
+Keep the old bundle if it is the evidence of what was delivered; render a new bundle into a new directory, or with `--force` into the same one (above), if the current handoff is wanted.
+
+*Relocation.*
+A bundle that was copied or moved is checked with the package and roots at the places they are now.
+The recorded paths in its manifest are not opened, so the old places need not exist:
+
+```bash
+# delivered earlier, from the staging package and roots
+omnitient render staging/pkg --stage planning --out staging/bundle --root repo=$PWD/staging/repo
+# the bundle, the package and the roots were then copied to their final places
+cp -r staging/bundle final/bundle
+omnitient render final/pkg --stage planning --check final/bundle --root repo=$PWD/final/repo
+```
+
+The check exits 0 when the package has the same content and the roots hold the same files (section 8.2).
+It does not rewrite the manifest, which keeps naming the places it was written from.
+
+*Authenticity.*
+A manifest that verifies is not an authentic one.
+Anyone who can write the directory can alter a document and write a manifest that vouches for it, and the check then reports integrity `verified`.
+It still reports the altered format as differing from a rendering of the current inputs, but it cannot tell an alteration from a release that changed the wording or from a change of inputs.
+Nothing in the manifest identifies who wrote it, and the check adds no signature.
+
+*Concurrency.*
+The bundle is read first and the inputs second, each file once, and the verdict describes those instants.
+A write between the two reads is seen as an ordinary later change.
+There is no lock and no snapshot of the inputs, a process of the same user that swaps files between a check and an open is not defended against (section 10), and a result says nothing about what is on disk afterwards.
+The components of `DIR` before the last are resolved by the system as for any path.
+
+*Readers that differ.*
+The commands that read a bundle back do not all apply the same rule to links and names:
+
+| Reader | Directory | Links at the manifest and listed files | Names the manifest may list |
+| --- | --- | --- | --- |
+| `omnitient.store.read_bundle` (and `check_bundle`, which wraps it), used by `render` and `start handoff` to read back what they wrote and by `review dispatch` | A path | Followed | Any plain file name, 1 to 8 files |
+| `omnitient.store.read_bundle_in`, used by `review prepare` to read back what it wrote | A held descriptor | Refused | Any plain file name, 1 to 8 files |
+| `omnitient.store.read_ordinary_bundle`, used by `render --check` | A path, opened once and held | Refused, also at the directory | `handoff-<S>.md` and `handoff-<S>.json` only |
+
+`render --check` is the strictest of the three: it refuses a link that `read_bundle` follows and a listed name that both other readers accept.
+Omnitient never writes a link into a bundle.
+The change added `read_ordinary_bundle` and an opt-in name constraint on `read_bundle_in`; what the other readers accept is unchanged.
 
 ### 8.5 JSON handoff
 
@@ -321,7 +498,7 @@ Console script: `omnitient` (also `python -m omnitient`).
 | `new PATH --project P --initiative I --work-package W --title T` | Scaffold a draft package at `PATH` (a `.json` file path). Refuses if it exists. No approvals, no decisions. | creates `PATH` |
 | `validate PACKAGE [--stage S] [--root ...]` | Schema diagnostics, then readiness for every stage; with `--stage`, the exit code follows that stage. | no |
 | `show PACKAGE [--root ...] [--json]` | Compact inspection: identity, digest, counts, decisions, context status, approvals (current or stale), evidence, readiness. | no |
-| `render PACKAGE --stage S [--out DIR\|-] [--format md\|json\|both] [--allow-blocked] [--force] [--root ...]` | Section 8. | writes outputs only |
+| `render PACKAGE --stage S (--out DIR\|- \| --check DIR) [--format md\|json\|both] [--allow-blocked] [--force] [--root ...]` | Section 8. Exactly one of `--out` and `--check`; `--check` takes none of `--format`, `--allow-blocked` and `--force` (section 8.4, "Checking a delivered ordinary bundle"). | `--out`: writes outputs only; `--check`: nothing |
 | `approve PACKAGE --stage S --by NAME [--note T] [--root ...]` | Section 4.3. | appends an approval |
 | `evidence add PACKAGE --kind K --ref R --by NAME [--summary T] [--run-id ID] [--attempt-id ID]` | Append an evidence reference. | appends evidence |
 | `context add PACKAGE ROOT:PATH --root ROOT=DIR [--id ID] [--optional] [--mode M] [--purpose T] [--git-revision REV]` | Compute the digest of an existing file under the rules of its mode (a binary or oversized file cannot be added as `embed`) and add the reference, declaring the root if needed. | adds context |
@@ -329,8 +506,9 @@ Console script: `omnitient` (also `python -m omnitient`).
 | `schema` | Print the packaged JSON Schema. | no |
 
 Exit codes: `0` success (and READY where readiness is evaluated); `1` refused or invalid input (schema errors, unsafe paths, limits, existing output, store and output conflicts); `2` command-line usage error; `3` valid input but not ready.
+For `render --check` they mean what its table in section 8.4 says: `0` the documents match, `3` they differ, `1` the bundle does not verify, is not an ordinary bundle or the current inputs cannot be assessed.
 
-Read commands (`validate`, `show`, `schema`, and `render` with `--out -`) never write any file.
+Read commands (`validate`, `show`, `schema`, and `render` with `--out -` or `--check`) never write any file.
 
 ## 10. Persistence
 
@@ -391,6 +569,16 @@ Every item is an offline pytest test; none reads production state, credentials o
 | A handoff bundle is complete only when its manifest verifies; replacement and races never leave a blessed mixture, and a reader uses the bytes it verified | `test_store.py` (publication order, losing races, interrupted replacement, reader rule, `test_a_replacement_while_reading_fails_instead_of_mixing`, `test_read_bundle_returns_the_bytes_it_verified`), `test_cli.py::test_render_publishes_a_bundle_whose_manifest_verifies`, `test_cli.py::test_forced_render_replaces_a_bundle_and_keeps_unrelated_files`, `test_cli.py::test_render_reports_an_interrupted_bundle_and_force_completes_it`, `test_cli.py::test_concurrent_forced_renders_can_both_fail_and_never_verify_a_mixture`, `test_cli.py::test_a_forced_render_whose_bundle_was_replaced_does_not_claim_it` |
 | Replacing a file keeps its permission bits, never special bits; a lock is released only by the update that took it | `test_store.py::test_update_keeps_the_package_file_mode`, `test_store.py::test_replacement_never_copies_special_mode_bits`, `test_store.py::test_forced_bundle_keeps_the_modes_of_the_files_it_replaces`, `test_store.py::test_new_files_follow_the_umask`, `test_store.py::test_a_failed_mode_change_leaves_the_package_and_no_stray_files`, `test_store.py::test_lock_release_removes_only_the_lock_this_update_took` |
 | Context Markdown and package text cannot impersonate or hide control sections under CommonMark (parsed with `markdown-it-py`) | `test_render.py::test_context_cannot_forge_control_sections`, `test_render.py::test_package_text_cannot_forge_control_sections`, `test_render.py::test_unclosed_html_comment_in_a_list_entry_does_not_hide_later_sections`, `test_render.py::test_code_span_round_trips_through_a_commonmark_parser`, `test_render.py::test_fenced_text_round_trips_and_leaves_the_document_intact`, `test_render.py::test_fence_is_longer_than_any_backtick_run` |
+| An evidence reference whose only fault is an undeclared root names the root; one message fits a reference `evidence add` is appending and one a package file already holds, which no reading command accepts or rewrites | `test_cli.py::test_evidence_for_an_undeclared_root_names_the_root_and_how_to_declare_it`, `::test_a_held_reference_to_an_undeclared_root_is_refused_by_every_command`, `::test_the_guidance_fits_a_new_entry_and_a_file_that_already_holds_one`, `::test_a_held_reference_is_valid_once_the_root_is_listed` |
+| Other malformed references keep their messages on both paths; evidence leaves the revision unchanged and declaring the root changes it | `test_cli.py::test_evidence_add_keeps_its_existing_validation_for_malformed_references`, `::test_a_held_malformed_reference_keeps_its_general_message_when_loaded`, `::test_a_bad_path_under_a_listed_root_is_not_blamed_on_the_root`, `::test_a_valid_https_report_still_works_offline`, `::test_declaring_the_root_with_context_changes_the_revision_but_evidence_does_not`, `::test_evidence_alone_works_for_a_declared_root_without_a_context_entry` |
+| A copied bundle keeps its render-time paths; rendering again from the final package and roots with `--force` keeps the handoff files and their digests and updates the sidecar, and changes them only when an input of section 8.2 differs | `test_cli.py::test_a_copied_bundle_keeps_its_render_time_paths_until_rendered_again`, `test_cli.py::test_rendering_again_is_byte_identical_only_for_the_same_inputs` |
+| A start bundle lists the handoff and the probe, holds the Markdown that `render` writes, and moves by previewing again into a new directory, leaving the old bundle as it was | `test_start.py::TestMovingABundle` |
+| A copied regular review bundle verifies and still names its old package file, roots and repository; the dispatch commands need only the bundle and the repository, the coordinated commands also open the package file and roots again; preparing again from the final places leaves the old bundle as it was | `test_coordinate.py::TestMovingARegularBundle` |
+| `render --check` keeps integrity, currency and readiness apart: a current bundle matches for every stage and format, and evidence, formatting, covered and context changes give the documented verdicts and exits | `test_cli.py::test_check_of_a_current_bundle_matches_for_every_stage_and_format`, `::test_check_reports_evidence_only_drift_and_keeps_the_axes_apart`, `::test_check_ignores_how_the_package_file_is_formatted`, `::test_check_reports_a_changed_revision_after_a_covered_change`, `::test_check_reports_context_drift_with_the_current_readiness`, `::test_check_with_no_root_mapped_is_a_difference_not_a_refusal`, `::test_check_diagnostics_are_bounded` |
+| `render --check`: relocation and a current BLOCKED document give the documented verdicts and exits, and a rehashed alteration is named as a difference of its one format | `test_cli.py::test_check_follows_the_bundle_and_inputs_to_a_new_place_not_the_recorded_paths`, `::test_check_reports_a_blocked_current_document_as_a_match_and_then_a_change`, `::test_check_names_the_one_format_of_a_rehashed_alteration`, `::test_the_documented_check_procedure_gives_the_documented_verdicts` |
+| `render --check` refuses, before comparing, a bundle that does not verify, and, before opening any output, a manifest that names more than the stage's ordinary outputs | `test_cli.py::test_a_bundle_that_does_not_verify_is_refused_before_anything_is_compared`, `::test_an_unreadable_output_is_refused_as_an_integrity_failure`, `::test_a_manifest_naming_more_than_the_ordinary_outputs_is_refused_unopened`, `::test_a_start_bundle_and_a_review_request_bundle_are_not_ordinary_bundles`, `test_store.py::test_names_beyond_the_ordinary_set_are_refused_before_any_output_is_opened`, `::test_a_long_list_of_foreign_names_is_summarised_and_bounded` |
+| `render --check` ignores unlisted files, follows no link and no recorded path, and never blocks on a special file | `test_cli.py::test_unlisted_siblings_are_ignored_and_never_opened`, `::test_links_in_a_bundle_are_not_followed`, `::test_recorded_provenance_is_printed_only_as_a_digest_and_never_followed`, `::test_special_files_are_refused_without_blocking`, `test_store.py::test_links_are_never_followed_by_the_ordinary_reader`, `::test_special_files_are_refused_without_blocking`, `::test_the_descriptor_reader_keeps_its_default_rule` |
+| `render --check` reads each input once, writes nothing, never reports an input it cannot assess as a difference, refuses the options that belong to writing, and leaves ordinary rendering as it was | `test_cli.py::test_check_reads_each_input_once_for_both_formats`, `::test_check_is_stable_and_writes_nothing`, `::test_inputs_that_cannot_be_assessed_are_not_reported_as_a_difference`, `::test_a_stage_without_a_bundle_names_the_manifest_it_looked_for`, `::test_check_refuses_options_that_belong_to_writing`, `::test_exactly_one_of_check_and_out_is_required`, `::test_the_ordinary_render_options_and_defaults_are_unchanged` |
 | The installed console script and packaged data work outside the source cwd | `test_packaging.py` (marker `packaging`) |
 | No production state, credentials or external services are contacted | An autouse fixture in `conftest.py` makes any socket connection fail the test; tests use temporary directories and a temporary `HOME`; `test_packaging.py` builds with `--no-build-isolation --no-index`; `test_cli.py::test_cli_touches_nothing_but_its_targets` |
 | Read commands do not mutate packages | `test_cli.py::test_read_commands_do_not_mutate` (runs against a read-only directory) |

@@ -44,5 +44,7 @@ omnitient render examples/o2-git-pinned-context --stage planning --out examples/
 rm examples/o2-git-pinned-context/handoffs/*.meta.json
 ```
 
+A pin changes the package's content digest and file SHA-256: update the package's tuple in `REAL_PACKAGES` in `tests/test_v1_compat.py`, then run `python -m pytest tests/test_v1_compat.py tests/test_example.py`.
+
 Pinning does not touch the supplied `git` revisions; update those by hand if you want them to name a newer commit.
 `omnitient render` exits with status 3 for this package because it is blocked; that is expected.
