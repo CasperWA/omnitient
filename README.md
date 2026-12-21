@@ -132,7 +132,7 @@ omnitient overview work --root repo=$HOME/src/my-repo --json
 ```
 
 Start implementing one package from a Claude Code session opened in the project.
-The project skill `/omnitient-start PACKAGE [--root NAME=DIR]... [--checkout DIR]` runs `omnitient start preview`, which only reads and shows the package, revision, target checkout, proposed handoff directory, declared inputs and proposed write scope, and waits for you before anything is written or edited.
+The project skill `/omnitient-start PACKAGE --out DIR [--root NAME=DIR]... [--roots-file FILE] [--checkout DIR]` runs `omnitient start preview`, which only reads and shows the package, revision, target checkout, proposed handoff directory, declared inputs and proposed write scope, and waits for you before anything is written or edited.
 After you agree, `omnitient start handoff` checks that what you were shown is unchanged (the package file, mappings, the target directory itself, the directory and the rendered handoff), then writes the same READY handoff as `render`, with a small reader probe, to a new directory outside the target and verifies the stored files.
 The session then reads the handoff page by page against a printed plan and stops if it cannot establish that it read it all.
 It refuses if anything changed, and a blocked package gets a refusal and no handoff.

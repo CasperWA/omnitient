@@ -7,8 +7,11 @@
 
 What these tests demonstrate, and what they do not:
 
-* Every ``omnitient`` call below is the real command line entry point, run against
-  a real Git repository created in a temporary directory.
+* Every ``omnitient`` call below goes through ``omnitient.cli.main`` in the test
+  process, or through ``python -m omnitient`` in a child process with this checkout's
+  ``src`` first on ``PYTHONPATH`` (the explicit route and the linked work tree
+  classes), against a real Git repository created in a temporary directory.
+  The installed ``omnitient`` console script and a live slash invocation are not run.
 * The "session" steps (branch creation, staging, hooks, the commit) are performed
   by the test through the same Git operations the preview lists, with a hook
   fixture that rewrites a file. That shows the operation set can be carried
@@ -20,11 +23,14 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -43,6 +49,16 @@ Write = Callable[..., Path]
 BRANCH = "feature/demo"
 TOKEN = re.compile(r"^preview token: (\S+)$", re.MULTILINE)
 FULL = re.compile(r"[0-9a-f]{40}")
+# The preview's write scope: what the later handoff writes, said apart from the Git
+# writes that the numbered operations list.
+HANDOFF_WRITE = (
+    "  written by 'omnitient start handoff' after the go-ahead: the new handoff "
+    "directory "
+)
+HANDOFF_WRITE_TAIL = (
+    ", outside the target (it creates the directory and never writes into one "
+    "that exists)"
+)
 
 
 @pytest.fixture
@@ -249,6 +265,41 @@ class TestStartablePreview:
         )
         assert not out.exists()
 
+    def test_the_commit_preview_shows_the_same_handoff_write(
+        self, commit: Commit, out: Path
+    ) -> None:
+        code, stdout, err = commit.preview()
+        assert code == 0, err
+        lines = stdout.splitlines()
+        assert start.PREVIEW_WRITES_LINE in lines
+        assert f"{HANDOFF_WRITE}{out}{HANDOFF_WRITE_TAIL}" in lines
+        assert start.OTHER_EFFECTS_LINE in lines
+        # The Git writes keep their own numbered operations and exclusions.
+        not_in_scope = next(
+            line for line in lines if line.startswith("  not in the scope:")
+        )
+        assert (
+            "any commit but the one local commit listed under the Git operations, "
+            "pushes and publication" in not_in_scope
+        )
+        assert "anything outside the target checkout" not in stdout
+        assert any(line.startswith("not authorized:") for line in lines)
+        assert not out.exists()
+
+    def test_the_wording_of_the_scope_is_not_part_of_the_commit_token(
+        self, commit: Commit, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        token = commit.token()
+        monkeypatch.setattr(
+            start, "_scope_lines", lambda *_a, **_k: ["proposed write scope: other"]
+        )
+        code, stdout, _ = commit.preview()
+        assert code == 0
+        assert "proposed write scope: other" in stdout
+        assert commit.token() == token
+        assert commit.recheck(token)[0] == 0
+        assert commit.handoff(token)[0] == 0
+
     def test_the_package_revision_and_the_git_base_are_different_lines(
         self, commit: Commit
     ) -> None:
@@ -356,6 +407,20 @@ class TestWithheld:
         assert any(
             line.startswith("git commit mode: WITHHELD") for line in stdout.splitlines()
         )
+
+    def test_a_withheld_commit_preview_names_no_directory_as_a_write(
+        self, commit: Commit, target: Path, out: Path
+    ) -> None:
+        (target / "note.txt").write_text("x\n", encoding="utf-8")
+        code, stdout, _ = commit.preview()
+        assert code == 0
+        assert self.reasons(stdout)
+        lines = stdout.splitlines()
+        assert start.PREVIEW_WRITES_LINE in lines
+        assert start.NO_HANDOFF_WRITE_LINE in lines
+        assert start.OTHER_EFFECTS_LINE in lines
+        assert not [line for line in lines if line.startswith(HANDOFF_WRITE)]
+        assert not out.exists()
 
     def test_a_dirty_checkout_names_the_paths_without_forging_lines(
         self, commit: Commit, target: Path
@@ -490,6 +555,9 @@ class TestWithheld:
         assert "observed HEAD: " in stdout
         assert not TOKEN.search(stdout)
         assert "withheld while the package is blocked" in stdout
+        # The blocked scope withholds every write line, the handoff's among them.
+        assert "written by" not in stdout
+        assert "other effects of the session" not in stdout
 
 
 class TestDriftAfterConsent:
@@ -1017,6 +1085,13 @@ class TestCommitModeSkill:
             "the changed paths (`git diff --name-status`",
             "the final index and work tree status with untracked files included",
             "each as a full value and not an abbreviation",
+            "Report the target's Git directory and common Git directory too",
+            "`git rev-parse --absolute-git-dir`",
+            "`git rev-parse --path-format=absolute --git-common-dir`",
+            (
+                "a linked work tree that shares the new branch, commit and objects with the "
+                "other work trees of its repository"
+            ),
         ):
             assert required in report, required
         for required in (
@@ -1041,6 +1116,10 @@ class TestCommitModeSkill:
             "the commit count",
             "the changed paths",
             "the final index and work tree status with untracked files included",
+            (
+                "the target's Git directory and common Git directory with whether they "
+                "differ"
+            ),
             "exact command, outcome and runner",
             "a result the session quotes is marked as quoted and kept apart from one it ran",
         ):
@@ -1089,3 +1168,562 @@ class TestCommitModeSkill:
             in printed[2]
         )
         assert "(no --no-verify, no --amend, no second commit)" in printed[3]
+
+
+def env_chdir_works() -> bool:
+    """Whether the local ``env`` can set one command's working directory."""
+    env = shutil.which("env")
+    if env is None:
+        return False
+    done = subprocess.run(
+        [env, "--chdir=/", sys.executable, "-c", "pass"],
+        capture_output=True,
+        check=False,
+        timeout=60,
+    )
+    return done.returncode == 0
+
+
+def shell_run(words: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    """Run quoted words through a shell the way the session's Bash tool does.
+
+    The source under test comes first on the path of the child process.
+    """
+    environment = dict(os.environ)
+    environment["PYTHONPATH"] = str(ROOT / "src")
+    environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    return subprocess.run(
+        ["/bin/bash", "-c", shlex.join(words)],
+        cwd=cwd,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+
+def in_target(target: Path, *words: object) -> list[str]:
+    """One command that runs with ``target`` as its own working directory."""
+    return ["env", f"--chdir={target}", *map(str, words)]
+
+
+def omnitient_in(target: Path | None, *args: object) -> list[str]:
+    words = [sys.executable, "-m", "omnitient", *map(str, args)]
+    return in_target(target, *words) if target is not None else words
+
+
+def launcher_state(root: Path) -> dict[str, Any]:
+    """The Git state and every working file of a checkout, without touching it."""
+    files = {
+        str(path.relative_to(root)): (path.read_bytes(), path.lstat().st_mtime_ns)
+        for path in sorted(root.rglob("*"))
+        if path.is_file() and ".git" not in path.relative_to(root).parts
+    }
+    return {"git": git_snapshot(root), "files": files}
+
+
+class ExplicitRouteCommands:
+    """The skill's three commands in the explicit form, started from a launcher.
+
+    Each is one ``env --chdir=TARGET`` command through a shell with every word
+    quoted, run as ``python -m omnitient`` on the source under test.
+    It is neither the installed ``omnitient`` console script nor a live session.
+    """
+
+    @pytest.fixture(autouse=True)
+    def read_only_git_leaves_no_trace(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("GIT_OPTIONAL_LOCKS", "0")
+
+    def preview(
+        self, c: Commit, launcher: Path, target: Path | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        target = target or c.target
+        return shell_run(
+            omnitient_in(
+                target, "start", "preview", f"--checkout={target}", "--root",
+                f"repo={c.repo}", "--out", c.out, *c._mode(), "--", c.pkg_file,
+            ),
+            launcher,
+        )  # fmt: skip
+
+    def token(self, c: Commit, launcher: Path) -> str:
+        done = self.preview(c, launcher)
+        assert done.returncode == 0, done.stderr
+        match = TOKEN.search(done.stdout)
+        assert match, done.stdout
+        return match.group(1)
+
+    def handoff(
+        self, c: Commit, launcher: Path, token: str, target: Path | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        target = target or c.target
+        return shell_run(
+            omnitient_in(
+                target, "start", "handoff", f"--checkout={target}", "--root",
+                f"repo={c.repo}", "--expect-preview", token, "--out", c.out,
+                *c._mode(), "--", c.pkg_file,
+            ),
+            launcher,
+        )  # fmt: skip
+
+    def recheck(
+        self,
+        c: Commit,
+        launcher: Path,
+        token: str,
+        target: Path | None = None,
+        *,
+        form: bool = True,
+    ) -> subprocess.CompletedProcess[str]:
+        target = target or c.target
+        return shell_run(
+            omnitient_in(
+                target if form else None, "start", "git-check",
+                f"--checkout={target}", "--expect-preview", token,
+                f"--base={c.base}", f"--branch={c.branch}",
+            ),
+            launcher,
+        )  # fmt: skip
+
+    def test_the_pytest_process_imports_the_source_under_test(self) -> None:
+        assert Path(start.__file__).resolve() == ROOT / "src" / "omnitient" / "start.py"
+
+    def test_the_child_processes_import_the_source_under_test(
+        self, launcher: Path
+    ) -> None:
+        for chdir in (None, launcher):
+            words = [
+                sys.executable,
+                "-c",
+                "import omnitient; print(omnitient.__file__)",
+            ]
+            done = shell_run(in_target(chdir, *words) if chdir else words, launcher)
+            assert done.returncode == 0, done.stderr
+            assert done.stdout.strip() == str(
+                ROOT / "src" / "omnitient" / "__init__.py"
+            )
+
+
+@pytest.mark.skipif(not env_chdir_works(), reason="env has no usable --chdir")
+class TestExplicitCheckoutRoute(ExplicitRouteCommands):
+    """Commit mode on the skill's explicit route (docs/start-contract.md 2.1).
+
+    The session was opened in a launcher, a different and dirty Git checkout on its
+    own branch, in a repository of its own that the target does not share.
+    ``TestLinkedWorktreeRoute`` covers a launcher that shares the target's repository.
+    Every command is one ``env --chdir=TARGET`` command started from there, and the
+    Git writes are the ones the preview authorizes, run in the same form by the test
+    in the place of a session.
+    That shows whose Git state is observed, compared and changed; it does not show
+    that a live session writes the form.
+    """
+
+    @pytest.fixture
+    def launcher(self, tmp_path: Path) -> Path:
+        root = tmp_path / "launcher"
+        root.mkdir()
+        git(root, "init", "-q", "-b", "launcher-main")
+        (root / "src").mkdir()
+        (root / "src" / "app.py").write_text("print('launcher')\n", encoding="utf-8")
+        git(root, "add", "--", "src/app.py")
+        git(root, "commit", "-q", "-m", "launcher first")
+        (root / "src" / "app.py").write_text("print('edited')\n", encoding="utf-8")
+        (root / "notes.txt").write_text("untracked\n", encoding="utf-8")
+        return root
+
+    def test_the_preview_observes_the_target_and_never_the_launcher(
+        self, commit: Commit, launcher: Path, target: Path
+    ) -> None:
+        head = out_of(target, "rev-parse", "HEAD")
+        launcher_head = out_of(launcher, "rev-parse", "HEAD")
+        before = launcher_state(launcher)
+        done = self.preview(commit, launcher)
+        assert done.returncode == 0, done.stderr
+        lines = done.stdout.splitlines()
+        assert f"git work tree: {target.resolve()}" in lines
+        assert "target checkout is the working directory of this command: yes" in lines
+        assert "observed branch: main" in lines
+        assert f"observed HEAD: {head}" in lines
+        # The launcher has an unstaged edit and an untracked file; the target has none.
+        assert "unstaged changes: none" in lines
+        assert "untracked files: none" in lines
+        assert any(line.startswith("git commit mode: STARTABLE") for line in lines)
+        # From a launcher the same write scope is shown as from the target itself.
+        assert start.PREVIEW_WRITES_LINE in lines
+        assert f"{HANDOFF_WRITE}{commit.out}{HANDOFF_WRITE_TAIL}" in lines
+        assert start.OTHER_EFFECTS_LINE in lines
+        match = TOKEN.search(done.stdout)
+        assert match
+        assert match.group(1).startswith(f"{COMMIT_TAG}.")
+        for text in (launcher_head, "launcher-main", str(launcher), "notes.txt"):
+            assert text not in done.stdout
+        assert not commit.out.exists()
+        assert launcher_state(launcher) == before
+
+    def test_with_the_launcher_as_the_target_the_form_gives_the_default_token(
+        self, commit: Commit, target: Path
+    ) -> None:
+        """``--checkout`` naming the session's own directory changes no fact."""
+        default = shell_run(
+            omnitient_in(
+                None, "start", "preview", "--root", f"repo={commit.repo}", "--out",
+                commit.out, *commit._mode(), "--", commit.pkg_file,
+            ),
+            target,
+        )  # fmt: skip
+        explicit = self.preview(commit, target)
+        assert default.returncode == explicit.returncode == 0, explicit.stderr
+        default_token = TOKEN.search(default.stdout)
+        token = TOKEN.search(explicit.stdout)
+        assert default_token
+        assert token
+        assert token.group(1) == default_token.group(1)
+        assert token.group(1).startswith(f"{COMMIT_TAG}.")
+        before = git_snapshot(target)
+        assert self.handoff(commit, target, token.group(1)).returncode == 0
+        for form in (True, False):
+            done = self.recheck(commit, target, token.group(1), form=form)
+            assert done.returncode == 0, done.stderr
+        assert git_snapshot(target) == before, "no step of the start is a Git write"
+
+    def test_a_dirty_target_is_withheld_however_clean_the_launcher_is(
+        self, commit: Commit, launcher: Path, target: Path
+    ) -> None:
+        git(launcher, "checkout", "-q", "--", "src/app.py")
+        (launcher / "notes.txt").unlink()
+        assert git(launcher, "status", "--porcelain").stdout == ""
+        (target / "notes.txt").write_text("untracked\n", encoding="utf-8")
+        done = self.preview(commit, launcher)
+        assert done.returncode == 0, done.stderr
+        assert "git commit mode: WITHHELD" in done.stdout
+        assert "no usable handoff token" in done.stdout
+        assert "it has untracked files (1 path(s): notes.txt)" in done.stdout
+        assert not TOKEN.search(done.stdout)
+        assert start.NO_HANDOFF_WRITE_LINE in done.stdout.splitlines()
+        assert HANDOFF_WRITE not in done.stdout
+
+    def test_the_whole_start_changes_the_target_and_leaves_the_launcher_alone(
+        self, commit: Commit, launcher: Path, target: Path
+    ) -> None:
+        token = self.token(commit, launcher)
+        base = out_of(target, "rev-parse", "HEAD")
+        before = launcher_state(launcher)
+        delivered = self.handoff(commit, launcher, token)
+        assert delivered.returncode == 0, delivered.stderr
+        assert "git commit mode confirmed" in delivered.stdout
+        checked = self.recheck(commit, launcher, token)
+        assert checked.returncode == 0, checked.stderr
+        assert "git preconditions unchanged since the preview" in checked.stdout
+        assert launcher_state(launcher) == before
+
+        def session(*words: str) -> None:
+            done = shell_run(in_target(target, *words), launcher)
+            assert done.returncode == 0, (words, done.stdout, done.stderr)
+
+        session("git", "switch", "-c", BRANCH, base)
+        (target / "src" / "app.py").write_text("print('three')\n", encoding="utf-8")
+        session("git", "add", "--", "src/app.py")
+        session("git", "commit", "-q", "-m", "the package's one commit")
+
+        assert out_of(target, "symbolic-ref", "--short", "HEAD") == BRANCH
+        assert out_of(target, "rev-parse", "HEAD^") == base
+        assert out_of(target, "rev-list", "--count", f"{base}..HEAD") == "1"
+        assert out_of(target, "diff", "--name-status", base, "HEAD") == "M\tsrc/app.py"
+        assert (
+            git(target, "status", "--porcelain", "--untracked-files=all").stdout == ""
+        )
+        # The recheck is valid only until the first write, and it says so.
+        stale = self.recheck(commit, launcher, token)
+        assert stale.returncode == 1
+        assert "start.changed" in stale.stderr
+        # Nothing of the launcher moved: branch, refs, index, edits and untracked file.
+        assert out_of(launcher, "symbolic-ref", "--short", "HEAD") == "launcher-main"
+        assert launcher_state(launcher) == before
+
+    def test_the_recheck_from_the_launcher_without_the_form_is_refused(
+        self, commit: Commit, launcher: Path, target: Path
+    ) -> None:
+        token = self.token(commit, launcher)
+        before = git_snapshot(target)
+        done = self.recheck(commit, launcher, token, form=False)
+        assert done.returncode == 1
+        assert "error[start.checkout_not_cwd]" in done.stderr
+        assert git_snapshot(target) == before
+
+    def test_a_token_for_one_target_is_no_go_ahead_for_another(
+        self, commit: Commit, launcher: Path, target: Path, tmp_path: Path
+    ) -> None:
+        token = self.token(commit, launcher)
+        other = tmp_path / "other checkout"
+        git(tmp_path, "clone", "-q", str(target), str(other))
+        before_other = git_snapshot(other)
+        before_launcher = launcher_state(launcher)
+        for done in (
+            self.handoff(commit, launcher, token, other),
+            self.recheck(commit, launcher, token, other),
+            # The launcher is itself a checkout: its own token is not the target's.
+            self.recheck(commit, launcher, token, launcher),
+        ):
+            assert done.returncode == 1, done.stdout
+            assert "error[start.changed]" in done.stderr
+            assert "target checkout location" in done.stderr
+        assert not commit.out.exists()
+        assert out_of(other, "branch", "--list", BRANCH) == ""
+        assert git_snapshot(other) == before_other
+        assert launcher_state(launcher) == before_launcher
+
+
+def common_git_dir(root: Path) -> Path:
+    return Path(out_of(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+
+
+def own_git_dir(root: Path) -> Path:
+    return Path(out_of(root, "rev-parse", "--absolute-git-dir"))
+
+
+@pytest.mark.skipif(not env_chdir_works(), reason="env has no usable --chdir")
+class TestLinkedWorktreeRoute(ExplicitRouteCommands):
+    """A launcher and a target that are two work trees of one synthetic repository.
+
+    The launcher is the primary work tree, on its own branch and dirty: a staged
+    file, an unstaged edit and an untracked file.
+    The target is a linked work tree on its own branch, clean.
+    Every command is one ``env --chdir=TARGET`` command started from the launcher,
+    and the Git writes are the ones the preview authorizes, run by the test in the
+    place of a session, on these temporary repositories only.
+    That shows which state is shared and which is not; it does not show that a live
+    session writes the form, and hooks and formatters are not part of it.
+    """
+
+    @pytest.fixture
+    def launcher(self, tmp_path: Path) -> Path:
+        root = tmp_path / "launcher"
+        root.mkdir()
+        git(root, "init", "-q", "-b", "launcher-main")
+        (root / "src").mkdir()
+        (root / "src" / "app.py").write_text("print('one')\n", encoding="utf-8")
+        (root / "docs.txt").write_text("docs\n", encoding="utf-8")
+        git(root, "add", "--", "src/app.py", "docs.txt")
+        git(root, "commit", "-q", "-m", "first")
+        (root / "src" / "app.py").write_text("print('two')\n", encoding="utf-8")
+        git(root, "commit", "-q", "-am", "second")
+        git(root, "branch", "main")
+        (root / "staged.txt").write_text("staged\n", encoding="utf-8")
+        git(root, "add", "--", "staged.txt")
+        (root / "docs.txt").write_text("edited\n", encoding="utf-8")
+        (root / "notes.txt").write_text("untracked\n", encoding="utf-8")
+        return root
+
+    @pytest.fixture
+    def linked(self, launcher: Path, tmp_path: Path) -> Path:
+        path = tmp_path / "linked"
+        git(launcher, "worktree", "add", "-q", "-b", "linked-main", str(path), "main")
+        return path
+
+    @pytest.fixture
+    def c(
+        self,
+        run: Run,
+        write_package: Write,
+        approved: WorkPackage,
+        repo: Path,
+        out: Path,
+        linked: Path,
+    ) -> Commit:
+        return Commit(run, write_package(approved), repo, out, linked)
+
+    def session(self, launcher: Path, linked: Path, *words: str) -> None:
+        """One Git operation of the session, run in the target from the launcher."""
+        done = shell_run(in_target(linked, *words), launcher)
+        assert done.returncode == 0, (words, done.stdout, done.stderr)
+
+    def test_the_pair_shares_one_common_git_directory_and_keeps_its_own_state(
+        self, launcher: Path, linked: Path
+    ) -> None:
+        common = common_git_dir(launcher).resolve()
+        assert common_git_dir(linked).resolve() == common
+        assert common == (launcher / ".git").resolve()
+        assert own_git_dir(launcher).resolve() == common
+        assert own_git_dir(linked).resolve() == common / "worktrees" / "linked"
+        assert (launcher / ".git").is_dir()
+        assert (linked / ".git").is_file()
+        assert out_of(launcher, "symbolic-ref", "--short", "HEAD") == "launcher-main"
+        assert out_of(linked, "symbolic-ref", "--short", "HEAD") == "linked-main"
+        assert out_of(launcher, "rev-parse", "launcher-main") == out_of(
+            linked, "rev-parse", "linked-main"
+        ), "the two branches start at one commit, so only the work trees differ"
+        assert sorted(git(launcher, "status", "--porcelain").stdout.splitlines()) == [
+            " M docs.txt",
+            "?? notes.txt",
+            "A  staged.txt",
+        ]
+        assert (
+            git(linked, "status", "--porcelain", "--untracked-files=all").stdout == ""
+        )
+
+    def test_the_preview_observes_the_linked_target_and_leaves_the_launcher_alone(
+        self, c: Commit, launcher: Path, linked: Path
+    ) -> None:
+        head = out_of(linked, "rev-parse", "HEAD")
+        before = launcher_state(launcher)
+        done = self.preview(c, launcher)
+        assert done.returncode == 0, done.stderr
+        lines = done.stdout.splitlines()
+        assert f"git work tree: {linked.resolve()}" in lines
+        assert "target checkout is the working directory of this command: yes" in lines
+        assert "observed branch: linked-main" in lines
+        assert f"observed HEAD: {head}" in lines
+        for none in ("staged changes", "unstaged changes", "untracked files"):
+            assert f"{none}: none" in lines, "the launcher's dirt is not the target's"
+        assert any(line.startswith("git commit mode: STARTABLE") for line in lines)
+        assert f"{HANDOFF_WRITE}{c.out}{HANDOFF_WRITE_TAIL}" in lines
+        assert start.OTHER_EFFECTS_LINE in lines
+        match = TOKEN.search(done.stdout)
+        assert match
+        assert match.group(1).startswith(f"{COMMIT_TAG}.")
+        for text in ("launcher-main", "notes.txt", "staged.txt", str(launcher)):
+            assert text not in done.stdout
+        assert not c.out.exists()
+        assert launcher_state(launcher) == before
+
+    def test_the_start_and_its_one_commit_change_only_what_the_pair_shares(
+        self, c: Commit, launcher: Path, linked: Path
+    ) -> None:
+        token = self.token(c, launcher)
+        base = out_of(linked, "rev-parse", "main")
+        before = launcher_state(launcher)
+        launcher_tip = out_of(launcher, "rev-parse", "launcher-main")
+        delivered = self.handoff(c, launcher, token)
+        assert delivered.returncode == 0, delivered.stderr
+        assert "git commit mode confirmed" in delivered.stdout
+        checked = self.recheck(c, launcher, token)
+        assert checked.returncode == 0, checked.stderr
+        assert "git preconditions unchanged since the preview" in checked.stdout
+        assert launcher_state(launcher) == before, "no step before a Git write wrote"
+
+        self.session(launcher, linked, "git", "switch", "-c", BRANCH, base)
+        (linked / "src" / "app.py").write_text("print('three')\n", encoding="utf-8")
+        self.session(launcher, linked, "git", "add", "--", "src/app.py")
+        self.session(launcher, linked, "git", "commit", "-q", "-m", "the one commit")
+
+        # The target: one commit on the feature branch above the base, clean.
+        head = out_of(linked, "rev-parse", "HEAD")
+        assert out_of(linked, "symbolic-ref", "--short", "HEAD") == BRANCH
+        assert out_of(linked, "rev-parse", "HEAD^") == base
+        assert out_of(linked, "rev-list", "--count", f"{base}..HEAD") == "1"
+        assert out_of(linked, "diff", "--name-status", base, "HEAD") == "M\tsrc/app.py"
+        assert (
+            git(linked, "status", "--porcelain", "--untracked-files=all").stdout == ""
+        )
+        # What the pair shares: the branch, the commit and its objects, and the
+        # target's own administration in the common directory, seen from the launcher.
+        assert out_of(launcher, "rev-parse", f"refs/heads/{BRANCH}") == head
+        assert out_of(launcher, "cat-file", "-t", head) == "commit"
+        # ``+`` is how the launcher's Git marks a branch checked out in another tree.
+        assert out_of(launcher, "branch", "--list", BRANCH) == f"+ {BRANCH}"
+        listing = out_of(launcher, "worktree", "list", "--porcelain")
+        assert f"worktree {linked.resolve()}" in listing
+        assert f"branch refs/heads/{BRANCH}" in listing
+        admin_head = (own_git_dir(linked) / "HEAD").read_text(encoding="utf-8")
+        assert admin_head == f"ref: refs/heads/{BRANCH}\n"
+        assert own_git_dir(linked).parent.parent == common_git_dir(launcher).resolve()
+        # What must not change: the launcher's files, index, HEAD, branch tip and
+        # status, and every ref but the one new branch.
+        after = launcher_state(launcher)
+        refs_before = set(before["git"]["refs"].splitlines())
+        refs_after = set(after["git"]["refs"].splitlines())
+        assert refs_after - refs_before == {f"refs/heads/{BRANCH} {head}"}
+        assert refs_before - refs_after == set()
+        for key in ("head", "index", "status"):
+            assert after["git"][key] == before["git"][key], key
+        assert after["files"] == before["files"]
+        assert out_of(launcher, "symbolic-ref", "--short", "HEAD") == "launcher-main"
+        assert out_of(launcher, "rev-parse", "launcher-main") == launcher_tip
+        # The recheck is valid only until the first write, and says so.
+        stale = self.recheck(c, launcher, token)
+        assert stale.returncode == 1
+        assert "start.changed" in stale.stderr
+
+    def test_a_branch_checked_out_in_the_launcher_is_withheld_at_the_preview(
+        self, c: Commit, launcher: Path
+    ) -> None:
+        git(launcher, "switch", "-q", "-c", BRANCH)
+        assert out_of(launcher, "symbolic-ref", "--short", "HEAD") == BRANCH
+        before = launcher_state(launcher)
+        done = self.preview(c, launcher)
+        assert done.returncode == 0, done.stderr
+        assert "git commit mode: WITHHELD" in done.stdout
+        assert "no usable handoff token" in done.stdout
+        assert "another work tree" in done.stdout
+        assert not TOKEN.search(done.stdout)
+        assert not c.out.exists()
+        assert launcher_state(launcher) == before
+
+    def test_a_branch_taken_by_the_launcher_after_the_preview_is_refused(
+        self, c: Commit, launcher: Path, linked: Path
+    ) -> None:
+        token = self.token(c, launcher)
+        git(launcher, "switch", "-q", "-c", BRANCH)
+        before = launcher_state(launcher)
+        refs = ("for-each-ref", "--format=%(refname) %(objectname)")
+        linked_before = out_of(linked, *refs)
+        for done in (
+            self.handoff(c, launcher, token),
+            self.recheck(c, launcher, token),
+        ):
+            assert done.returncode == 1, done.stdout
+            assert "error[start.changed]" in done.stderr
+            assert done.stdout == ""
+        assert not c.out.exists()
+        assert out_of(linked, "symbolic-ref", "--short", "HEAD") == "linked-main"
+        assert out_of(linked, *refs) == linked_before
+        assert launcher_state(launcher) == before
+
+
+class TestCommitModeExplicitRouteText:
+    """What a static check of the skill's text and the contract can establish."""
+
+    body = flat(SKILL_TEXT.split("---", 2)[2])
+
+    def test_the_recheck_and_every_git_command_name_the_target(self) -> None:
+        for required in (
+            (
+                "With `--checkout`, run it, and every Git command below, in the form of "
+                "1.1, so that the work tree, index and HEAD they read and change are the "
+                "target's and never the launcher's; the refs and objects of a repository "
+                "that the two share are shared"
+            ),
+            (
+                "each of these Git commands ran in the form of 1.1, and the report names "
+                "the target as the working directory of each"
+            ),
+            (
+                "This session ran no command in the launcher and so observed none of its "
+                "files, index, HEAD or branch: the report gives no state for them and does "
+                "not certify them as unchanged"
+            ),
+        ):
+            assert required in self.body, required
+
+    def test_the_form_is_described_before_the_recheck_that_uses_it(self) -> None:
+        assert self.body.index("### 1.1") < self.body.index("### 6.2")
+        assert self.body.index("the recheck of 6.2") < self.body.index("### 6.2")
+
+    def test_the_contract_says_the_same(self) -> None:
+        text = flat(CONTRACT_TEXT)
+        section = text[text.index("### 4.5") : text.index("### 4.6")]
+        for required in (
+            (
+                "With `--checkout` (section 2.1) the preview, `git-check` and every Git "
+                "command run in the per-command form that makes the target their working "
+                "directory"
+            ),
+            (
+                "the work tree, index, HEAD and branch observed, compared and changed are "
+                "the target's"
+            ),
+            "what a linked target shares with the launcher is named in section 2.2",
+            "the report gives no state for the launcher",
+        ):
+            assert required in section, required
